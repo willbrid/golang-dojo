@@ -23,6 +23,76 @@
 
 Cette leçon traite la première ; la seconde est une règle métier, vérifiée dans le service.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+)
+
+type user struct {
+	name  string
+	admin bool
+}
+
+type userKey struct{}
+
+// authenticate : QUI ? Sans identité reconnue, 401 et l'indication du moyen de s'identifier.
+func authenticate(lookup func(token string) (user, bool), next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		u, known := lookup(token)
+		if !ok || !known {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "authentification requise", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), userKey{}, u)))
+	})
+}
+
+// authorize : A-T-IL LE DROIT ? L'identité est déjà établie.
+func authorize(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if u, _ := r.Context().Value(userKey{}).(user); !u.admin {
+			http.Error(w, "réservé aux administrateurs", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func main() {
+	tokens := map[string]user{"t-awa": {"awa", true}, "t-bob": {"bob", false}} // simulé ; voir « Les sessions »
+	lookup := func(t string) (user, bool) { u, ok := tokens[t]; return u, ok }
+	h := authenticate(lookup, authorize(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "tableau de bord")
+	})))
+	for _, auth := range []string{"", "Bearer inconnu", "Bearer t-bob", "Bearer t-awa"} {
+		req := httptest.NewRequest("GET", "/admin", nil)
+		req.Header.Set("Authorization", auth)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		fmt.Printf("%-16q %d %q %s\n", auth, rec.Code, rec.Body, rec.Header().Get("WWW-Authenticate"))
+	}
+}
+```
+
+Sortie :
+
+```
+""               401 "authentification requise\n" Bearer
+"Bearer inconnu" 401 "authentification requise\n" Bearer
+"Bearer t-bob"   403 "réservé aux administrateurs\n" 
+"Bearer t-awa"   200 "tableau de bord"
+```
+
 ### Les mots de passe : un hachage **lent**
 
 On ne stocke **jamais** un mot de passe, ni chiffré (une clé de déchiffrement peut fuir), ni haché avec
@@ -54,6 +124,91 @@ Chaque +1 double le temps — pour vous **et** pour l'attaquant. On vise de l'or
 connexion, et on remonte le coût avec les années. Revers : la connexion devient une opération coûteuse,
 qu'il faut **protéger contre les abus** (limite de débit par compte et par IP, leçon 3).
 
+Avec `argon2`, le sel et les paramètres sont à votre charge : on les stocke **avec** l'empreinte, sinon on ne pourra plus vérifier le jour où l'on augmente le coût. Les paramètres du programme (1 passe, 64 Mio, 4 fils) sont ceux que propose la documentation du paquet pour `IDKey` ; ils se mesurent sur la machine de production, comme le coût de bcrypt.
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple
+
+go 1.27
+
+require golang.org/x/crypto v0.52.0
+
+require golang.org/x/sys v0.45.0 // indirect
+```
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"crypto/pbkdf2"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"errors"
+	"fmt"
+	"strings"
+
+	"golang.org/x/crypto/argon2"
+	"golang.org/x/crypto/bcrypt"
+)
+
+// hashed garde tout ce qu'il faut pour vérifier plus tard.
+type hashed struct {
+	salt, key    []byte
+	time, memory uint32
+	threads      uint8
+}
+
+func hash(password string) hashed {
+	h := hashed{salt: make([]byte, 16), time: 1, memory: 64 * 1024, threads: 4} // memory en Kio
+	rand.Read(h.salt)                                                           // ne rend jamais d'erreur depuis Go 1.24
+	h.key = argon2.IDKey([]byte(password), h.salt, h.time, h.memory, h.threads, 32)
+	return h
+}
+
+func (h hashed) verify(password string) bool {
+	got := argon2.IDKey([]byte(password), h.salt, h.time, h.memory, h.threads, uint32(len(h.key)))
+	return subtle.ConstantTimeCompare(got, h.key) == 1
+}
+
+func main() {
+	h := hash("cheval agrafe pile")
+	fmt.Println("argon2id :", h.verify("cheval agrafe pile"), h.verify("cheval agrafe face"))
+
+	// bcrypt : sel et coût sont dans le hachage.
+	old, err := bcrypt.GenerateFromPassword([]byte("cheval agrafe pile"), bcrypt.MinCost)
+	if err != nil {
+		panic(err)
+	}
+	err = bcrypt.CompareHashAndPassword(old, []byte("autre"))
+	fmt.Println("bcrypt   :", errors.Is(err, bcrypt.ErrMismatchedHashAndPassword))
+	// À la connexion, le mot de passe est en clair en mémoire : l'occasion de remonter le coût.
+	if cost, _ := bcrypt.Cost(old); cost < bcrypt.DefaultCost {
+		fmt.Println("           coût", cost, "→ à rehacher au coût", bcrypt.DefaultCost)
+	}
+	_, err = bcrypt.GenerateFromPassword([]byte(strings.Repeat("é", 37)), bcrypt.MinCost) // 37 lettres, 74 octets
+	fmt.Println("          ", err)
+
+	// PBKDF2, bibliothèque standard.
+	key, err := pbkdf2.Key(sha256.New, "cheval agrafe pile", h.salt, 600_000, 32)
+	fmt.Println("pbkdf2   :", len(key), "octets", err)
+}
+```
+
+Sortie :
+
+```
+argon2id : true false
+bcrypt   : true
+           coût 4 → à rehacher au coût 10
+           bcrypt: password length exceeds 72 bytes
+pbkdf2   : 32 octets <nil>
+```
+
 ### Ne rien révéler
 
 - **Un seul message** pour « email inconnu » et « mauvais mot de passe » : sinon l'attaquant découvre
@@ -63,6 +218,54 @@ qu'il faut **protéger contre les abus** (limite de débit par compte et par IP,
 - **Comparaisons en temps constant** pour les secrets (jetons, signatures) : `crypto/subtle.
   ConstantTimeCompare` ou `hmac.Equal`. Un `==` s'arrête au premier octet différent, et le temps de
   réponse révèle combien d'octets étaient justes.
+
+Le programme compte les octets examinés, au lieu de mesurer un temps : c'est cette différence de travail que l'attaquant devine au chronomètre.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"crypto/subtle"
+	"fmt"
+)
+
+// naive imite ce que fait une comparaison ordinaire : s'arrêter à la première différence.
+func naive(a, b string) (equal bool, looked int) {
+	if len(a) != len(b) {
+		return false, 0
+	}
+	for i := range len(a) {
+		looked++
+		if a[i] != b[i] {
+			return false, looked
+		}
+	}
+	return true, looked
+}
+
+func main() {
+	const secret = "k7Qx92"
+	for _, guess := range []string{"aaaaaa", "kaaaaa", "k7Qaaa", "k7Qx92", "court"} {
+		ok, looked := naive(guess, secret)
+		constant := subtle.ConstantTimeCompare([]byte(guess), []byte(secret)) == 1
+		fmt.Printf("%-7s naïve : %-5t après %d octets | temps constant : %t\n", guess, ok, looked, constant)
+	}
+	// À longueurs différentes, ConstantTimeCompare rend 0 tout de suite :
+	// la longueur du secret n'est pas protégée.
+}
+```
+
+Sortie :
+
+```
+aaaaaa  naïve : false après 1 octets | temps constant : false
+kaaaaa  naïve : false après 2 octets | temps constant : false
+k7Qaaa  naïve : false après 4 octets | temps constant : false
+k7Qx92  naïve : true  après 6 octets | temps constant : true
+court   naïve : false après 0 octets | temps constant : false
+```
 
 ### Les sessions
 
@@ -84,6 +287,88 @@ est long et aléatoire, il n'y a rien à deviner par force brute.)
 Avantages des sessions : révocables **immédiatement** (déconnexion, compte suspendu), jeton opaque,
 rien de sensible chez le client. Inconvénient : un stockage partagé si plusieurs instances du service.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"time"
+)
+
+type session struct {
+	user    string
+	expires time.Time
+}
+
+// store : la clé est l'empreinte du jeton, jamais le jeton. (Un verrou serait nécessaire dans un serveur.)
+type store struct {
+	now  func() time.Time
+	byID map[[32]byte]session
+}
+
+func (s *store) create(user string, ttl time.Duration) (token string) {
+	token = rand.Text()
+	s.byID[sha256.Sum256([]byte(token))] = session{user, s.now().Add(ttl)}
+	return token
+}
+
+func (s *store) user(token string) (string, bool) {
+	sess, ok := s.byID[sha256.Sum256([]byte(token))]
+	if !ok || !s.now().Before(sess.expires) {
+		return "", false
+	}
+	return sess.user, true
+}
+
+func (s *store) revoke(token string) { delete(s.byID, sha256.Sum256([]byte(token))) }
+
+func main() {
+	clock := time.Date(2026, 1, 1, 8, 0, 0, 0, time.UTC)
+	s := &store{now: func() time.Time { return clock }, byID: map[[32]byte]session{}}
+	a, b := s.create("awa", time.Hour), s.create("awa", time.Hour)
+	fmt.Println("longueur du jeton :", len(a), "| deux jetons différents :", a != b)
+
+	rec := httptest.NewRecorder()
+	http.SetCookie(rec, &http.Cookie{Name: "session", Value: a, Path: "/", MaxAge: 3600,
+		HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
+	fmt.Println("Set-Cookie:", strings.Replace(rec.Header().Get("Set-Cookie"), a, "<jeton>", 1))
+
+	show := func(when string) {
+		_, okA := s.user(a)
+		_, okB := s.user(b)
+		fmt.Printf("%-26s a=%t b=%t\n", when, okA, okB)
+	}
+	show("après connexion")
+	s.revoke(a) // déconnexion sur un appareil : effet immédiat
+	show("après révocation de a")
+	clock = clock.Add(time.Hour)
+	show("une heure plus tard")
+
+	// Effacer un cookie : même nom, même chemin, MaxAge négatif.
+	rec = httptest.NewRecorder()
+	http.SetCookie(rec, &http.Cookie{Name: "session", Path: "/", MaxAge: -1})
+	fmt.Println("Set-Cookie:", rec.Header().Get("Set-Cookie"))
+}
+```
+
+Sortie :
+
+```
+longueur du jeton : 26 | deux jetons différents : true
+Set-Cookie: session=<jeton>; Path=/; Max-Age=3600; HttpOnly; Secure; SameSite=Lax
+après connexion            a=true b=true
+après révocation de a      a=false b=true
+une heure plus tard        a=false b=false
+Set-Cookie: session=; Path=/; Max-Age=0
+```
+
 ### Les jetons signés (JWT)
 
 Un JWT contient les informations elles-mêmes (identifiant, rôles, échéance), **signées** par le
@@ -95,6 +380,88 @@ Règles : une bibliothèque éprouvée (`github.com/golang-jwt/jwt/v5`), un algo
 vérification, une durée courte (minutes) avec un jeton de rafraîchissement, et pas de JWT comme session
 de navigateur si des sessions classiques suffisent.
 
+Avec la bibliothèque citée. Deux points se voient à l'exécution : le contenu d'un JWT est **lisible par tous** (signé n'est pas chiffré), et l'algorithme attendu est imposé par `WithValidMethods`.
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple
+
+go 1.27
+
+require github.com/golang-jwt/jwt/v5 v5.3.1
+```
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+func main() {
+	key := make([]byte, 32)
+	rand.Read(key)
+	now := time.Date(2026, 1, 1, 8, 0, 0, 0, time.UTC)
+	claims := jwt.RegisteredClaims{Subject: "awa", ExpiresAt: jwt.NewNumericDate(now.Add(5 * time.Minute))}
+
+	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(key)
+	if err != nil {
+		panic(err)
+	}
+	parts := strings.Split(token, ".") // en-tête.contenu.signature
+	payload, _ := base64.RawURLEncoding.DecodeString(parts[1])
+	fmt.Println("lisible sans la clé :", string(payload))
+
+	verify := func(token string, at time.Time) (string, error) {
+		var c jwt.RegisteredClaims
+		_, err := jwt.ParseWithClaims(token, &c, func(*jwt.Token) (any, error) { return key, nil },
+			jwt.WithValidMethods([]string{"HS256"}), // l'algorithme vient de NOUS, pas du jeton
+			jwt.WithExpirationRequired(),
+			jwt.WithTimeFunc(func() time.Time { return at }))
+		if err != nil {
+			return "", err
+		}
+		return c.Subject, nil
+	}
+	sub, err := verify(token, now)
+	fmt.Printf("valide   : %q %v\n", sub, err)
+
+	_, err = verify(token, now.Add(6*time.Minute))
+	fmt.Println("expiré   :", errors.Is(err, jwt.ErrTokenExpired))
+
+	forged := base64.RawURLEncoding.EncodeToString([]byte(strings.Replace(string(payload), "awa", "root", 1)))
+	_, err = verify(parts[0]+"."+forged+"."+parts[2], now)
+	fmt.Println("modifié  :", errors.Is(err, jwt.ErrTokenSignatureInvalid))
+
+	none, err := jwt.NewWithClaims(jwt.SigningMethodNone, claims).SignedString(jwt.UnsafeAllowNoneSignatureType)
+	if err != nil {
+		panic(err)
+	}
+	_, err = verify(none, now)
+	fmt.Println("alg none :", err)
+}
+```
+
+Sortie :
+
+```
+lisible sans la clé : {"sub":"awa","exp":1767254700}
+valide   : "awa" <nil>
+expiré   : true
+modifié  : true
+alg none : token signature is invalid: signing method none is invalid
+```
+
 ### Les clés d'API
 
 Pour les machines (scripts, intégrations) : une clé longue et aléatoire, transmise dans un en-tête
@@ -102,11 +469,165 @@ Pour les machines (scripts, intégrations) : une clé longue et aléatoire, tran
 permet de l'identifier dans les journaux sans la révéler (`sk_live_ab12…`), révocable et limitée en
 droits.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+)
+
+type apiKey struct {
+	label   string // visible : préfixe et premiers caractères
+	scopes  []string
+	revoked bool
+}
+
+type keys map[[32]byte]*apiKey // empreinte → clé ; (verrou nécessaire dans un serveur)
+
+// issue rend la clé complète UNE seule fois ; ensuite, plus personne ne peut la relire.
+func (k keys) issue(scopes ...string) (secret string, info *apiKey) {
+	random := rand.Text()
+	secret = "sk_live_" + random
+	info = &apiKey{label: "sk_live_" + random[:4] + "…", scopes: scopes}
+	k[sha256.Sum256([]byte(secret))] = info
+	return secret, info
+}
+
+var (
+	errUnknown = errors.New("clé inconnue ou révoquée")
+	errScope   = errors.New("droit manquant")
+)
+
+func (k keys) check(secret, scope string) error {
+	info, ok := k[sha256.Sum256([]byte(secret))]
+	if !ok || info.revoked {
+		return errUnknown
+	}
+	if !slices.Contains(info.scopes, scope) {
+		return errScope
+	}
+	return nil
+}
+
+func main() {
+	k := keys{}
+	secret, info := k.issue("orders:read")
+	fmt.Println("préfixe :", strings.HasPrefix(secret, "sk_live_"), "| longueurs :", len(secret), "complète,", len([]rune(info.label)), "au journal")
+
+	fmt.Println("lire     :", k.check(secret, "orders:read"))
+	fmt.Println("écrire   :", k.check(secret, "orders:write"))
+	fmt.Println("inventée :", k.check("sk_live_AAAA", "orders:read"))
+	info.revoked = true
+	fmt.Println("révoquée :", k.check(secret, "orders:read"))
+}
+```
+
+Sortie :
+
+```
+préfixe : true | longueurs : 34 complète, 13 au journal
+lire     : <nil>
+écrire   : droit manquant
+inventée : clé inconnue ou révoquée
+révoquée : clé inconnue ou révoquée
+```
+
 ### Déléguer : OAuth2 / OpenID Connect
 
 « Se connecter avec… » repose sur OAuth2 et OpenID Connect : le fournisseur d'identité authentifie
 l'utilisateur et votre service reçoit un jeton. `golang.org/x/oauth2` implémente le côté client. C'est
 souvent le meilleur choix : pas de mots de passe à stocker du tout.
+
+Les deux premières étapes du parcours, face à un **faux** fournisseur local. `state` relie la réponse au navigateur qui a fait la demande ; PKCE (`S256ChallengeOption`, puis `VerifierOption`) empêche d'utiliser un code intercepté. OpenID Connect ajoute un jeton d'identité signé, à vérifier : ce programme s'arrête avant.
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple
+
+go 1.27
+
+require golang.org/x/oauth2 v0.36.0
+```
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+
+	"golang.org/x/oauth2"
+)
+
+func main() {
+	var challenge string // reçu à l'étape 1, contrôlé à l'étape 2
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.FormValue("code") != "code-42" || oauth2.S256ChallengeFromVerifier(r.FormValue("code_verifier")) != challenge {
+			http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"access_token":"jeton-d-acces","token_type":"Bearer","expires_in":3600}`)
+	}))
+	defer provider.Close()
+
+	conf := &oauth2.Config{
+		ClientID: "mon-service", ClientSecret: "secret-de-demo", Scopes: []string{"openid", "email"},
+		RedirectURL: "https://exemple.invalid/callback",
+		Endpoint:    oauth2.Endpoint{AuthURL: provider.URL + "/auth", TokenURL: provider.URL + "/token"},
+	}
+
+	// 1. On envoie le navigateur chez le fournisseur. state et verifier restent dans la session.
+	state, verifier := rand.Text(), oauth2.GenerateVerifier()
+	u, err := url.Parse(conf.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier)))
+	if err != nil {
+		panic(err)
+	}
+	q := u.Query()
+	challenge = q.Get("code_challenge")
+	fmt.Println(u.Path, q.Get("response_type"), q.Get("client_id"), q.Get("scope"), q.Get("code_challenge_method"))
+	fmt.Println("le secret voyage dans l'URL ?", q.Has("client_secret"))
+
+	// 2. Le navigateur revient avec state et un code ; le service l'échange contre un jeton.
+	callback := url.Values{"state": {state}, "code": {"code-42"}}
+	if callback.Get("state") != state {
+		fmt.Println("state inattendu : refuser")
+		return
+	}
+	tok, err := conf.Exchange(context.Background(), callback.Get("code"), oauth2.VerifierOption(verifier))
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(tok.AccessToken, tok.Type(), tok.Valid())
+
+	// Un voleur a le code, mais pas le verifier.
+	_, err = conf.Exchange(context.Background(), "code-42", oauth2.VerifierOption(oauth2.GenerateVerifier()))
+	fmt.Println("code volé refusé :", err != nil)
+}
+```
+
+Sortie :
+
+```
+/auth code mon-service openid email S256
+le secret voyage dans l'URL ? false
+jeton-d-acces Bearer true
+code volé refusé : true
+```
 
 ## Exemple
 
@@ -389,6 +910,46 @@ func BenchmarkBcrypt(b *testing.B) {
 9. **Pas de limite de débit** sur la connexion : force brute en ligne.
 10. **Écrire sa propre cryptographie.**
 
+Erreur 5 : un générateur `math/rand` à graine connue (ou devinable, comme l'heure) se rejoue.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	crand "crypto/rand"
+	"fmt"
+	"math/rand/v2"
+)
+
+func weakToken(seed uint64) string {
+	r := rand.New(rand.NewPCG(seed, 0))
+	return fmt.Sprintf("%016x", r.Uint64())
+}
+
+func main() {
+	const started = 1767254400 // la seconde de démarrage du serveur, utilisée comme graine
+	victim := weakToken(started)
+
+	// L'attaquant connaît l'heure à une heure près : 3 600 essais suffisent.
+	for guess := uint64(started - 1800); guess < started+1800; guess++ {
+		if weakToken(guess) == victim {
+			fmt.Println("jeton retrouvé en", guess-(started-1800)+1, "essais")
+			break
+		}
+	}
+	fmt.Println("crypto/rand, deux tirages égaux :", crand.Text() == crand.Text())
+}
+```
+
+Sortie :
+
+```
+jeton retrouvé en 1801 essais
+crypto/rand, deux tirages égaux : false
+```
+
 ## Bonnes pratiques Go
 
 - argon2id ou bcrypt (`golang.org/x/crypto`), coût mesuré sur la machine de production.
@@ -398,6 +959,68 @@ func BenchmarkBcrypt(b *testing.B) {
 - Limites de débit sur la connexion et l'inscription.
 - Un middleware d'authentification qui place l'utilisateur dans le contexte.
 - Déléguer à un fournisseur d'identité quand c'est possible.
+
+La limite de débit de la connexion, comptée **par compte** : sans elle, un mot de passe faible finit par tomber, si lent que soit le hachage. (La version par IP et par email est dans l'exercice intermédiaire.)
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+// guard bloque un compte après max échecs, pour une durée fixe.
+type guard struct {
+	max    int
+	block  time.Duration
+	now    func() time.Time
+	failed map[string]int
+	until  map[string]time.Time
+}
+
+func (g *guard) allowed(account string) bool { return !g.now().Before(g.until[account]) }
+
+func (g *guard) result(account string, ok bool) {
+	if ok {
+		delete(g.failed, account)
+		return
+	}
+	if g.failed[account]++; g.failed[account] >= g.max {
+		g.until[account] = g.now().Add(g.block)
+		delete(g.failed, account)
+	}
+}
+
+func main() {
+	clock := time.Date(2026, 1, 1, 8, 0, 0, 0, time.UTC)
+	g := &guard{max: 5, block: time.Minute, now: func() time.Time { return clock },
+		failed: map[string]int{}, until: map[string]time.Time{}}
+
+	// Un robot essaie un mot de passe par seconde pendant une heure.
+	tried := 0
+	for range 3600 {
+		if g.allowed("awa") {
+			tried++
+			g.result("awa", false)
+		}
+		clock = clock.Add(time.Second)
+	}
+	fmt.Println("essais réellement vérifiés en une heure :", tried, "au lieu de 3600")
+	fmt.Println("un autre compte n'est pas gêné :", g.allowed("bob"))
+	// Revers : n'importe qui peut bloquer le compte d'un autre. D'où une durée courte,
+	// et une limite par adresse en complément.
+}
+```
+
+Sortie :
+
+```
+essais réellement vérifiés en une heure : 285 au lieu de 3600
+un autre compte n'est pas gêné : true
+```
 
 ## Ce que je dois retenir
 

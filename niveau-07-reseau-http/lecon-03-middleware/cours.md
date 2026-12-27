@@ -40,6 +40,70 @@ func Logging(out io.Writer) func(http.Handler) http.Handler { … }
 C'est la même idée que les options fonctionnelles (N1 L11) : la configuration est capturée par la
 closure.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+)
+
+type middleware = func(http.Handler) http.Handler
+
+// around agit avant et après ; la configuration (out, tag) est capturée par la closure.
+func around(out io.Writer, tag string) middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintln(out, tag, "avant", r.URL.Path)
+			next.ServeHTTP(w, r)
+			fmt.Fprintln(out, tag, "après")
+		})
+	}
+}
+
+// onlyLocal n'appelle pas toujours next : il peut répondre à sa place.
+func onlyLocal(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/public/") {
+			http.Error(w, "chemin privé", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func main() {
+	app := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Println("   handler")
+		fmt.Fprint(w, "contenu")
+	})
+	h := around(os.Stdout, "[a]")(onlyLocal(app))
+	for _, path := range []string{"/public/x", "/prive"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		fmt.Printf("→ %d %q\n", rec.Code, rec.Body)
+	}
+}
+```
+
+Sortie :
+
+```
+[a] avant /public/x
+   handler
+[a] après
+→ 200 "contenu"
+[a] avant /prive
+[a] après
+→ 403 "chemin privé\n"
+```
+
 ### Composer, et l'ordre
 
 ```go
@@ -60,6 +124,73 @@ L'ordre a des conséquences précises :
 
 Règle habituelle, de l'extérieur vers l'intérieur : identifiant → journalisation/métriques → récupération
 → délais et limites → authentification → routeur.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+)
+
+func trace(log *[]string, name string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			*log = append(*log, name+"↓")
+			next.ServeHTTP(w, r)
+			*log = append(*log, name+"↑")
+		})
+	}
+}
+
+// chain(h, A, B, C) = A(B(C(h))) : on applique donc le dernier d'abord.
+func chain(h http.Handler, mws ...func(http.Handler) http.Handler) http.Handler {
+	for _, mw := range slices.Backward(mws) {
+		h = mw(h)
+	}
+	return h
+}
+
+func main() {
+	var log []string
+	a, b, c := trace(&log, "A"), trace(&log, "B"), trace(&log, "C")
+	h := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { log = append(log, "handler") })
+
+	run := func(h http.Handler) string {
+		log = nil
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
+		return strings.Join(log, " ")
+	}
+	fmt.Println(run(a(b(c(h)))))
+	fmt.Println(run(chain(h, a, b, c)) == run(a(b(c(h)))))
+	fmt.Println(run(chain(h, c, a)))
+
+	// Un middleware pour une partie des routes seulement : on enveloppe la route, pas le routeur.
+	mux := http.NewServeMux()
+	mux.Handle("/admin", chain(h, b))
+	mux.Handle("/", h)
+	get := func(p string) string {
+		log = nil
+		chain(mux, a).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", p, nil))
+		return strings.Join(log, " ")
+	}
+	fmt.Println("/admin :", get("/admin"), "| / :", get("/"))
+}
+```
+
+Sortie :
+
+```
+A↓ B↓ C↓ handler C↑ B↑ A↑
+true
+C↓ A↓ handler A↑ C↑
+/admin : A↓ B↓ handler B↑ A↑ | / : A↓ handler A↑
+```
 
 ### Capturer le statut
 
@@ -85,6 +216,69 @@ Deux pièges :
   une méthode **`Unwrap() http.ResponseWriter`** : `http.ResponseController` (leçon 2) sait alors
   descendre jusqu'au vrai `ResponseWriter`.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+)
+
+type recorder struct {
+	http.ResponseWriter // Header() vient d'ici (N2 L5)
+	status, bytes       int
+}
+
+func (r *recorder) WriteHeader(code int) {
+	if r.status == 0 { // seul le premier compte
+		r.status = code
+	}
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *recorder) Write(p []byte) (int, error) {
+	if r.status == 0 {
+		r.status = http.StatusOK
+	}
+	n, err := r.ResponseWriter.Write(p)
+	r.bytes += n
+	return n, err
+}
+
+// Status : un handler qui n'écrit rien du tout répond 200 lui aussi.
+func (r *recorder) Status() int { return max(r.status, http.StatusOK) }
+
+func (r *recorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
+func main() {
+	handlers := []struct {
+		name string
+		f    http.HandlerFunc
+	}{
+		{"explicite", func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "non", http.StatusTeapot) }},
+		{"implicite", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "salut") }},
+		{"muet", func(http.ResponseWriter, *http.Request) {}},
+	}
+	for _, h := range handlers {
+		rec := &recorder{ResponseWriter: httptest.NewRecorder()}
+		h.f(rec, httptest.NewRequest("GET", "/", nil))
+		fmt.Printf("%-9s statut %d, %d octets, Flush : %v\n",
+			h.name, rec.Status(), rec.bytes, http.NewResponseController(rec).Flush()) // passe par Unwrap
+	}
+}
+```
+
+Sortie :
+
+```
+explicite statut 418, 4 octets, Flush : <nil>
+implicite statut 200, 5 octets, Flush : <nil>
+muet      statut 200, 0 octets, Flush : <nil>
+```
+
 ### Transmettre une donnée : le contexte
 
 Un middleware ne peut pas ajouter de paramètre au handler. Il transmet ce qu'il sait (identifiant de
@@ -99,12 +293,144 @@ next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestIDKey{}, i
 rares usages **légitimes** des valeurs de contexte : une donnée de requête qui traverse toutes les
 couches.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+)
+
+type langKey struct{}
+
+// Lang rend la langue choisie par le middleware, ou "fr".
+func Lang(ctx context.Context) string {
+	if l, ok := ctx.Value(langKey{}).(string); ok {
+		return l
+	}
+	return "fr"
+}
+
+func withLang(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lang := r.URL.Query().Get("lang")
+		if lang != "en" && lang != "fr" { // entrée client : liste blanche
+			next.ServeHTTP(w, r)
+			return
+		}
+		r2 := r.WithContext(context.WithValue(r.Context(), langKey{}, lang))
+		next.ServeHTTP(w, r2)
+		fmt.Println("  r inchangée :", Lang(r.Context()), "| copie :", Lang(r2.Context()), "| même URL :", r.URL == r2.URL)
+	})
+}
+
+func main() {
+	hello := map[string]string{"fr": "bonjour", "en": "hello"}
+	h := withLang(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, hello[Lang(r.Context())])
+	}))
+	for _, target := range []string{"/?lang=en", "/", "/?lang=zz"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", target, nil))
+		fmt.Println(target, "→", rec.Body)
+	}
+}
+```
+
+Sortie :
+
+```
+  r inchangée : fr | copie : en | même URL : true
+/?lang=en → hello
+/ → bonjour
+/?lang=zz → bonjour
+```
+
 ### Récupérer une panique
 
 Le serveur `net/http` récupère déjà les paniques (leçon 1, E4)… mais en **coupant la connexion** sans
 réponse. Un middleware de récupération répond un vrai **500**, journalise la pile avec l'identifiant de
-requête, et alimente une métrique. Une exception : `http.ErrAbortHandler`, une panique **volontaire**
+requête, et alimente une métrique. Si le handler avait déjà commencé à écrire, il est trop tard pour le
+statut (leçon 2) : le client garde le statut parti, et seul le journal dit la vérité. Une exception : `http.ErrAbortHandler`, une panique **volontaire**
 qui signifie « abandonner cette réponse » ; on la relance telle quelle.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"runtime/debug"
+	"strings"
+)
+
+func recoverer(report func(v any, stack string)) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer func() {
+				v := recover()
+				if v == nil {
+					return
+				}
+				if v == http.ErrAbortHandler {
+					panic(v) // abandon volontaire : le serveur coupe la connexion, sans journal
+				}
+				report(v, string(debug.Stack()))
+				http.Error(w, "erreur interne", http.StatusInternalServerError)
+			}()
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/bug", func(http.ResponseWriter, *http.Request) { panic("indice hors bornes") })
+	mux.HandleFunc("/tard", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "début… ")
+		panic("trop tard")
+	})
+	mux.HandleFunc("/abandon", func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) })
+
+	h := recoverer(func(v any, stack string) {
+		fmt.Printf("  journal : %v (pile : %t)\n", v, strings.Contains(stack, "main.main.func"))
+	})(mux)
+	srv := httptest.NewUnstartedServer(h)
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	srv.Start()
+	defer srv.Close()
+
+	for _, path := range []string{"/bug", "/tard", "/abandon"} {
+		resp, err := http.Get(srv.URL + path)
+		if err != nil {
+			fmt.Println(path, "→ connexion coupée")
+			continue
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		fmt.Printf("%s → %d %q\n", path, resp.StatusCode, body)
+	}
+}
+```
+
+Sortie :
+
+```
+  journal : indice hors bornes (pile : true)
+/bug → 500 "erreur interne\n"
+  journal : trop tard (pile : true)
+/tard → 200 "début… erreur interne\n"
+/abandon → connexion coupée
+```
 
 ### Bibliothèques
 
@@ -336,6 +662,58 @@ req-1 GET /absent 404 19B 5ms
 7. **Récupérer les paniques sans journaliser la pile.**
 8. **Un middleware qui lit le corps** (`io.ReadAll(r.Body)`) sans le remettre : le handler reçoit un corps vide.
 
+Erreur 8 : le corps consommé par un middleware, puis remis en place.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+)
+
+func audit(restore bool) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<10)) // borné : on le garde en mémoire
+			if err != nil {
+				http.Error(w, "corps trop gros", http.StatusRequestEntityTooLarge)
+				return
+			}
+			fmt.Println("audit :", len(b), "octets")
+			if restore {
+				r.Body = io.NopCloser(bytes.NewReader(b))
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func main() {
+	echo := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.Copy(w, r.Body) })
+	for _, restore := range []bool{false, true} {
+		rec := httptest.NewRecorder()
+		audit(restore)(echo).ServeHTTP(rec, httptest.NewRequest("POST", "/", strings.NewReader("bonjour")))
+		fmt.Printf("restauré %t → le handler a lu %q\n", restore, rec.Body)
+	}
+}
+```
+
+Sortie :
+
+```
+audit : 7 octets
+restauré false → le handler a lu ""
+audit : 7 octets
+restauré true → le handler a lu "bonjour"
+```
+
 ## Bonnes pratiques Go
 
 - `func(http.Handler) http.Handler` ; configuration par closure.
@@ -343,6 +721,78 @@ req-1 GET /absent 404 19B 5ms
 - Enveloppes de `ResponseWriter` avec `Unwrap`.
 - Contexte pour les données de requête, avec accesseurs typés.
 - Dépendances (horloge, sortie, générateur) injectées : chaque middleware se teste seul.
+
+Un middleware testé seul, avec une horloge injectée.
+
+#### Programme complet
+
+```go
+// Fichier : slow.go
+package slow
+
+import (
+	"net/http"
+	"time"
+)
+
+// Warn appelle report pour toute requête qui dure plus de limit.
+func Warn(limit time.Duration, now func() time.Time, report func(path string, d time.Duration)) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			start := now()
+			defer func() { // defer : mesuré même si next panique
+				if d := now().Sub(start); d > limit {
+					report(r.URL.Path, d)
+				}
+			}()
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+```
+
+```go
+// Fichier : slow_test.go
+package slow
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"testing"
+	"time"
+)
+
+func TestWarn(t *testing.T) {
+	clock := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	var reports []string
+	mw := Warn(time.Second, func() time.Time { return clock },
+		func(p string, d time.Duration) { reports = append(reports, fmt.Sprint(p, " ", d)) })
+
+	// Le handler « dure » ce que dit la requête, en avançant l'horloge : aucune vraie attente.
+	h := mw(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		d, _ := time.ParseDuration(r.URL.Query().Get("d"))
+		clock = clock.Add(d)
+	}))
+	for _, target := range []string{"/rapide?d=10ms", "/limite?d=1s", "/lente?d=3s"} {
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", target, nil))
+	}
+	if want := []string{"/lente 3s"}; !slices.Equal(reports, want) {
+		t.Errorf("signalements = %q, attendu %q", reports, want)
+	}
+}
+```
+
+Sortie :
+
+```
+$ go test -v .
+=== RUN   TestWarn
+--- PASS: TestWarn (0.00s)
+PASS
+ok  	exemple	(cached)
+```
 
 ## Ce que je dois retenir
 

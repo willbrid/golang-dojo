@@ -24,6 +24,70 @@ entrée invalide — avec les outils du niveau 2 (leçon 6) : des **sentinelles*
 contexte. Il n'importe pas `net/http` et ne parle pas de 404. Le même domaine pourrait servir une CLI,
 un service gRPC (leçon 12), une tâche de fond.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+)
+
+var ErrFull = errors.New("salle complète") // sentinelle : un cas, sans donnée
+
+// SeatError porte des données : il faut un type.
+type SeatError struct{ Row, Max int }
+
+func (e *SeatError) Error() string {
+	return fmt.Sprintf("rang %d inexistant (maximum %d)", e.Row, e.Max)
+}
+
+type room struct{ free, rows int }
+
+func (r *room) book(row int) error {
+	if row < 1 || row > r.rows {
+		return &SeatError{row, r.rows}
+	}
+	if r.free == 0 {
+		return ErrFull
+	}
+	r.free--
+	return nil
+}
+
+// reserve ajoute du contexte ; %w garde l'erreur d'origine reconnaissable.
+func reserve(r *room, name string, row int) error {
+	if err := r.book(row); err != nil {
+		return fmt.Errorf("réservation de %s : %w", name, err)
+	}
+	return nil
+}
+
+func main() { // le même domaine, servi ici par une CLI : aucun 404 en vue
+	r := &room{free: 1, rows: 5}
+	for _, req := range []struct {
+		name string
+		row  int
+	}{{"awa", 2}, {"bob", 9}, {"cléo", 3}} {
+		err := reserve(r, req.name, req.row)
+		if se, ok := errors.AsType[*SeatError](err); ok {
+			fmt.Printf("%v | choisissez un rang de 1 à %d\n", err, se.Max)
+			continue
+		}
+		fmt.Printf("%v | complet : %t\n", err, errors.Is(err, ErrFull))
+	}
+}
+```
+
+Sortie :
+
+```
+<nil> | complet : false
+réservation de bob : rang 9 inexistant (maximum 5) | choisissez un rang de 1 à 5
+réservation de cléo : salle complète | complet : true
+```
+
 ### La traduction, à un seul endroit
 
 La couche HTTP traduit avec une fonction unique :
@@ -43,6 +107,74 @@ qu'il veut (`retrait de 1000 sur "alice" (solde 100) : solde insuffisant`) sans 
 Le cas `default` est le plus important : **toute erreur non reconnue est une erreur interne**, 500,
 sans détail. Une erreur de base de données, un fichier absent, un bug — le client n'a rien à en savoir,
 et ne peut rien y faire.
+
+Depuis Go 1.26, `errors.AsType[T]` évite de déclarer la variable à l'avance ; `errors.As`, employé plus haut, fait la même chose. L'ordre des `case` compte quand une erreur en enveloppe plusieurs.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/http"
+)
+
+var (
+	ErrNoStock = errors.New("stock épuisé")
+	ErrClosed  = errors.New("boutique fermée")
+)
+
+type QuantityError struct{ Got int }
+
+func (e *QuantityError) Error() string { return fmt.Sprint("quantité invalide : ", e.Got) }
+
+func statusOf(err error) int {
+	if err == nil {
+		return http.StatusOK
+	}
+	if _, ok := errors.AsType[*QuantityError](err); ok {
+		return http.StatusUnprocessableEntity
+	}
+	switch {
+	case errors.Is(err, ErrNoStock):
+		return http.StatusConflict
+	case errors.Is(err, ErrClosed):
+		return http.StatusServiceUnavailable
+	default: // inconnue : interne, sans détail
+		return http.StatusInternalServerError
+	}
+}
+
+func main() {
+	for _, err := range []error{
+		nil,
+		&QuantityError{-2},
+		fmt.Errorf("commande 7 : %w", fmt.Errorf("vis : %w", ErrNoStock)), // deux enveloppes
+		errors.Join(ErrClosed, ErrNoStock),                                // les deux : le premier case gagne
+		fmt.Errorf("commande 8 : %v", ErrNoStock),                         // ✗ %v : le lien est perdu
+		fs.ErrNotExist,
+		context.DeadlineExceeded, // non prévu ici ; la leçon 7 le traduit en 504
+	} {
+		fmt.Println(statusOf(err), "←", fmt.Sprintf("%q", fmt.Sprint(err)))
+	}
+}
+```
+
+Sortie :
+
+```
+200 ← "<nil>"
+422 ← "quantité invalide : -2"
+409 ← "commande 7 : vis : stock épuisé"
+409 ← "boutique fermée\nstock épuisé"
+500 ← "commande 8 : stock épuisé"
+500 ← "file does not exist"
+500 ← "context deadline exceeded"
+```
 
 ### Des handlers qui **rendent** leur erreur
 
@@ -68,6 +200,73 @@ dans les services Go qui n'utilisent pas de framework.
 Limite : si le handler a **déjà commencé** à écrire avant de rendre une erreur, il est trop tard pour
 le statut (leçon 2). Règle : un handler qui rend une erreur n'a rien écrit.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+)
+
+type handler func(w http.ResponseWriter, r *http.Request) error
+
+var errBadInput = errors.New("entrée invalide")
+
+func adapt(h handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		err := h(w, r)
+		switch {
+		case err == nil:
+		case errors.Is(err, errBadInput):
+			http.Error(w, "entrée invalide", http.StatusBadRequest)
+		default:
+			http.Error(w, "erreur interne", http.StatusInternalServerError)
+		}
+	})
+}
+
+// Style habituel : chaque erreur demande une écriture ET un return.
+func halfClassic(w http.ResponseWriter, r *http.Request) {
+	n, err := strconv.Atoi(r.URL.Query().Get("n"))
+	if err != nil {
+		http.Error(w, "entrée invalide", http.StatusBadRequest)
+		// ✗ return oublié : le compilateur ne dit rien
+	}
+	fmt.Fprint(w, n/2)
+}
+
+// Style « rend son erreur » : impossible de continuer par oubli, `return` porte l'erreur.
+func half(w http.ResponseWriter, r *http.Request) error {
+	n, err := strconv.Atoi(r.URL.Query().Get("n"))
+	if err != nil {
+		return fmt.Errorf("%w : n : %w", errBadInput, err)
+	}
+	fmt.Fprint(w, n/2)
+	return nil
+}
+
+func main() {
+	for _, target := range []string{"/?n=10", "/?n=dix"} {
+		classic, adapted := httptest.NewRecorder(), httptest.NewRecorder()
+		halfClassic(classic, httptest.NewRequest("GET", target, nil))
+		adapt(half).ServeHTTP(adapted, httptest.NewRequest("GET", target, nil))
+		fmt.Printf("%-8s classique %d %-22q adapté %d %q\n", target, classic.Code, classic.Body, adapted.Code, adapted.Body)
+	}
+}
+```
+
+Sortie :
+
+```
+/?n=10   classique 200 "5"                    adapté 200 "5"
+/?n=dix  classique 400 "entrée invalide\n0"   adapté 400 "entrée invalide\n"
+```
+
 ### Le format : *problem details* (RFC 9457)
 
 Plutôt que d'inventer un format, la RFC 9457 en propose un, avec le type de média
@@ -90,6 +289,75 @@ Plutôt que d'inventer un format, la RFC 9457 en propose un, avec le type de mé
 - `detail` : une explication propre à **cette** occurrence (sans secret) ;
 - des membres d'**extension** libres, comme `fields` pour les erreurs de validation champ par champ.
 
+Côté serveur, le corps ; côté client, le branchement sur `type` — jamais sur le titre, qui peut être reformulé ou traduit.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+)
+
+type problem struct {
+	Type   string `json:"type"`
+	Title  string `json:"title"`
+	Status int    `json:"status"`
+	Detail string `json:"detail,omitempty"`
+	// Membre d'extension, propre à ce type de problème.
+	Balance *int64 `json:"balance,omitempty"`
+}
+
+func (p problem) write(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(p.Status)
+	json.NewEncoder(w).Encode(p)
+}
+
+// explain est le code d'un CLIENT de l'API.
+func explain(res *http.Response) string {
+	if res.Header.Get("Content-Type") != "application/problem+json" {
+		return "réponse sans format d'erreur : " + res.Status
+	}
+	var p problem
+	if err := json.NewDecoder(res.Body).Decode(&p); err != nil {
+		return "corps illisible"
+	}
+	switch p.Type {
+	case "/problems/insufficient-funds":
+		return fmt.Sprintf("il vous reste %d centimes", *p.Balance)
+	default: // type inconnu : le titre et le statut suffisent
+		return fmt.Sprintf("%s (%d)", p.Title, p.Status)
+	}
+}
+
+func main() {
+	for _, p := range []problem{
+		{Type: "/problems/insufficient-funds", Title: "Solde insuffisant", Status: 409,
+			Detail: "le retrait demandé dépasse le solde", Balance: new(int64(1250))},
+		{Type: "/problems/maintenance", Title: "Service en maintenance", Status: 503},
+	} {
+		rec := httptest.NewRecorder()
+		p.write(rec)
+		fmt.Print(rec.Body)
+		fmt.Println("→", explain(rec.Result()))
+	}
+}
+```
+
+Sortie :
+
+```
+{"type":"/problems/insufficient-funds","title":"Solde insuffisant","status":409,"detail":"le retrait demandé dépasse le solde","balance":1250}
+→ il vous reste 1250 centimes
+{"type":"/problems/maintenance","title":"Service en maintenance","status":503}
+→ Service en maintenance (503)
+```
+
 ### Ne rien fuiter, tout journaliser
 
 | Va au client | Va au journal |
@@ -105,11 +373,110 @@ fichiers, adresses internes, versions de bibliothèques, piles d'appels. Ce sont
 Les erreurs 4xx sont des erreurs **du client** : inutile de les journaliser en erreur (au plus en
 debug, ou en métrique). Les 5xx sont **nos** erreurs : journal + métrique + alerte.
 
+Le journal utilise `log/slog`, détaillé au niveau 12 : des paires clé-valeur, un niveau par ligne. Relier les deux colonnes par l'identifiant de requête est l'objet de l'exercice E3.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+)
+
+var errNotFound = errors.New("facture introuvable")
+
+func respond(log *slog.Logger, w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, errNotFound) { // 4xx : la faute du client, niveau debug
+		log.Debug("requête refusée", "path", r.URL.Path, "err", err)
+		http.Error(w, "facture introuvable", http.StatusNotFound)
+		return
+	}
+	log.Error("requête en échec", "path", r.URL.Path, "err", err) // tout le détail reste ici
+	http.Error(w, "erreur interne", http.StatusInternalServerError)
+}
+
+func main() {
+	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
+		Level: slog.LevelInfo, // les lignes Debug ne sortent pas
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr { // sans l'heure, pour une sortie stable
+			if a.Key == slog.TimeKey {
+				return slog.Attr{}
+			}
+			return a
+		},
+	}))
+	for _, err := range []error{
+		fmt.Errorf("facture 9 : %w", errNotFound),
+		errors.New("open /srv/data/factures.db: permission denied"),
+	} {
+		rec := httptest.NewRecorder()
+		respond(log, rec, httptest.NewRequest("GET", "/invoices/9", nil), err)
+		fmt.Printf("client : %d %q, fuite : %t\n", rec.Code, rec.Body, strings.Contains(rec.Body.String(), "/srv"))
+	}
+}
+```
+
+Sortie :
+
+```
+client : 404 "facture introuvable\n", fuite : false
+level=ERROR msg="requête en échec" path=/invoices/9 err="open /srv/data/factures.db: permission denied"
+client : 500 "erreur interne\n", fuite : false
+```
+
 ### 404 ou 403 ?
 
 Quand un utilisateur demande une ressource qui existe mais ne lui appartient pas, répondre **403**
 révèle qu'elle existe. Pour des ressources sensibles, on répond **404** — comme si elle n'existait pas.
 C'est une décision de sécurité, à prendre consciemment.
+
+Le programme se met à la place d'un curieux qui essaie des identifiants. Écrire le côté serveur est l'exercice E4.
+
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+func main() {
+	// Les documents 3, 4 et 8 existent et appartiennent à quelqu'un d'autre.
+	private := map[int]bool{3: true, 4: true, 8: true}
+
+	answers := map[string]func(id int) int{
+		"403 si interdit": func(id int) int {
+			if private[id] {
+				return 403
+			}
+			return 404
+		},
+		"404 toujours": func(int) int { return 404 },
+	}
+	for _, policy := range []string{"403 si interdit", "404 toujours"} {
+		var known []int
+		for id := 1; id <= 10; id++ { // l'attaquant n'observe que le statut
+			if answers[policy](id) != 404 {
+				known = append(known, id)
+			}
+		}
+		fmt.Printf("%-16s documents dont l'existence est révélée : %v\n", policy, known)
+	}
+}
+```
+
+Sortie :
+
+```
+403 si interdit  documents dont l'existence est révélée : [3 4 8]
+404 toujours     documents dont l'existence est révélée : []
+```
 
 ## Exemple
 
@@ -128,6 +495,7 @@ package account
 import (
 	"errors"
 	"fmt"
+	"sync"
 )
 
 var (
@@ -143,7 +511,8 @@ type ValidationError struct {
 func (e *ValidationError) Error() string { return fmt.Sprintf("entrée invalide : %v", e.Fields) }
 
 type Service struct {
-	balances map[string]int64
+	mu       sync.Mutex
+	balances map[string]int64 // protégé par mu : les handlers sont concurrents (leçon 1)
 }
 
 func NewService(b map[string]int64) *Service { return &Service{balances: b} }
@@ -159,6 +528,8 @@ func (s *Service) Withdraw(id string, amount int64) (int64, error) {
 	if len(fields) > 0 {
 		return 0, &ValidationError{Fields: fields}
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	bal, ok := s.balances[id]
 	if !ok {
 		return 0, fmt.Errorf("retrait sur %q : %w", id, ErrNotFound)
@@ -253,7 +624,8 @@ func Withdraw(svc *account.Service) HandlerFunc {
 			return err
 		}
 		w.Header().Set("Content-Type", "application/json")
-		return json.NewEncoder(w).Encode(map[string]int64{"balance": bal})
+		json.NewEncoder(w).Encode(map[string]int64{"balance": bal})
+		return nil // la réponse est partie : une erreur d'écriture (client parti) n'est plus à traduire
 	}
 }
 ```
@@ -321,7 +693,8 @@ test vérifie que l'adresse `10.0.3.7` est dans le **journal**, et nulle part da
 | `default` → 500 sans détail | L'erreur `pq: connection refused …` ne sort jamais vers le client. |
 | Journal seulement pour les 5xx | Les erreurs client ne polluent pas le journal d'erreurs. |
 | `Adapt` | Les handlers font `return err` ; l'écriture d'erreur est centralisée. |
-| JSON illisible → `ValidationError` | Une seule forme d'erreur d'entrée pour le client. |
+| JSON illisible → `ValidationError` | Une seule forme d'erreur d'entrée pour le client. Le statut est donc 422, là où la leçon 2 rendait 400 : les deux se défendent, l'important est de n'en choisir qu'un par API. |
+| `mu` dans `Service` | Lire le solde puis l'écrire doit être **une** section critique, sinon deux retraits simultanés passent tous les deux (N6 L6). |
 | `application/problem+json` | Le type de média de la RFC : les clients peuvent le reconnaître. |
 
 ## Erreurs fréquentes
@@ -335,6 +708,59 @@ test vérifie que l'adresse `10.0.3.7` est dans le **journal**, et nulle part da
 7. **Écrire une partie de la réponse puis rendre une erreur.**
 8. **403 qui révèle l'existence** d'une ressource privée.
 
+Erreur 5, vue par un test qui parcourt des erreurs de natures différentes : « tout en 500 » alerte pour une faute de frappe du client, « tout en 400 » cache une panne.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+)
+
+var errInput = errors.New("âge négatif")
+
+func main() {
+	errDB := errors.New("base injoignable")
+	policies := []struct {
+		name string
+		of   func(error) int
+	}{
+		{"tout en 500", func(error) int { return 500 }},
+		{"tout en 400", func(error) int { return 400 }},
+		{"traduit", func(err error) int {
+			if errors.Is(err, errInput) {
+				return 422
+			}
+			return 500
+		}},
+	}
+	for _, p := range policies {
+		alerts, missed := 0, 0
+		for _, err := range []error{errInput, errInput, errInput, errDB} { // 3 fautes du client, 1 panne
+			ours := p.of(err) >= 500
+			switch {
+			case ours && errors.Is(err, errInput):
+				alerts++
+			case !ours && !errors.Is(err, errInput):
+				missed++
+			}
+		}
+		fmt.Printf("%-12s fausses alertes : %d, pannes passées inaperçues : %d\n", p.name, alerts, missed)
+	}
+}
+```
+
+Sortie :
+
+```
+tout en 500  fausses alertes : 3, pannes passées inaperçues : 0
+tout en 400  fausses alertes : 0, pannes passées inaperçues : 1
+traduit      fausses alertes : 0, pannes passées inaperçues : 0
+```
+
 ## Bonnes pratiques Go
 
 - Domaine : sentinelles et types d'erreur, `%w`, aucune notion de transport.
@@ -343,6 +769,94 @@ test vérifie que l'adresse `10.0.3.7` est dans le **journal**, et nulle part da
 - RFC 9457 pour le format ; `type` stable comme contrat.
 - 5xx : journal complet + identifiant de requête ; client : message générique + identifiant.
 - Un test par catégorie d'erreur, dont un qui vérifie l'**absence** de fuite.
+
+Un test par catégorie, dont un qui vérifie l'absence de fuite.
+
+#### Programme complet
+
+```go
+// Fichier : problem.go
+package web
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+)
+
+var ErrLocked = errors.New("dossier verrouillé") // viendrait du paquet de domaine
+
+func Fail(journal io.Writer, w http.ResponseWriter, err error) {
+	status, typ := http.StatusInternalServerError, "/problems/internal"
+	if errors.Is(err, ErrLocked) {
+		status, typ = http.StatusConflict, "/problems/locked"
+	}
+	if status >= 500 {
+		io.WriteString(journal, err.Error())
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(map[string]any{"type": typ, "status": status, "title": http.StatusText(status)})
+}
+```
+
+```go
+// Fichier : problem_test.go
+package web
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestFail(t *testing.T) {
+	const secret = "/srv/data/clients.db"
+	for _, tt := range []struct {
+		name   string
+		err    error
+		status int
+		typ    string
+		logged bool
+	}{
+		{"connue", fmt.Errorf("dossier %s : %w", secret, ErrLocked), 409, "/problems/locked", false},
+		{"inconnue", errors.New("open " + secret + ": no such file"), 500, "/problems/internal", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var journal bytes.Buffer
+			rec := httptest.NewRecorder()
+			Fail(&journal, rec, tt.err)
+			if rec.Code != tt.status || !strings.Contains(rec.Body.String(), tt.typ) {
+				t.Errorf("= %d %s", rec.Code, rec.Body)
+			}
+			if strings.Contains(rec.Body.String(), secret) {
+				t.Errorf("fuite vers le client : %s", rec.Body)
+			}
+			if got := strings.Contains(journal.String(), secret); got != tt.logged {
+				t.Errorf("détail journalisé = %t", got)
+			}
+		})
+	}
+}
+```
+
+Sortie :
+
+```
+$ go test -v .
+=== RUN   TestFail
+=== RUN   TestFail/connue
+=== RUN   TestFail/inconnue
+--- PASS: TestFail (0.00s)
+    --- PASS: TestFail/connue (0.00s)
+    --- PASS: TestFail/inconnue (0.00s)
+PASS
+ok  	exemple	(cached)
+```
 
 ## Ce que je dois retenir
 
