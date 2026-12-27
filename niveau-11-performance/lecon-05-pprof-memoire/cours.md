@@ -30,6 +30,55 @@
 Tous sont servis par `net/http/pprof` (`/debug/pprof/heap`, `/debug/pprof/block`, `/debug/pprof/mutex`,
 `/debug/pprof/goroutineleak`…), sur l'adresse d'administration (leçon 4).
 
+Le paquet `runtime/pprof` connaît la liste des profils. On voit aussi lesquels sont vides tant qu'on ne les a pas activés.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"runtime/pprof"
+	"sync"
+	"time"
+)
+
+var sink []byte
+
+func main() {
+	// Un peu d'activité de chaque sorte : allocations, attente sur un canal, verrou disputé.
+	for range 100 {
+		sink = make([]byte, 1<<20)
+	}
+	ch := make(chan int)
+	go func() { time.Sleep(5 * time.Millisecond); ch <- 1 }()
+	<-ch
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() { mu.Lock(); time.Sleep(2 * time.Millisecond); mu.Unlock() })
+	}
+	wg.Wait()
+
+	for _, p := range pprof.Profiles() { // triés par nom ; le profil CPU n'y est pas, il a sa propre API
+		fmt.Printf("%-14s contient quelque chose : %t\n", p.Name(), p.Count() > 0)
+	}
+}
+```
+
+Sortie :
+
+```
+allocs         contient quelque chose : true
+block          contient quelque chose : false
+goroutine      contient quelque chose : true
+goroutineleak  contient quelque chose : false
+heap           contient quelque chose : true
+mutex          contient quelque chose : false
+threadcreate   contient quelque chose : true
+```
+
 ### La mémoire
 
 Le profil mémoire échantillonne les allocations (une tous les 512 Kio alloués en moyenne) et enregistre la
@@ -54,6 +103,82 @@ Mesuré sur l'exemple (`go test -bench Report -memprofile mem.out`, puis
 recopie toute la chaîne). En `inuse_space`, en revanche, le profil ne montre presque rien de `Report` : ces
 chaînes sont toutes mortes. Les deux vues répondent à deux questions différentes.
 
+Les deux vues, lues directement dans les enregistrements du *runtime* : une fonction qui alloue beaucoup sans rien garder, une autre qui alloue peu et garde tout.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"runtime"
+	"strings"
+)
+
+var (
+	sink []byte
+	kept [][]byte
+)
+
+//go:noinline
+func churn() { // fait travailler le GC
+	for range 200 {
+		sink = make([]byte, 256<<10)
+	}
+	sink = nil
+}
+
+//go:noinline
+func retain() { // occupe la mémoire
+	for range 20 {
+		kept = append(kept, make([]byte, 256<<10))
+	}
+}
+
+// profile additionne, par fonction de main, les octets alloués et encore vivants.
+func profile() map[string][2]int64 {
+	runtime.GC() // les vues inuse datent du dernier cycle…
+	runtime.GC() // … et sont publiées au suivant
+	records := make([]runtime.MemProfileRecord, 1000)
+	n, _ := runtime.MemProfile(records, true)
+	out := map[string][2]int64{}
+	for _, r := range records[:n] {
+		frames := runtime.CallersFrames(r.Stack())
+		for {
+			f, more := frames.Next()
+			if strings.HasPrefix(f.Function, "main.") && f.Function != "main.main" {
+				v := out[f.Function]
+				out[f.Function] = [2]int64{v[0] + r.AllocBytes, v[1] + r.InUseBytes()}
+				break
+			}
+			if !more {
+				break
+			}
+		}
+	}
+	return out
+}
+
+func main() {
+	runtime.MemProfileRate = 1 // tout enregistrer : pour la démonstration seulement
+	churn()
+	retain()
+	p := profile()
+	for _, f := range []string{"main.churn", "main.retain"} {
+		fmt.Printf("%-12s alloc_space %2d Mio   inuse_space %d Mio\n", f, p[f][0]>>20, p[f][1]>>20)
+	}
+	runtime.KeepAlive(kept)
+}
+```
+
+Sortie :
+
+```
+main.churn   alloc_space 50 Mio   inuse_space 0 Mio
+main.retain  alloc_space  5 Mio   inuse_space 5 Mio
+```
+
 ### Le blocage
 
 Le profil de **blocage** enregistre le temps que les goroutines passent **à attendre** : envoi ou réception
@@ -71,6 +196,56 @@ La moitié du temps mesuré est l'attente du **cadre de test** lui-même (`main.
 benchmark) : du bruit, qu'on écarte avec `-focus` ou en lisant `list`. L'autre moitié est la ligne 55 : le
 producteur attend que le consommateur lent soit prêt. Le profil CPU de ce même code serait presque vide —
 le programme est lent sans travailler.
+
+Avant l'activation, rien n'est enregistré. Après, on retrouve la fonction qui attend sur le canal, mais pas celle qui dort : `time.Sleep` n'est pas un blocage sur une primitive de synchronisation.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"runtime"
+	"runtime/pprof"
+	"strings"
+	"time"
+)
+
+//go:noinline
+func waitOnChannel() {
+	ch := make(chan int)
+	go func() { time.Sleep(10 * time.Millisecond); close(ch) }()
+	<-ch
+}
+
+//go:noinline
+func justSleep() { time.Sleep(10 * time.Millisecond) }
+
+func seen(name string) bool {
+	var b strings.Builder
+	pprof.Lookup("block").WriteTo(&b, 1)
+	return strings.Contains(b.String(), name)
+}
+
+func main() {
+	waitOnChannel()
+	fmt.Println("profil inactif : waitOnChannel", seen("main.waitOnChannel"))
+
+	runtime.SetBlockProfileRate(1) // tous les événements ; à échantillonner en production
+	defer runtime.SetBlockProfileRate(0)
+	waitOnChannel()
+	justSleep()
+	fmt.Println("profil actif   : waitOnChannel", seen("main.waitOnChannel"), "| justSleep", seen("main.justSleep"))
+}
+```
+
+Sortie :
+
+```
+profil inactif : waitOnChannel false
+profil actif   : waitOnChannel true | justSleep false
+```
 
 ### La contention des verrous
 
@@ -91,6 +266,78 @@ ce que la fonction fait **pendant** qu'elle tient le verrou : `slowSquare`, un c
 Corrections typiques : sortir le calcul de la section critique, `sync.RWMutex` pour les lectures,
 découper le verrou (un par fragment de la map), ou `sync.Map` pour certains profils d'accès.
 
+Le temps d'attente est attribué à celui qui **tenait** le verrou, pas à ceux qui ont attendu. Ici, `quick` attend sans cesse, mais c'est `slow` que le profil désigne.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+)
+
+var mu sync.Mutex
+
+//go:noinline
+func slow() { mu.Lock(); time.Sleep(2 * time.Millisecond); mu.Unlock() }
+
+//go:noinline
+func quick() { mu.Lock(); mu.Unlock() }
+
+func delays() map[string]int64 {
+	records := make([]runtime.BlockProfileRecord, 1000)
+	n, _ := runtime.MutexProfile(records)
+	out := map[string]int64{}
+	for _, r := range records[:n] {
+		frames := runtime.CallersFrames(r.Stack())
+		for more := true; more; {
+			var f runtime.Frame
+			f, more = frames.Next()
+			if f.Function == "main.slow" || f.Function == "main.quick" {
+				out[strings.TrimPrefix(f.Function, "main.")] += r.Cycles
+			}
+		}
+	}
+	return out
+}
+
+func main() {
+	runtime.SetMutexProfileFraction(1) // chaque contention
+	defer runtime.SetMutexProfileFraction(0)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 50 {
+			slow()
+			time.Sleep(100 * time.Microsecond)
+		}
+	})
+	for range 3 {
+		wg.Go(func() {
+			for range 200 {
+				quick()
+				time.Sleep(50 * time.Microsecond)
+			}
+		})
+	}
+	wg.Wait()
+	d := delays()
+	fmt.Println("attente attribuée à slow :", d["slow"] > 0)
+	fmt.Println("au moins 10 fois plus qu'à quick, qui est pourtant appelée bien plus souvent :", d["slow"] > 10*d["quick"])
+}
+```
+
+Sortie :
+
+```
+attente attribuée à slow : true
+au moins 10 fois plus qu'à quick, qui est pourtant appelée bien plus souvent : true
+```
+
 ### Les fuites de goroutines : `goroutineleak` (Go 1.27)
 
 Le profil `goroutine` liste **toutes** les goroutines et leur pile ; utile, mais dans un service qui en
@@ -110,11 +357,69 @@ Dix appels à `FirstOf3`, deux perdantes à chaque fois : 20 fuites, toutes à l
 boucle (`go func() { ch <- i }()`) au lieu de la passer en paramètre (`go func(v int) { ch <- v }(i)`).
 Avec la capture, le profil indiquait **`total 0`**, alors que les goroutines fuyaient exactement de la même
 façon. Mesuré sur des variantes : `ch <- 7` (constante) → fuites détectées ; `ch <- v` (paramètre) →
-détectées ; `ch <- i` (variable de boucle capturée) → **non détectées**. Le profil ne produit pas de faux
+détectées ; `ch <- i` (variable de boucle capturée) → **non détectées**. (La boucle n'y est pour rien : le défi de cette
+leçon cherche la vraie cause.) Le profil ne produit pas de faux
 positif (une goroutine listée est vraiment perdue), mais il peut produire des **faux négatifs** : son
 silence ne prouve pas l'absence de fuite. Les autres outils restent nécessaires : le nombre de goroutines
 dans le temps (`runtime.NumGoroutine`, une métrique), le profil `goroutine` complet, `testing/synctest` en
 test (N6 L10).
+
+« Bloquée » ne veut pas dire « fuie ». Si le canal est encore accessible depuis une variable globale, quelqu'un **pourrait** la débloquer : le profil ne la signale pas.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"runtime"
+	"runtime/pprof"
+	"strings"
+	"time"
+)
+
+var registry = map[string]chan int{} // toujours atteignable
+
+func forgotten() {
+	ch := make(chan int)
+	go func() { <-ch }() // plus personne n'a ch au retour de la fonction
+}
+
+func registered() {
+	ch := make(chan int)
+	registry["en attente"] = ch
+	go func() { <-ch }()
+}
+
+func leaked() (total int) {
+	var b strings.Builder
+	pprof.Lookup("goroutineleak").WriteTo(&b, 1)
+	fmt.Sscanf(b.String(), "goroutineleak profile: total %d", &total)
+	return total
+}
+
+func main() {
+	for range 3 {
+		forgotten()
+	}
+	registered()
+	time.Sleep(20 * time.Millisecond) // leur laisser le temps de se bloquer
+	fmt.Println("goroutines bloquées :", runtime.NumGoroutine()-1)
+	fmt.Println("prouvées fuies      :", leaked())
+
+	delete(registry, "en attente") // plus aucun chemin vers ce canal
+	fmt.Println("après le delete     :", leaked())
+}
+```
+
+Sortie :
+
+```
+goroutines bloquées : 4
+prouvées fuies      : 3
+après le delete     : 4
+```
 
 ### Quand ne pas les activer
 
@@ -122,6 +427,70 @@ Les profils de blocage et de contention ont un coût : en production, on les act
 **échantillonnage** (`SetBlockProfileRate(1_000_000)` : un événement par milliseconde d'attente environ ;
 `SetMutexProfileFraction(100)`), ou seulement le temps d'une enquête. Le profil mémoire est actif en
 permanence à un taux qui ne coûte presque rien.
+
+Les réglages par défaut, et une fonction qui n'active les profils que **le temps d'une enquête**.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"runtime"
+	"runtime/pprof"
+	"strings"
+	"sync"
+	"time"
+)
+
+// investigate active blocage et contention pendant f, puis remet tout à l'arrêt, même en cas de panique.
+func investigate(blockRate, mutexFraction int, f func()) string {
+	runtime.SetBlockProfileRate(blockRate)
+	previous := runtime.SetMutexProfileFraction(mutexFraction)
+	defer func() {
+		runtime.SetBlockProfileRate(0)
+		runtime.SetMutexProfileFraction(previous)
+	}()
+	f()
+	var b strings.Builder
+	pprof.Lookup("mutex").WriteTo(&b, 1)
+	return b.String()
+}
+
+func contended() {
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 20 {
+				mu.Lock()
+				time.Sleep(100 * time.Microsecond)
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func main() {
+	fmt.Println("mémoire : un échantillon tous les", runtime.MemProfileRate>>10, "Kio alloués en moyenne")
+	fmt.Println("contention, au départ :", runtime.SetMutexProfileFraction(-1), "(une valeur négative ne change rien)")
+
+	report := investigate(1_000_000, 1, contended)
+	fmt.Println("pendant l'enquête, contended apparaît :", strings.Contains(report, "main.contended"))
+	fmt.Println("contention, après     :", runtime.SetMutexProfileFraction(-1))
+}
+```
+
+Sortie :
+
+```
+mémoire : un échantillon tous les 512 Kio alloués en moyenne
+contention, au départ : 0 (une valeur négative ne change rien)
+pendant l'enquête, contended apparaît : true
+contention, après     : 0
+```
 
 ## Exemple
 
@@ -290,6 +659,72 @@ Les extraits de profils de l'explication proviennent de ces commandes.
 6. **Prendre l'attente du cadre de test** (`main.main`) pour un problème du code.
 7. **Conclure qu'il n'y a pas de fuite** parce que `goroutineleak` affiche `total 0`.
 
+L'erreur 7 : ces goroutines s'accumulent, et le profil de fuites affiche 0, à juste titre : elles ne sont pas bloquées pour toujours, seulement endormies pour une heure. C'est le **nombre** de goroutines, suivi dans le temps, qui alerte.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"runtime"
+	"runtime/pprof"
+	"strings"
+	"time"
+)
+
+func handleBad() { // FAUTE : le rappel survit à la requête
+	go func() { time.Sleep(time.Hour); fmt.Println("rappel") }()
+}
+
+func handleGood(ctx context.Context) { // CORRIGÉ : il s'arrête avec elle
+	go func() {
+		select {
+		case <-time.After(time.Hour):
+			fmt.Println("rappel")
+		case <-ctx.Done():
+		}
+	}()
+}
+
+func leaked() (total int) {
+	var b strings.Builder
+	pprof.Lookup("goroutineleak").WriteTo(&b, 1)
+	fmt.Sscanf(b.String(), "goroutineleak profile: total %d", &total)
+	return total
+}
+
+func growth(handle func()) (steps []int) {
+	base := runtime.NumGoroutine()
+	for range 4 {
+		for range 100 {
+			handle()
+		}
+		time.Sleep(10 * time.Millisecond)
+		steps = append(steps, runtime.NumGoroutine()-base)
+	}
+	return steps
+}
+
+func main() {
+	fmt.Println("mauvais :", growth(handleBad), "| goroutineleak :", leaked())
+	fmt.Println("corrigé :", growth(func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel() // la requête est finie
+		handleGood(ctx)
+	}))
+}
+```
+
+Sortie :
+
+```
+mauvais : [100 200 300 400] | goroutineleak : 0
+corrigé : [0 0 0 0]
+```
+
 ## Bonnes pratiques Go
 
 - Choisir le profil d'après le symptôme (tableau ci-dessus).
@@ -298,6 +733,81 @@ Les extraits de profils de l'explication proviennent de ces commandes.
 - Sections critiques courtes : rien de lent sous un verrou.
 - `goroutineleak` + nombre de goroutines en métrique + `synctest` en test : aucun ne suffit seul.
 - Passer les valeurs aux goroutines en paramètre quand on veut que leurs fuites soient détectables.
+
+Comparer deux instants vaut mieux que lire un seul profil : c'est ce que fait `go tool pprof -base ancien nouveau`. Le même calcul, en quelques lignes : seule la fonction qui **accumule** ressort.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"maps"
+	"runtime"
+	"slices"
+)
+
+var (
+	config  [][]byte
+	history [][]byte
+)
+
+//go:noinline
+func loadConfig() { // gros, mais stable
+	for range 40 {
+		config = append(config, make([]byte, 256<<10))
+	}
+}
+
+//go:noinline
+func handle() { history = append(history, make([]byte, 64<<10)) } // petit, mais jamais libéré
+
+func inUse() map[string]int64 {
+	runtime.GC()
+	runtime.GC()
+	records := make([]runtime.MemProfileRecord, 1000)
+	n, _ := runtime.MemProfile(records, false)
+	out := map[string]int64{}
+	for _, r := range records[:n] {
+		frames := runtime.CallersFrames(r.Stack())
+		for more := true; more; { // les premières fonctions de la pile sont celles du runtime
+			var f runtime.Frame
+			f, more = frames.Next()
+			if f.Function == "main.loadConfig" || f.Function == "main.handle" {
+				out[f.Function] += r.InUseBytes()
+			}
+		}
+	}
+	return out
+}
+
+func main() {
+	runtime.MemProfileRate = 1
+	loadConfig()
+	for range 16 {
+		handle()
+	}
+	before := inUse()
+	for range 32 {
+		handle()
+	}
+	after := inUse()
+	for _, f := range slices.Sorted(maps.Keys(after)) {
+		fmt.Printf("%-16s vivant %5d Kio   depuis le premier profil : %+d Kio\n",
+			f, after[f]>>10, (after[f]-before[f])>>10)
+	}
+	runtime.KeepAlive(config)
+	runtime.KeepAlive(history)
+}
+```
+
+Sortie :
+
+```
+main.handle      vivant  3073 Kio   depuis le premier profil : +2049 Kio
+main.loadConfig  vivant 10241 Kio   depuis le premier profil : +0 Kio
+```
 
 ## Ce que je dois retenir
 

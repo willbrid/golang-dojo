@@ -50,6 +50,71 @@ pile d'appels en cours. Une fonction qui apparaît dans 40 % des échantillons a
 processeur. Il faut donc assez d'échantillons (quelques secondes de travail) pour que les proportions soient
 fiables.
 
+Les deux dernières façons, réunies dans un programme : un profil écrit en mémoire, puis les routes `/debug/pprof/` sur un `ServeMux` d'administration. L'adresse publique, elle, ne les connaît pas.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	httppprof "net/http/pprof"
+	"runtime/pprof"
+	"time"
+)
+
+func busy(d time.Duration) (n int) {
+	for stop := time.Now().Add(d); time.Now().Before(stop); {
+		n++
+	}
+	return n
+}
+
+func main() {
+	var buf bytes.Buffer // un fichier, d'ordinaire
+	if err := pprof.StartCPUProfile(&buf); err != nil {
+		fmt.Println(err)
+		return
+	}
+	fmt.Println("un second profil en même temps :", pprof.StartCPUProfile(&bytes.Buffer{}))
+	busy(200 * time.Millisecond)
+	pprof.StopCPUProfile() // sans lui, le profil est incomplet
+	fmt.Println("profil écrit, compressé (gzip) :", bytes.HasPrefix(buf.Bytes(), []byte{0x1f, 0x8b}))
+
+	admin := http.NewServeMux() // sans http.DefaultServeMux : on choisit ce qu'on expose, et où
+	admin.HandleFunc("GET /debug/pprof/", httppprof.Index)
+	admin.HandleFunc("GET /debug/pprof/profile", httppprof.Profile)
+	public := http.NewServeMux()
+	public.HandleFunc("GET /{$}", func(http.ResponseWriter, *http.Request) {})
+
+	for _, c := range []struct {
+		name string
+		h    http.Handler
+	}{{"administration", admin}, {"public", public}} {
+		for _, path := range []string{"/debug/pprof/", "/debug/pprof/heap"} {
+			rec := httptest.NewRecorder()
+			c.h.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+			fmt.Printf("%-14s %-18s → %d\n", c.name, path, rec.Code)
+		}
+	}
+}
+```
+
+Sortie :
+
+```
+un second profil en même temps : cpu profiling already in use
+profil écrit, compressé (gzip) : true
+administration /debug/pprof/      → 200
+administration /debug/pprof/heap  → 200
+public         /debug/pprof/      → 404
+public         /debug/pprof/heap  → 404
+```
+
 ### Lire : *flat* et *cum*
 
 ```
@@ -80,6 +145,70 @@ proportionnelle à son temps cumulé. pprof dessine la racine en haut et les fon
 les rectangles restés larges tout en bas sont les cibles. (La vue
 graphique demande Graphviz ; le *flamegraph* et `top` non.)
 
+D'où viennent ces deux colonnes ? On refait le calcul à partir de dix échantillons, comme le fait `pprof`.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"cmp"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+)
+
+// Chaque échantillon : une pile d'appels, de la racine à la fonction en cours.
+var samples = strings.Fields(strings.Repeat("main;TopSlow;MustCompile;appendRange ", 4) +
+	strings.Repeat("main;TopSlow;MustCompile;memmove ", 2) +
+	strings.Repeat("main;TopSlow;FindAllString ", 2) +
+	"main;TopSlow;memmove main;TopSlow")
+
+func main() {
+	flat, cum := map[string]int{}, map[string]int{}
+	for _, s := range samples {
+		stack := strings.Split(s, ";")
+		flat[stack[len(stack)-1]]++ // la feuille : c'est elle qui tournait
+		seen := map[string]bool{}
+		for _, f := range stack {
+			if !seen[f] { // une fonction récursive ne compte qu'une fois par échantillon
+				seen[f] = true
+				cum[f]++
+			}
+		}
+	}
+	for _, view := range []struct {
+		name string
+		by   map[string]int
+	}{{"top (trié par flat)", flat}, {"top -cum", cum}} {
+		fmt.Println(view.name)
+		names := slices.SortedFunc(maps.Keys(cum), func(a, b string) int {
+			return cmp.Or(cmp.Compare(view.by[b], view.by[a]), cmp.Compare(a, b))
+		})
+		for _, f := range names[:4] {
+			fmt.Printf("  flat %3d %%   cum %3d %%   %s\n", flat[f]*10, cum[f]*10, f)
+		}
+	}
+}
+```
+
+Sortie :
+
+```
+top (trié par flat)
+  flat  40 %   cum  40 %   appendRange
+  flat  30 %   cum  30 %   memmove
+  flat  20 %   cum  20 %   FindAllString
+  flat  10 %   cum 100 %   TopSlow
+top -cum
+  flat  10 %   cum 100 %   TopSlow
+  flat   0 %   cum 100 %   main
+  flat   0 %   cum  60 %   MustCompile
+  flat  40 %   cum  40 %   appendRange
+```
+
 ### La boucle de travail
 
 1. **Profiler** sur une charge réaliste.
@@ -99,6 +228,87 @@ C'est exactement le déroulement de l'exemple :
 Trois profils, trois cibles différentes, un facteur 16 au total. Deviner aurait mené ailleurs : ni le tri
 final ni la map, qu'on soupçonne volontiers, n'apparaissent en tête.
 
+La même démarche sur un autre problème, dédoublonner une liste. À chaque étape : même résultat d'abord, puis la mesure.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"math/rand/v2"
+	"slices"
+	"time"
+)
+
+// v1 : le profil désignerait slices.Contains, appelé n fois sur une liste qui grandit.
+func dedupScan(xs []int) (out []int) {
+	for _, x := range xs {
+		if !slices.Contains(out, x) {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// v2 : une map à la place. Nouveau premier poste : la croissance de la map.
+func dedupMap(xs []int) (out []int) {
+	seen := map[int]bool{}
+	for _, x := range xs {
+		if !seen[x] {
+			seen[x] = true
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// v3 : tailles prévues d'avance.
+func dedupSized(xs []int) []int {
+	seen := make(map[int]struct{}, len(xs))
+	out := make([]int, 0, len(xs))
+	for _, x := range xs {
+		if _, ok := seen[x]; !ok {
+			seen[x] = struct{}{}
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+func best(f func([]int) []int, xs []int) time.Duration {
+	var ds []time.Duration
+	for range 5 {
+		start := time.Now()
+		f(xs)
+		ds = append(ds, time.Since(start))
+	}
+	return slices.Min(ds)
+}
+
+func main() {
+	r := rand.New(rand.NewPCG(1, 2))
+	xs := make([]int, 20_000)
+	for i := range xs {
+		xs[i] = r.IntN(1 << 40)
+	}
+	want := dedupScan(xs)
+	fmt.Println("v2 : même résultat", slices.Equal(dedupMap(xs), want), "| v3 : même résultat", slices.Equal(dedupSized(xs), want))
+	t1, t2, t3 := best(dedupScan, xs), best(dedupMap, xs), best(dedupSized, xs)
+	fmt.Println("v2 au moins 10 fois plus rapide que v1 :", t2*10 < t1)
+	fmt.Println("v3 plus rapide que v2, mais de bien moins :", t3 < t2 && t3*10 > t2)
+}
+```
+
+Sortie :
+
+```
+v2 : même résultat true | v3 : même résultat true
+v2 au moins 10 fois plus rapide que v1 : true
+v3 plus rapide que v2, mais de bien moins : true
+```
+
 ### L'optimisation guidée par profil (PGO)
 
 Le compilateur Go sait utiliser un profil CPU pour mieux optimiser (*inlining* plus agressif des fonctions
@@ -108,12 +318,116 @@ par l'équipe Go sont de l'ordre de 2 à 14 % ; ils dépendent du programme et s
 un gain **gratuit** une fois le profil collecté, mais pas un substitut à la correction d'un algorithme
 coûteux.
 
+Un programme qui produit son propre profil, puis la preuve que `go build` l'a utilisé : le réglage `-pgo` est inscrit dans le binaire. (Le gain, lui, se mesure : exercice 5.)
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"log"
+	"os"
+	"runtime/pprof"
+	"strings"
+	"time"
+)
+
+func count(text string) map[string]int {
+	m := map[string]int{}
+	for w := range strings.FieldsSeq(text) {
+		m[strings.ToLower(w)]++
+	}
+	return m
+}
+
+func main() {
+	f, err := os.Create("default.pgo") // en vrai : un profil venu de la PRODUCTION
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := pprof.StartCPUProfile(f); err != nil {
+		log.Fatal(err)
+	}
+	text := strings.Repeat("Le chat et le chien ", 1000)
+	for stop := time.Now().Add(time.Second); time.Now().Before(stop); {
+		count(text)
+	}
+	pprof.StopCPUProfile()
+	if err := f.Close(); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("default.pgo écrit")
+}
+```
+
+Sortie :
+
+```
+$ go build -o app . && go version -m app | grep -c -- -pgo=
+0
+$ ./app
+default.pgo écrit
+$ go build -o app . && go version -m app | grep -c -- -pgo=
+1
+$ go build -pgo=off -o app . && go version -m app | grep -c -- -pgo=
+0
+```
+
 ### Quand ne pas profiler… et ce qu'il ne montre pas
 
 - Le profil CPU ne montre que le temps **processeur**. Une requête lente parce qu'elle **attend** (la base,
   le réseau, un verrou) n'y apparaît pas : il faut le profil de blocage (leçon 5) ou une trace (N10 L10).
 - Sur une charge irréaliste (dix entrées au lieu de dix mille), le profil désigne de faux coupables.
 - Pas besoin de profil pour un programme dont la performance est suffisante.
+
+Le temps écoulé et le temps **processeur** du processus (`getrusage`, sous Linux et macOS), pour un travail qui calcule et pour un travail qui attend.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"syscall"
+	"time"
+)
+
+func cpu() time.Duration {
+	var u syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &u); err != nil {
+		panic(err)
+	}
+	return time.Duration(u.Utime.Nano() + u.Stime.Nano())
+}
+
+func measure(name string, f func()) {
+	c0, t0 := cpu(), time.Now()
+	f()
+	c, t := cpu()-c0, time.Since(t0)
+	fmt.Printf("%-8s dure au moins 200 ms : %-5t  occupe le processeur plus de la moitié du temps : %t\n",
+		name, t >= 200*time.Millisecond, c > t/2)
+}
+
+func main() {
+	measure("calcul", func() {
+		n := 0
+		for stop := time.Now().Add(200 * time.Millisecond); time.Now().Before(stop); {
+			n++
+		}
+	})
+	measure("attente", func() { time.Sleep(200 * time.Millisecond) }) // un profil CPU serait presque vide
+}
+```
+
+Sortie :
+
+```
+calcul   dure au moins 200 ms : true   occupe le processeur plus de la moitié du temps : true
+attente  dure au moins 200 ms : true   occupe le processeur plus de la moitié du temps : false
+```
 
 ## Exemple
 
@@ -309,6 +623,66 @@ fréquents, identiques pour les trois versions : `[{motcbé 638} {mothé 612} {m
 7. **Chercher dans le profil CPU** une lenteur qui vient d'une attente.
 8. **Changer le résultat en optimisant**, faute de test d'équivalence.
 
+L'erreur 8 : « `ToLower` coûte cher, convertissons les octets nous-mêmes ». Plus rapide, et faux dès la première majuscule accentuée. Le test d'équivalence doit contenir de **vraies** données.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strings"
+	"unicode/utf8"
+)
+
+// asciiLower : FAUX pour les lettres accentuées.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + 32
+		}
+	}
+	return string(b)
+}
+
+// fastLower : le chemin rapide quand il est valable, la bibliothèque sinon.
+func fastLower(s string) string {
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			return strings.ToLower(s)
+		}
+	}
+	return asciiLower(s)
+}
+
+func check(name string, f func(string) string, inputs []string) {
+	for _, in := range inputs {
+		if got, want := f(in), strings.ToLower(in); got != want {
+			fmt.Printf("%s(%q) = %q, attendu %q\n", name, in, got, want)
+			return
+		}
+	}
+	fmt.Printf("%s : équivalent sur %d entrées\n", name, len(inputs))
+}
+
+func main() {
+	check("asciiLower", asciiLower, []string{"Go", "PROFIL", "déjà"}) // des données trop gentilles
+	real := []string{"Go", "PROFIL", "déjà", "École", "ŒUVRE", "ΣΟΦΙΑ", ""}
+	check("asciiLower", asciiLower, real)
+	check("fastLower", fastLower, real)
+}
+```
+
+Sortie :
+
+```
+asciiLower : équivalent sur 3 entrées
+asciiLower("École") = "École", attendu "école"
+fastLower : équivalent sur 7 entrées
+```
+
 ## Bonnes pratiques Go
 
 - `-cpuprofile` sur un benchmark réaliste ; `net/http/pprof` sur une adresse d'administration en production.
@@ -316,6 +690,60 @@ fréquents, identiques pour les trois versions : `[{motcbé 638} {mothé 612} {m
 - Une correction à la fois ; test d'équivalence ; benchmark avant/après ; nouveau profil.
 - Expressions régulières compilées une fois ; découpage manuel sur les chemins très chauds.
 - Un profil de production en `default.pgo` pour profiter de PGO.
+
+Dans un service, des **étiquettes** séparent le profil par route ou par tâche : `pprof.Do` les attache à la goroutine, et `go tool pprof -tagfocus` filtre dessus. On les voit ici dans le profil des goroutines.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"runtime/pprof"
+	"strings"
+)
+
+func work(ctx context.Context, started chan<- string, stop <-chan struct{}) {
+	route, _ := pprof.Label(ctx, "route")
+	started <- route
+	<-stop
+}
+
+func main() {
+	started, stop, done := make(chan string), make(chan struct{}), make(chan struct{})
+	for _, route := range []string{"GET /books", "POST /loans"} {
+		go func() {
+			defer func() { done <- struct{}{} }()
+			// Peu de valeurs possibles, comme pour les métriques (N10 L10) : la route, pas l'identifiant.
+			pprof.Do(context.Background(), pprof.Labels("route", route), func(ctx context.Context) {
+				work(ctx, started, stop)
+			})
+		}()
+		fmt.Println("démarrée :", <-started)
+	}
+
+	var out strings.Builder
+	pprof.Lookup("goroutine").WriteTo(&out, 1)
+	for _, route := range []string{"GET /books", "POST /loans", "GET /autre"} {
+		fmt.Printf("%-12s visible dans le profil : %t\n", route, strings.Contains(out.String(), route))
+	}
+	close(stop)
+	<-done
+	<-done
+}
+```
+
+Sortie :
+
+```
+démarrée : GET /books
+démarrée : POST /loans
+GET /books   visible dans le profil : true
+POST /loans  visible dans le profil : true
+GET /autre   visible dans le profil : false
+```
 
 ## Ce que je dois retenir
 

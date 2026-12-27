@@ -35,8 +35,89 @@ compilateur d'éliminer l'appel dont le résultat n'est pas utilisé. Les ancien
 affecter le résultat à une variable globale).
 
 Ce qu'on mesure doit **ressembler** au cas réel : des données de taille et de forme réalistes, préparées hors
-de la boucle, et le code écrit comme il le sera en production (N9 L4 a montré une boucle deux fois plus lente
-parce qu'elle portait sur une variable globale dans le corps du benchmark).
+de la boucle, et le code écrit comme il le sera en production.
+
+Pour empêcher l'élimination, `b.Loop` garde en vie les arguments et les résultats des appels, ainsi que les
+variables affectées, **entre les accolades de la boucle**. Conséquence : écrire directement le calcul dans
+`for b.Loop() { … }` peut le ralentir. La somme de 100 000 entiers y prend ici 155 µs, contre 60 µs quand la
+même boucle est dans une fonction `sum` appelée depuis le benchmark (N9 L4). Mesurer donc un **appel de
+fonction**, comme ci-dessus. (Avant Go 1.26, `b.Loop` empêchait aussi l'*inlining* de cet appel ; ce n'est plus
+le cas.)
+
+`testing.Benchmark` lance un benchmark depuis un programme ordinaire. On s'en sert pour compter combien de fois la **préparation** est exécutée, et pour voir si son temps entre dans la mesure.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"flag"
+	"fmt"
+	"testing"
+	"time"
+)
+
+var setups int
+
+func prepare() []int {
+	setups++
+	time.Sleep(30 * time.Millisecond) // une préparation coûteuse
+	return make([]int, 1000)
+}
+
+func sum(xs []int) (t int) {
+	for _, x := range xs {
+		t += x
+	}
+	return t
+}
+
+func withLoop(b *testing.B) {
+	xs := prepare()
+	for b.Loop() {
+		sum(xs)
+	}
+}
+
+var sink int
+
+func oldStyle(b *testing.B) { // correct aussi, mais toutes les précautions sont à la main
+	xs := prepare()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		sink = sum(xs)
+	}
+}
+
+func setupMeasured(b *testing.B) { // FAUTE : la préparation est dans la boucle
+	for b.Loop() {
+		sum(prepare())
+	}
+}
+
+func main() {
+	testing.Init()
+	flag.Set("test.benchtime", "100ms")
+	for _, c := range []struct {
+		name string
+		f    func(*testing.B)
+	}{{"b.Loop", withLoop}, {"b.N + ResetTimer", oldStyle}, {"préparation mesurée", setupMeasured}} {
+		setups = 0
+		r := testing.Benchmark(c.f)
+		fmt.Printf("%-20s moins de 10 µs par tour : %-5t  préparation exécutée une seule fois : %t\n",
+			c.name, r.NsPerOp() < 10_000, setups == 1)
+	}
+}
+```
+
+Sortie :
+
+```
+b.Loop               moins de 10 µs par tour : true   préparation exécutée une seule fois : true
+b.N + ResetTimer     moins de 10 µs par tour : true   préparation exécutée une seule fois : false
+préparation mesurée  moins de 10 µs par tour : false  préparation exécutée une seule fois : false
+```
 
 ### Lire une ligne
 
@@ -63,6 +144,45 @@ Pour joindre 100 chaînes (mesuré) :
 un tampon en doublant sa capacité (8 allocations) ; `Join` calcule d'abord la taille totale et alloue
 **une** fois.
 
+`testing.BenchmarkResult` contient ce que la ligne affiche. À partir de là, un petit calcul dit ce que cela représente à un débit donné.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"testing"
+	"time"
+)
+
+func main() {
+	r := testing.BenchmarkResult{ // les valeurs brutes derrière la ligne ci-dessus
+		N:         26470,
+		T:         26470 * 46421 * time.Nanosecond,
+		MemAllocs: 26470 * 198,
+		MemBytes:  26470 * 135328,
+		Bytes:     1408,                                   // b.SetBytes(1408) : taille traitée par tour
+		Extra:     map[string]float64{"morceaux/op": 100}, // b.ReportMetric(100, "morceaux/op")
+	}
+	fmt.Println("BenchmarkConcat-8", r.String(), r.MemString())
+	fmt.Println("durée totale mesurée :", r.T.Round(time.Millisecond))
+
+	const perSecond = 2000 // appels par seconde dans le service
+	fmt.Printf("à %d appels/s : %.0f %% d'un processeur, %d Mio alloués par seconde\n", perSecond,
+		float64(r.NsPerOp())*perSecond/1e9*100, r.AllocedBytesPerOp()*perSecond>>20)
+}
+```
+
+Sortie :
+
+```
+BenchmarkConcat-8    26470	     46421 ns/op	  30.33 MB/s	       100.0 morceaux/op   135328 B/op	     198 allocs/op
+durée totale mesurée : 1.229s
+à 2000 appels/s : 9 % d'un processeur, 258 Mio alloués par seconde
+```
+
 ### Le bruit
 
 La même mesure de `Join`, dix fois de suite, a varié de 1 167 à 1 640 ns (±18 % autour de la médiane). Les
@@ -78,6 +198,54 @@ causes, sur une machine ordinaire :
 Réduire le bruit : machine au repos, sur secteur ; plusieurs exécutions (`-count 10`) ; une durée par mesure
 suffisante (`-benchtime`) ; et, pour comparer, alterner ou répéter les séries plutôt que de mesurer A le
 matin et B l'après-midi. On ne **supprime** pas le bruit : on le **quantifie**, et on en tient compte.
+
+La même fonction mesurée vingt fois : le temps change à chaque fois, les allocations jamais.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func main() {
+	parts := strings.Fields(strings.Repeat("élément ", 100))
+	var out string
+	work := func() { out = strings.Join(parts, ",") }
+
+	var times []time.Duration
+	allocs := map[float64]int{}
+	for range 20 {
+		const n = 20_000
+		start := time.Now()
+		for range n {
+			work()
+		}
+		times = append(times, time.Since(start)/n)
+		allocs[testing.AllocsPerRun(100, work)]++
+	}
+	slices.Sort(times)
+	fmt.Println("octets joints :", len(out))
+	fmt.Println("20 temps identiques :", times[0] == times[19])
+	fmt.Println("plus rapide ≤ médiane ≤ plus lente :", times[0] <= times[10] && times[10] <= times[19])
+	fmt.Println("allocations par appel (valeur : nombre de séries) :", allocs)
+}
+```
+
+Sortie :
+
+```
+octets joints : 999
+20 temps identiques : false
+plus rapide ≤ médiane ≤ plus lente : true
+allocations par appel (valeur : nombre de séries) : map[1:20]
+```
 
 ### Comparer : la médiane et un test de rang
 
@@ -102,6 +270,83 @@ apres.txt`, puis `benchstat avant.txt apres.txt` (installé par `go install
 golang.org/x/perf/cmd/benchstat@latest`). Il affiche la médiane, l'intervalle de confiance, la variation
 et la p-valeur, ou `~` quand la différence n'est pas significative.
 
+Combien de mesures faut-il ? On fabrique des séries bruitées dont la **vraie** différence est connue, et on compte combien de fois le test la trouve. (L'effet inverse, trouver une différence qui n'existe pas, est l'exercice 5.)
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"slices"
+)
+
+// pValue : test de Mann-Whitney, approximation normale, sans égalités (les tirages sont continus).
+func pValue(a, b []float64) float64 {
+	u := 0.0
+	for _, x := range a {
+		for _, y := range b {
+			if x > y {
+				u++
+			}
+		}
+	}
+	n, m := float64(len(a)), float64(len(b))
+	z := (math.Abs(u-n*m/2) - 0.5) / math.Sqrt(n*m*(n+m+1)/12)
+	return math.Erfc(max(z, 0) / math.Sqrt2)
+}
+
+// series : un temps de base, plus un bruit qui ne fait que RALENTIR (queue vers le haut).
+func series(r *rand.Rand, n int, base float64) []float64 {
+	s := make([]float64, n)
+	for i := range s {
+		s[i] = base * (1 + 0.08*r.ExpFloat64())
+	}
+	return s
+}
+
+func main() {
+	// Pourquoi la médiane : une seule mesure perturbée.
+	xs := []float64{100, 101, 99, 102, 100, 900}
+	mean := 0.0
+	for _, x := range xs {
+		mean += x / float64(len(xs))
+	}
+	slices.Sort(xs)
+	fmt.Printf("moyenne %.0f, médiane %.1f\n", mean, (xs[2]+xs[3])/2)
+
+	r := rand.New(rand.NewPCG(1, 2))
+	fmt.Println("part des cas où la différence est démontrée (p < 0,05) :")
+	fmt.Println("mesures   gain réel 3 %   gain réel 10 %")
+	for _, n := range []int{4, 10, 20, 50} {
+		found := [2]int{}
+		for i, gain := range []float64{0.03, 0.10} {
+			for range 2000 {
+				if pValue(series(r, n, 100), series(r, n, 100*(1-gain))) < 0.05 {
+					found[i]++
+				}
+			}
+		}
+		fmt.Printf("%7d %13d %% %14d %%\n", n, found[0]/20, found[1]/20)
+	}
+}
+```
+
+Sortie :
+
+```
+moyenne 234, médiane 100.5
+part des cas où la différence est démontrée (p < 0,05) :
+mesures   gain réel 3 %   gain réel 10 %
+      4             6 %             44 %
+     10            22 %             89 %
+     20            45 %             99 %
+     50            81 %            100 %
+```
+
 ### Micro et macro
 
 Un micro-benchmark mesure une fonction isolée, dans des conditions idéales : données chaudes en cache, rien
@@ -109,6 +354,51 @@ d'autre ne tourne. Il est indispensable pour comparer deux implémentations, mai
 fonction **compte** dans le service : un gain de 30 % sur une fonction qui représente 0,1 % du temps d'une
 requête ne se verra jamais. Il faut aussi des mesures **de bout en bout** (un test de charge sur le service,
 leçon 7) et des **profils** (leçons 4 et 5) pour savoir où le temps passe réellement.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+type phase struct {
+	name string
+	d    time.Duration
+}
+
+func total(ps []phase) (t time.Duration) {
+	for _, p := range ps {
+		t += p.d
+	}
+	return t
+}
+
+func main() {
+	us := time.Microsecond
+	request := []phase{{"réseau et HTTP", 300 * us}, {"requête SQL", 4000 * us}, {"JSON", 180 * us}, {"strings.Join", 2 * us}}
+	before := total(request)
+	for i, p := range request { // on rend CHAQUE phase 30 % plus rapide, une à la fois
+		after := make([]phase, len(request))
+		copy(after, request)
+		after[i].d = p.d * 70 / 100
+		fmt.Printf("−30 %% sur %-15s : %v → %v, soit −%.2f %% de bout en bout\n",
+			p.name, before, total(after), float64(before-total(after))/float64(before)*100)
+	}
+}
+```
+
+Sortie :
+
+```
+−30 % sur réseau et HTTP  : 4.482ms → 4.392ms, soit −2.01 % de bout en bout
+−30 % sur requête SQL     : 4.482ms → 3.282ms, soit −26.77 % de bout en bout
+−30 % sur JSON            : 4.482ms → 4.428ms, soit −1.20 % de bout en bout
+−30 % sur strings.Join    : 4.482ms → 4.4814ms, soit −0.01 % de bout en bout
+```
 
 ## Exemple
 
@@ -316,6 +606,57 @@ Concat → Builder          45840 ns →     1942 ns   p=0.000   -95.8 %
 7. **Ignorer `allocs/op`**, souvent l'explication du temps.
 8. **Optimiser une fonction sans savoir si elle compte** dans le temps total.
 
+Une forme sournoise d'erreur 5 : la fonction mesurée **modifie** ses données. Dès le deuxième tour, on trie une slice déjà triée. On compte les comparaisons, qui, elles, ne dépendent pas de la machine.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"cmp"
+	"fmt"
+	"math/rand/v2"
+	"slices"
+)
+
+func main() {
+	const n = 10_000
+	r := rand.New(rand.NewPCG(1, 2))
+	data := make([]int, n)
+	for i := range data {
+		data[i] = r.IntN(1_000_000)
+	}
+	comparisons := 0
+	sort := func(s []int) {
+		slices.SortFunc(s, func(a, b int) int { comparisons++; return cmp.Compare(a, b) })
+	}
+
+	shared := slices.Clone(data)
+	for lap := 1; lap <= 3; lap++ { // FAUTE : la même slice à chaque tour
+		comparisons = 0
+		sort(shared)
+		fmt.Printf("même slice,  tour %d : %6d comparaisons\n", lap, comparisons)
+	}
+	for lap := 1; lap <= 3; lap++ { // CORRIGÉ : une copie fraîche (son coût est mesuré, mais il est petit)
+		comparisons = 0
+		sort(slices.Clone(data))
+		fmt.Printf("copie neuve, tour %d : %6d comparaisons\n", lap, comparisons)
+	}
+}
+```
+
+Sortie :
+
+```
+même slice,  tour 1 : 139271 comparaisons
+même slice,  tour 2 :  10011 comparaisons
+même slice,  tour 3 :  10011 comparaisons
+copie neuve, tour 1 : 139271 comparaisons
+copie neuve, tour 2 : 139271 comparaisons
+copie neuve, tour 3 : 139271 comparaisons
+```
+
 ## Bonnes pratiques Go
 
 - `b.Loop`, `-benchmem`, `-count 10` au minimum, machine au repos.
@@ -323,6 +664,80 @@ Concat → Builder          45840 ns →     1942 ns   p=0.000   -95.8 %
 - Benchmarks avec des données réalistes, versionnés avec le code, relancés avant toute affirmation.
 - `B/op` et `allocs/op` comme indicateurs stables ; le temps comme confirmation.
 - Profils et tests de charge pour savoir quoi mesurer.
+
+Puisque les allocations sont stables, un **test ordinaire** peut les surveiller : il échoue le jour où une modification en ajoute. Un seuil de temps, lui, échouerait au hasard.
+
+#### Programme complet
+
+```go
+// Fichier : slug.go
+package slug
+
+import "strings"
+
+// Make rend « Le Petit Prince » → « le-petit-prince ».
+func Make(title string) string {
+	var b strings.Builder
+	b.Grow(len(title))
+	dash := false
+	for _, r := range strings.ToLower(title) {
+		if r == ' ' {
+			dash = b.Len() > 0
+			continue
+		}
+		if dash {
+			b.WriteByte('-')
+			dash = false
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+```
+
+```go
+// Fichier : slug_test.go
+package slug
+
+import "testing"
+
+func TestMake(t *testing.T) {
+	if got := Make(" Le Petit  Prince "); got != "le-petit-prince" {
+		t.Fatalf("%q", got)
+	}
+}
+
+// Budget : une allocation pour ToLower, une pour le Builder.
+func TestMakeAllocs(t *testing.T) {
+	const budget = 2
+	got := testing.AllocsPerRun(1000, func() { Make("Le Petit Prince") })
+	t.Logf("%v allocations par appel, budget %d", got, budget)
+	if got > budget {
+		t.Fatalf("budget dépassé : %v allocations", got)
+	}
+}
+
+// Le temps, lui, se mesure ; il ne se teste pas.
+func BenchmarkMake(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		Make("Le Petit Prince")
+	}
+}
+```
+
+Sortie :
+
+```
+$ go test -v .
+=== RUN   TestMake
+--- PASS: TestMake (0.00s)
+=== RUN   TestMakeAllocs
+    slug_test.go:15: 2 allocations par appel, budget 2
+--- PASS: TestMakeAllocs (0.00s)
+PASS
+ok  	exemple	(cached)
+```
 
 ## Ce que je dois retenir
 
