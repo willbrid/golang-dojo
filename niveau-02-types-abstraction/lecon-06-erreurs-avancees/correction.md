@@ -55,6 +55,8 @@ if errors.As(err, &pe) {
 }
 ```
 
+Depuis Go 1.26, (b) s'écrit aussi `if pe, ok := errors.AsType[*fs.PathError](err); ok { … }`.
+
 La règle mnémotechnique : **`Is` répond par oui ou non, `As` remplit une variable.**
 
 ## E3 — Type d'erreur
@@ -287,8 +289,9 @@ func BadKeys(err error) []string {
 	var out []string
 	var collect func(error)
 	collect = func(e error) {
-		var ce *ConfigError
-		if errors.As(e, &ce) {
+		// Une assertion sur CE maillon, pas errors.As : errors.As traverserait le Join
+		// et s'arrêterait à la première *ConfigError, en perdant toutes les autres.
+		if ce, ok := e.(*ConfigError); ok {
 			out = append(out, ce.Key)
 			return
 		}
@@ -305,6 +308,19 @@ func BadKeys(err error) []string {
 	}
 	collect(err)
 	return out
+}
+
+func main() {
+	cfg, err := LoadFromString("# exemple\nhost = api.local\nport=8080\ndebug=true\n")
+	fmt.Printf("%+v %v\n", *cfg, err)
+
+	_, err = LoadFromString("port=abc\ntimeout=x\ncouleur=bleu\nn'importe quoi")
+	keys := BadKeys(err)
+	fmt.Printf("%d clés fautives : %s\n%v\n", len(keys), strings.Join(keys, ", "), err)
+	fmt.Println(errors.Is(err, ErrMissingKey), errors.Is(err, strconv.ErrSyntax))
+
+	_, err = Load("absent.conf")
+	fmt.Println(err, errors.Is(err, os.ErrNotExist))
 }
 ```
 
@@ -394,11 +410,11 @@ var ErrTemporary = errors.New("erreur temporaire")
 type OpError struct{ Op string; Retryable bool; Err error }
 ```
 
-**`net.Error.Temporary()` a été déprécié en Go 1.18**, et la raison est instructive : la notion
-de « temporaire » n'était **pas définie de manière cohérente**. Selon l'implémentation, elle
-retournait `true` pour des erreurs qui ne se résoudraient jamais (un `ECONNREFUSED` sur un port
-fermé), et `false` pour des erreurs manifestement transitoires. Les appelants réessayaient donc
-indéfiniment des opérations vouées à l'échec, ou abandonnaient des opérations récupérables.
+**`net.Error.Temporary()` a été déprécié en Go 1.18**, et la raison est instructive. La
+documentation du paquet `net` dit que les erreurs « temporaires » ne sont **pas bien définies** : la
+plupart sont en fait des dépassements de délai, et les rares exceptions sont surprenantes. Un
+appelant ne pouvait donc rien décider de fiable à partir de ce booléen ; `Timeout()`, lui, a un sens
+précis et reste recommandé.
 
 La leçon est plus large que Go : **« temporaire » n'est pas une propriété de l'erreur, c'est
 une décision de l'appelant, qui dépend du contexte**. Un timeout est temporaire pour un lot de

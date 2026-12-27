@@ -7,7 +7,7 @@
 ```
 module github.com/willbrid/demo   ← chemin d'import racine de TOUS les packages du module
 
-go 1.27                            ← version du LANGAGE demandée, pas du compilateur
+go 1.27                            ← version du LANGAGE, et version minimale de Go requise
 
 require (
 	github.com/google/uuid v1.6.0  ← dépendance DIRECTE : importée par le code
@@ -37,24 +37,28 @@ Le préfixe `h1:` désigne l'algorithme de hachage utilisé (SHA-256 sur une arb
 
 ```bash
 $ go list -m all | wc -l
-23                        # 2 dépendances directes, 21 indirectes
+18                        # mon module, 2 dépendances directes, 15 indirectes
 
-$ go mod why golang.org/x/sys
+$ go mod why -m golang.org/x/sys
 # golang.org/x/sys
 github.com/willbrid/demo
 github.com/charmbracelet/lipgloss
 github.com/muesli/termenv
-golang.org/x/sys
+golang.org/x/sys/unix
 ```
+
+*(Relevé avec `lipgloss` v1.1.1 et `uuid` v1.6.0.)*
 
 La sortie se lit **de haut en bas** : mon module importe `lipgloss`, qui importe `termenv`, qui
 importe `x/sys`.
 
 L'exercice révèle presque toujours la même chose : **deux dépendances directes en amènent
-vingt**. C'est l'argument central de la culture Go du « peu de dépendances » — chaque `require`
+une quinzaine**. C'est l'argument central de la culture Go du « peu de dépendances » — chaque `require`
 ajoute une surface de maintenance, de sécurité et de compilation qu'on n'a pas choisie.
 
-`go mod why -m <module>` donne la réponse au niveau du module plutôt que du package.
+L'option `-m` pose la question pour un **module**. Sans elle, l'argument est un chemin de
+**package** : `go mod why golang.org/x/sys` répond « main module does not need package », car seul
+`golang.org/x/sys/unix` est importé.
 
 ## E3 — Retirer une dépendance
 
@@ -88,8 +92,8 @@ Avec `go 1.27`, **sans rien changer d'autre au code** :
 012
 ```
 
-La ligne `go` du `go.mod` ne décrit pas une exigence d'installation : elle **sélectionne la
-sémantique du langage**. Le même compilateur Go 1.27 applique l'ancienne règle de la variable
+La ligne `go` du `go.mod` **sélectionne la sémantique du langage** (et, depuis Go 1.21, fixe aussi
+la version minimale de Go requise). Le même compilateur Go 1.27 applique l'ancienne règle de la variable
 de boucle si le module déclare `go 1.21`.
 
 C'est la promesse de compatibilité de Go rendue opérationnelle : un module écrit en 2023
@@ -150,7 +154,8 @@ Publier `v0.2.0` avec un renommage de fonction ne change **rien** pour le consom
 sélectionne la version **déclarée**, pas la dernière disponible. Tant que personne n'écrit
 `go get -u`, rien ne bouge.
 
-C'est la différence fondamentale avec npm, où `^0.1.0` accepterait automatiquement `0.2.0`. En
+C'est la différence fondamentale avec npm, où une plage comme `^1.1.0` accepterait automatiquement
+une `1.2.0` parue depuis (en l'absence de fichier de verrouillage). En
 Go, **une mise à jour est toujours un acte explicite**, visible dans un commit et attribuable.
 C'est ce qui permet de se passer de fichier de verrouillage.
 
@@ -170,9 +175,11 @@ Deux stratégies pour la structure du dépôt :
 | Duplication de code | réelle | aucune |
 | Lisibilité pour un nouveau venu | moyenne | bonne |
 
-La branche dédiée est la voie recommandée par la documentation officielle quand v1 n'est plus
-activement développée. Le sous-répertoire convient quand les deux versions doivent évoluer en
-parallèle.
+La commande `go` accepte les deux. Les textes officiels ne tranchent pas de la même façon : le guide
+go.dev/doc/modules/major-version présente la branche comme l'approche la plus directe, tandis que
+l'article du blog Go « Go Modules: v2 and Beyond » recommande le répertoire `v2/`, pour sa
+compatibilité avec les anciens outils. En pratique : la branche si v1 n'évolue plus, le
+sous-répertoire si les deux versions doivent avancer en parallèle.
 
 ## Défi
 
@@ -185,6 +192,8 @@ C v1.5.0 → D v1.3.0, E v2.0.0
 E v2.0.0 → D v1.2.0
 ```
 
+*(Les lettres abrègent des chemins : `E v2.0.0` a pour vrai chemin `exemple.com/e/v2`.)*
+
 Versions minimales demandées pour `D` : **1.1.0**, **1.3.0**, **1.2.0**.
 MVS retient le **maximum des minimums** : **D v1.3.0**.
 
@@ -196,8 +205,8 @@ dépendance en baissant sa propre exigence — il faut agir sur celui qui demand
 haute, ou utiliser `exclude`.
 
 **Si E passait en `v3.0.0` :** le chemin d'import deviendrait `…/e/v3`. `C` continuerait
-d'importer `…/e` (v2) tant qu'il n'est pas mis à jour ; **les deux versions coexisteraient**
-dans le binaire, comme deux modules distincts. C'est précisément ce que permet la règle du
+d'importer `…/e/v2` tant qu'il n'est pas mis à jour. Si un autre package importe `…/e/v3`, **les deux
+versions coexistent** dans le binaire, comme deux modules distincts. C'est précisément ce que permet la règle du
 suffixe majeur.
 
 **Comparaison avec npm.** npm résoudrait « la plus récente compatible », donc potentiellement
@@ -262,8 +271,8 @@ enregistre l'empreinte de chaque version publiée. Toute divergence entre le con
 et l'empreinte connue provoque une erreur de sécurité explicite, avant toute compilation.
 
 **Si un auteur force la réécriture d'une étiquette git déjà publiée :** rien ne change pour
-ceux qui l'ont déjà. Le proxy (`proxy.golang.org`) a mis en cache le contenu **pour toujours**,
-et c'est lui qui sert les téléchargements. Un nouvel utilisateur obtiendra donc l'ancien
+ceux qui l'ont déjà. Le proxy (`proxy.golang.org`) a mis en cache le contenu, vise à le conserver
+durablement, et c'est lui qui sert les téléchargements. Un nouvel utilisateur obtiendra donc l'ancien
 contenu ; si quelqu'un contourne le proxy et récupère la version réécrite, la vérification
 `go.sum` **échouera bruyamment** :
 
@@ -276,7 +285,7 @@ C'est exactement le scénario que ce mécanisme est conçu à détecter.
 
 **Les trois variables :** `GOPRIVATE` et `GONOSUMDB` existent —
 `GOPRIVATE` est la forme moderne et couvre à la fois `GONOSUMDB` et `GONOPROXY`.
-**`GONOSUMCHECK` n'existe pas** : c'était une variable de `dep`, l'outil antérieur aux modules.
+**`GONOSUMCHECK` n'existe pas** : la commande `go` ne connaît aucune variable de ce nom.
 `go help environment` fait foi, et c'était le but de la question : vérifier plutôt que se fier
 à ce qu'on croit avoir lu.
 
@@ -289,8 +298,9 @@ tente d'atteindre un dépôt inaccessible et l'échec est incompréhensible.
    distribution, défini par un `go.mod` ; un **package** est un répertoire compilé ensemble. En
    général : un dépôt = un module ⊃ plusieurs packages.
 2. La version du **langage** demandée. Elle active les fonctionnalités correspondantes et fixe
-   la sémantique (variable de boucle, etc.). Depuis Go 1.21, elle déclenche aussi le
-   téléchargement automatique du toolchain adéquat si le local est plus ancien.
+   la sémantique (variable de boucle, etc.). Depuis Go 1.21, c'est aussi la version **minimale**
+   requise : avec `GOTOOLCHAIN=auto`, un toolchain trop ancien en télécharge un qui convient ; sinon
+   il refuse.
 3. À garantir l'**intégrité** du code téléchargé. **Oui**, il se committe toujours.
 4. L'une pour le **contenu** du module, l'autre pour son **`go.mod` seul** — que Go doit lire
    pour construire le graphe sans télécharger le code.
@@ -307,7 +317,9 @@ tente d'atteindre un dépôt inaccessible et l'échec est incompréhensible.
 10. Il ajoute les dépendances manquantes, retire les inutilisées et met `go.sum` à jour. À
     lancer avant chaque commit.
 11. Parce qu'il redirige un chemin d'import vers un répertoire local qui n'existe **que sur la
-    machine de l'auteur** : le module devient inutilisable pour tout le monde. Utiliser
-    `go.work`, qui n'est pas versionné.
-12. **Non.** Elle reste dans le cache du proxy pour toujours. Seul `retract` permet de signaler
+    machine de l'auteur** : le dépôt cloné ne compile plus chez les autres contributeurs, ceux qui
+    importent le module ignorent la directive et obtiennent un autre code, et
+    `go install …@version` refuse. Utiliser `go.work`, qui n'est pas versionné.
+12. **Non**, on doit la considérer comme définitive : elle reste en général dans le cache du proxy
+    même si l'étiquette est supprimée. Seul `retract` permet de signaler
     qu'elle ne doit plus être utilisée — sans la faire disparaître.

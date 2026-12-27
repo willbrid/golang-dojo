@@ -22,16 +22,15 @@ strictement rien au programme ni à son API.
 ## E2 — Visibilité
 
 ```
-u.privateField  →  u.privateField undefined (type User has no field or method privateField,
-                   but does have unexported field privateField)
+u.privateField  →  u.privateField undefined (cannot refer to unexported field privateField)
 mathx.clamp     →  undefined: mathx.clamp
-u.doStuff()     →  u.doStuff undefined (type User has no field or method doStuff,
-                   but does have unexported method doStuff)
+u.doStuff()     →  u.doStuff undefined (cannot refer to unexported method doStuff)
 ```
 
-Le compilateur est explicite : « **but does have unexported field** ». Il sait que le champ
-existe et refuse l'accès. C'est plus utile qu'un simple « undefined », qui laisserait croire à
-une faute de frappe.
+Pour un champ ou une méthode, le compilateur est explicite : « **cannot refer to unexported
+field** ». Il sait que le champ existe et refuse l'accès. Pour une fonction, le message est souvent
+un simple « undefined », qui ressemble à une faute de frappe (selon les cas, on lit aussi
+« name clamp not exported by package mathx »).
 
 Un type exporté, lui, est accessible normalement — l'exportation du type et celle de ses
 champs sont **indépendantes**. `store.User` peut être public avec la moitié de ses champs
@@ -41,8 +40,8 @@ privés.
 
 ```
 package exemple.com/cycle/a
-	imports exemple.com/cycle/b
-	imports exemple.com/cycle/a: import cycle not allowed
+	imports exemple.com/cycle/b from a.go
+	imports exemple.com/cycle/a from b.go: import cycle not allowed
 ```
 
 Le message donne la **chaîne complète**, ce qui permet de localiser le cycle même sur cinq
@@ -69,9 +68,11 @@ unidirectionnelle sur le plan métier, mais que l'implémentation l'a inversée.
 
 ```
 package exemple.com/autre
-	imports monprojet/internal/secret: use of internal package
-	monprojet/internal/secret not allowed
+	main.go:2:8: use of internal package monprojet/internal/secret not allowed
 ```
+
+*(Pour en arriver là, le second module doit déclarer le premier : `require monprojet v0.0.0` et
+`replace monprojet => ../monprojet` dans son `go.mod` — leçon 9.)*
 
 **La frontière est le parent d'`internal/`.** Un package sous `a/b/internal/c` est importable
 par tout ce qui vit sous `a/b/…`, et par rien d'autre. Le test à faire soi-même :
@@ -89,7 +90,8 @@ Cette granularité est peu connue et très utile : elle permet de créer des fro
 
 L'ordre d'exécution, garanti par la spécification :
 
-1. les **variables de package**, dans l'ordre de leurs dépendances (pas l'ordre d'écriture) ;
+1. les **variables de package**, dans l'ordre de déclaration, sauf quand l'une dépend d'une autre :
+   la dépendance passe alors en premier ;
 2. les fonctions `init()`, dans l'ordre des fichiers **tel que présenté au compilateur** —
    c'est-à-dire l'ordre alphabétique avec l'outil `go`, mais **la spécification ne le garantit
    pas** ;
@@ -264,9 +266,8 @@ accident et de découvrir trois ans plus tard qu'on ne peut plus rien changer.
 **Ce que font les grands projets :** Kubernetes, Docker et la bibliothèque standard elle-même
 (`internal/` existe dans `$GOROOT/src`) utilisent massivement `internal/`. Le répertoire
 `pkg/`, lui, n'apporte **rien de vérifiable** — c'est une convention de nommage sans effet sur
-le compilateur. Russ Cox et Dave Cheney ont tous deux exprimé publiquement qu'il ajoute un
-niveau de chemin sans bénéfice, et que `golang-standards/project-layout` ne représente pas une
-recommandation de l'équipe Go. La position la plus défendable : `internal/` oui, `pkg/`
+la compilation. Le guide officiel d'organisation des modules (go.dev/doc/modules/layout) recommande
+`internal/` et ne mentionne pas `pkg/`. La position la plus défendable : `internal/` oui, `pkg/`
 seulement si l'on a une raison qu'on sait formuler.
 
 ## Réponses du quiz
@@ -281,8 +282,8 @@ seulement si l'on a une raison qu'on sait formuler.
 6. Extraire le code partagé dans un troisième package ; inverser une dépendance avec une
    interface définie côté consommateur ; fusionner les deux packages s'ils forment un seul
    concept.
-7. Uniquement le code dont le chemin partage le **parent d'`internal`**. Vérifié par le
-   compilateur.
+7. Uniquement le code situé sous le répertoire **parent d'`internal`**. Vérifié par la commande
+   `go` à chaque compilation.
 8. À charger un package pour ses seuls `init()`. Cas réels : pilotes SQL
    (`_ "github.com/lib/pq"`), formats d'image (`_ "image/png"`).
 9. Parce qu'il injecte les identifiants dans l'espace de noms courant : on ne sait plus d'où

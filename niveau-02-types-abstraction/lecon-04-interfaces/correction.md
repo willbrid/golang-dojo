@@ -18,6 +18,13 @@ type Rectangle struct{ W, H float64 }
 func (r Rectangle) Area() float64      { return r.W * r.H }
 func (r Rectangle) Perimeter() float64 { return 2 * (r.W + r.H) }
 
+type Triangle struct{ A, B, C float64 } // les trois côtés
+func (t Triangle) Perimeter() float64 { return t.A + t.B + t.C }
+func (t Triangle) Area() float64 { // formule de Héron
+	p := t.Perimeter() / 2
+	return math.Sqrt(p * (p - t.A) * (p - t.B) * (p - t.C))
+}
+
 var (
 	_ Shape = Circle{}
 	_ Shape = Rectangle{}
@@ -95,8 +102,12 @@ func broken() error {
 
 err := broken()
 fmt.Println(err == nil)          // false
-fmt.Printf("%T %v\n", err, err)  // *main.MyError <nil>
+fmt.Printf("%T %v\n", err, err)  // *main.MyError boom
 ```
+
+`%v` appelle bien `Error()`, même sur ce pointeur nil : la méthode ne lit aucun champ, donc elle
+réussit et affiche `boom`. Si elle lisait un champ, elle paniquerait ; `fmt` rattraperait la
+panique et afficherait `<nil>`.
 
 **L'explication en trois phrases.** Une valeur d'interface est un couple (type dynamique,
 valeur). En affectant un `*MyError` nil à une variable de type `error`, on remplit le champ
@@ -124,8 +135,67 @@ C'est la raison profonde de la règle de cohérence de la leçon 3.
 ## Exercice intermédiaire — Pipeline
 
 ```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+type Document struct {
+	Name    string
+	Content string
+	Meta    map[string]string
+}
+
 type Processor interface {
 	Process(d *Document) error
+}
+
+// Trimmer retire les espaces superflus.
+type Trimmer struct{}
+
+func (Trimmer) Process(d *Document) error {
+	d.Content = strings.Join(strings.Fields(d.Content), " ")
+	return nil
+}
+
+// WordCounter écrit le nombre de mots dans Meta["words"].
+type WordCounter struct{}
+
+func (WordCounter) Process(d *Document) error {
+	if d.Meta == nil { // écrire dans une map nil paniquerait
+		d.Meta = make(map[string]string)
+	}
+	d.Meta["words"] = strconv.Itoa(len(strings.Fields(d.Content)))
+	return nil
+}
+
+// Redactor remplace les mots interdits. La configuration vit dans la struct (contrainte 5).
+type Redactor struct{ Words []string }
+
+func (r Redactor) Process(d *Document) error {
+	for _, w := range r.Words {
+		if w != "" { // remplacer "" insérerait *** partout
+			d.Content = strings.ReplaceAll(d.Content, w, "***")
+		}
+	}
+	return nil
+}
+
+// Validator refuse un document vide ou sans nom.
+type Validator struct{}
+
+func (Validator) Process(d *Document) error {
+	if d.Name == "" {
+		return errors.New("document sans nom")
+	}
+	if strings.TrimSpace(d.Content) == "" {
+		return fmt.Errorf("document %q vide", d.Name)
+	}
+	return nil
 }
 
 // Pipeline applique une séquence de Processor.
@@ -146,13 +216,32 @@ func (p *Pipeline) Process(d *Document) error {
 	return nil
 }
 
-// Le faux de test tient en 4 lignes — c'est la MESURE de la qualité de l'interface.
+// Le faux de test tient en quelques lignes — c'est la MESURE de la qualité de l'interface.
 type fakeProcessor struct {
 	called int
 	err    error
 }
+
 func (f *fakeProcessor) Process(d *Document) error { f.called++; return f.err }
+
+func main() {
+	clean := &Pipeline{Name: "nettoyage", Steps: []Processor{Trimmer{}, Redactor{Words: []string{"secret"}}}}
+	full := &Pipeline{Name: "complet", Steps: []Processor{Validator{}, clean, WordCounter{}}} // imbriqué
+
+	d := &Document{Name: "note", Content: "  un   secret bien gardé "}
+	fmt.Println(full.Process(d), d.Content, d.Meta)
+	fmt.Println(full.Process(&Document{Name: "vide"}))
+
+	// Le pipeline seul, sans les vrais processeurs : arrêt à la première erreur
+	ok, bad, never := &fakeProcessor{}, &fakeProcessor{err: errors.New("panne")}, &fakeProcessor{}
+	err := (&Pipeline{Name: "test", Steps: []Processor{ok, bad, never}}).Process(d)
+	fmt.Println(err, ok.called, bad.called, never.called)
+}
 ```
+
+`Redactor` remplace des **suites de caractères**, pas des mots entiers : « secrétaire » serait
+intact (l'accent), mais « secrets » deviendrait « ***s ». Pour des mots entiers, il faudrait
+découper le texte ou utiliser `regexp` (niveau 4).
 
 **Contrainte 3 vérifiée** : ajouter un cinquième processeur n'exige aucune modification de
 `Pipeline`, ni des quatre autres. C'est le principe ouvert/fermé, obtenu gratuitement par

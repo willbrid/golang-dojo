@@ -32,7 +32,10 @@ passe l'argument ou qu'on le lit dans une closure.
 too many open files
 ```
 
-Le nombre exact dépend de `ulimit -n` (souvent 1024 ou 8192). Les `defer` s'accumulent : aucun
+Avec `ulimit -n 256`, l'échec arrive vers la 250ᵉ ouverture : quelques descripteurs sont déjà pris
+(entrée, sortie, sortie d'erreur, surveillance des entrées-sorties). Sans abaisser la limite, 2000
+ouvertures peuvent réussir : depuis Go 1.19, le paquet `os` relève automatiquement la limite « souple » jusqu'au
+maximum autorisé. Les `defer` s'accumulent : aucun
 `Close` ne s'exécute avant la sortie de la **fonction**, pas de l'itération.
 
 ```go
@@ -114,10 +117,10 @@ func a() {
 	panic("boom")
 }
 
-// B : recover dans une fonction appelée par le defer → INEFFICACE
+// B : recover dans une fonction appelée PAR la fonction différée → INEFFICACE
 func helper() { recover() }
 func b() {
-	defer helper()   // recover n'est PAS appelé « directement » par le defer
+	defer func() { helper() }() // c'est helper qui appelle recover, pas la fonction différée
 	panic("boom")
 }
 
@@ -133,8 +136,11 @@ func c() (err error) {
 ```
 
 La spécification est explicite : `recover` n'a d'effet que s'il est appelé **directement par
-une fonction différée**. En B, `helper` est différée, mais `recover` y est appelé par `helper`,
-pas par le `defer` — un niveau d'indirection de trop.
+une fonction différée**. En B, la fonction différée est la fonction anonyme, et `recover` est appelé
+par `helper` — un niveau d'indirection de trop. En revanche, `defer helper()` **fonctionne** :
+`helper` est alors elle-même la fonction différée, et elle appelle `recover` directement. (L'autre
+piège est `defer recover()` : `recover` n'est pas appelé *par* une fonction différée, il *est* l'appel
+différé. À ne pas utiliser.)
 
 Cette règle n'est pas une bizarrerie : elle empêche qu'une fonction utilitaire quelconque
 avale une panique à distance, à l'insu de celui qui l'appelle.
@@ -269,6 +275,33 @@ func (p *Pool) WithResource(name string, fn func(*Resource) error) (err error) {
 
 	return fn(r)
 }
+
+func main() {
+	p := &Pool{}
+	closeItself := func(r *Resource) error { return r.Close() } // la fermeture suivante échouera
+
+	fmt.Println("normal          :", p.WithResource("a", func(r *Resource) error { return r.Use("lire") }))
+	fmt.Println("fn en erreur    :", p.WithResource("b", func(r *Resource) error { return r.Use("boom") }))
+	fmt.Println("fn panique      :", p.WithResource("c", func(*Resource) error { panic("bug") }))
+	fmt.Println("Close en erreur :", p.WithResource("d", closeItself))
+	err := p.WithResource("e", func(r *Resource) error {
+		_ = closeItself(r)
+		panic("bug")
+	})
+	fmt.Println("panique + Close :", err)
+	fmt.Println("les deux causes sont là :", errors.Is(err, ErrAlreadyClosed))
+
+	for i := range 100_000 {
+		_ = p.WithResource("x", func(*Resource) error {
+			if i%3 == 0 {
+				panic(i)
+			}
+			return nil
+		})
+	}
+	acq, rel := p.Balance()
+	fmt.Println("acquises - libérées =", acq-rel, "sur", acq)
+}
 ```
 
 **Les quatre points de correction :**
@@ -287,6 +320,10 @@ func (p *Pool) WithResource(name string, fn func(*Resource) error) (err error) {
    ses modifications de `err` seraient sans effet : la valeur de retour est figée au moment du
    `return`.
 
+*(Une limite : `panic` n'est pas la seule sortie possible. Si `fn` termine la goroutine avec
+`runtime.Goexit` — ce que fait `t.FailNow` dans un test —, le `defer` libère bien la ressource, mais
+`recover` rend `nil` et aucune erreur n'est retournée à personne.)*
+
 **Sur le patron lui-même.** Go n'a ni `with` (Python) ni `try-with-resources` (Java). Il a
 `defer` et les fonctions d'ordre supérieur, dont la combinaison donne le même résultat — en
 plus explicite et sans syntaxe dédiée. `WithResource` est la forme canonique, et on la retrouve
@@ -298,8 +335,18 @@ partout en production : `db.WithTx(func(tx *sql.Tx) error {…})` au niveau 8,
 **a) Paniques converties en erreurs**
 
 ```go
+package main
+
+import (
+	"fmt"
+	"strconv"
+)
+
 // parseError est un type NON EXPORTÉ : c'est la clé du mécanisme.
-type parseError struct{ msg string; pos int }
+type parseError struct {
+	msg string
+	pos int
+}
 
 func (e parseError) Error() string { return fmt.Sprintf("position %d : %s", e.pos, e.msg) }
 
@@ -321,7 +368,83 @@ func Parse(input string) (result int, err error) {
 		}
 		panic(r) // toute autre panique est RELANCÉE : ce n'est pas la nôtre
 	}()
-	return parseExpr(input), nil
+	p := &parser{in: input}
+	result = p.expr()
+	if p.skip(); p.pos < len(p.in) {
+		fail(p.pos, "caractère inattendu %q", p.in[p.pos])
+	}
+	return result, nil
+}
+
+type parser struct {
+	in  string
+	pos int
+}
+
+func (p *parser) skip() { // passe les espaces
+	for p.pos < len(p.in) && p.in[p.pos] == ' ' {
+		p.pos++
+	}
+}
+
+// accept avance si le prochain caractère est op.
+func (p *parser) accept(op byte) bool {
+	p.skip()
+	if p.pos < len(p.in) && p.in[p.pos] == op {
+		p.pos++
+		return true
+	}
+	return false
+}
+
+// expr = terme { (+|-) terme } : la priorité de * vient de ce découpage en niveaux.
+func (p *parser) expr() int {
+	v := p.term()
+	for {
+		switch {
+		case p.accept('+'):
+			v += p.term()
+		case p.accept('-'):
+			v -= p.term()
+		default:
+			return v
+		}
+	}
+}
+
+// term = facteur { * facteur }
+func (p *parser) term() int {
+	v := p.factor()
+	for p.accept('*') {
+		v *= p.factor()
+	}
+	return v
+}
+
+// factor = nombre | ( expr )
+func (p *parser) factor() int {
+	if p.accept('(') {
+		v := p.expr()
+		if !p.accept(')') {
+			fail(p.pos, "parenthèse fermante attendue")
+		}
+		return v
+	}
+	start := p.pos
+	for p.pos < len(p.in) && p.in[p.pos] >= '0' && p.in[p.pos] <= '9' {
+		p.pos++
+	}
+	n, err := strconv.Atoi(p.in[start:p.pos])
+	if err != nil {
+		fail(start, "nombre attendu")
+	}
+	return n
+}
+
+func main() {
+	for _, s := range []string{"3 + 4 * 2", "(3+4)*2 - 1", "3 + ", "(1", "2 $ 3"} {
+		fmt.Println(Parse(s))
+	}
 }
 ```
 
@@ -335,7 +458,8 @@ La parade est le **type non exporté** : personne d'autre ne peut fabriquer un `
 L'assertion `r.(parseError)` distingue donc à coup sûr nos paniques des autres, et le
 `panic(r)` relance ce qui ne nous appartient pas — en préservant la trace de pile d'origine.
 
-C'est exactement ce que fait `encoding/json` en interne.
+La bibliothèque standard utilise la même technique : dans `text/template`, une fonction différée
+convertit ses propres types d'erreur et relance tout le reste.
 
 **b) Protection de goroutines**
 
@@ -370,16 +494,18 @@ Deux détails qui font la différence :
 d'avaler une panique n'est **pas générique**. Selon le contexte, on veut journaliser et
 continuer (un worker), redémarrer la tâche (un superviseur), ou laisser mourir le processus
 (un invariant violé, où continuer serait dangereux). Go préfère laisser ce choix explicite
-plutôt que d'imposer un défaut. `golang.org/x/sync/errgroup` fournit une réponse dans un cadre
-précis — attendre un groupe de tâches — et pas une réponse universelle.
+plutôt que d'imposer un défaut. Même `sync.WaitGroup.Go` (Go 1.25), qui lance une goroutine à notre
+place, ne protège de rien : sa documentation exige simplement que la fonction ne panique pas.
 
 **c) Coût de `defer`**
 
 | | ns/appel (ordre de grandeur) |
 |---|---|
-| libération explicite | ~2 ns |
-| `defer` (open-coded) | ~2 à 3 ns |
-| `defer` en boucle ou conditionnel | ~30 à 50 ns |
+| libération explicite | ~3 ns |
+| `defer` (open-coded), même dans un `if` | ~3 ns |
+| `defer` dans une boucle | ~30 ns |
+
+*(Mesuré avec Go 1.27 ; la fonction de libération est vide.)*
 
 **Le « open-coded defer », introduit en Go 1.14**, permet au compilateur d'insérer directement
 l'appel différé aux points de sortie, sans passer par la structure de liste chaînée du runtime.
@@ -389,7 +515,10 @@ Il **ne s'applique pas** quand :
 - le `defer` est dans une **boucle** (le nombre d'appels différés n'est pas connu à la
   compilation) ;
 - la fonction contient **plus de huit** `defer` ;
-- le `defer` est dans un chemin où le compilateur ne peut pas énumérer les sorties.
+- le nombre de `return` multiplié par le nombre de `defer` dépasse **15** : insérer les appels à
+  chaque sortie ferait trop grossir le code.
+
+*(Ces deux seuils sont des détails du compilateur actuel, pas une garantie du langage.)*
 
 **Cela change-t-il la recommandation ?** Non, et c'est le point. Un surcoût de 30 ns est
 invisible sauf dans une boucle exécutée des dizaines de millions de fois — et dans ce cas, le
@@ -408,7 +537,7 @@ montrant qu'il domine le profil. Ce qui, en pratique, n'arrive presque jamais.
    descripteurs de fichiers. Remède : extraire le corps dans une fonction.
 6. Parce que le `defer` s'exécute **après** l'affectation du résultat mais **avant** le retour
    effectif. Sans nom, il n'y a pas de variable à modifier — la valeur retournée est déjà figée.
-7. En écriture, `Close` déclenche le vidage des tampons et peut échouer (disque plein, quota) :
+7. En écriture, `Close` peut révéler un échec tardif (quota dépassé, système de fichiers réseau) :
    l'ignorer produit un fichier tronqué signalé comme un succès. En lecture, l'échec de `Close`
    n'affecte pas les données déjà lues.
 8. **Directement dans une fonction différée.** Ailleurs — y compris dans une fonction appelée

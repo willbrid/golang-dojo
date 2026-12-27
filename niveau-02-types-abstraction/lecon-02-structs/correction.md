@@ -9,7 +9,7 @@ type Config struct {
 	Name    string            // ""      utilisable
 	Port    int               // 0       utilisable
 	Debug   bool              // false   utilisable
-	Tags    []string          // nil     utilisable en LECTURE (len, range, append)
+	Tags    []string          // nil     utilisable (len, range, append)
 	Headers map[string]string // nil     LECTURE seulement — écrire PANIQUE
 }
 
@@ -88,9 +88,11 @@ Avec `u := User{1, "Alice", "a@x.fr"}` puis ajout d'un champ **au milieu** du ty
 ./main.go:12:15: too few values in struct literal of type User
 ```
 
-Si le champ est ajouté **à la fin**, le message est le même. Mais le cas vraiment dangereux est
-l'ajout d'un champ **de même type** au milieu : le littéral compile alors parfaitement et
-**affecte les valeurs aux mauvais champs**. Aucune erreur, un bug silencieux.
+Le message est le même où que soit ajouté le champ, puisqu'un littéral positionnel doit donner
+**tous** les champs. (Si le nouveau champ s'intercale entre deux types différents, c'est une erreur
+de type qui sort en premier.) Mais le cas vraiment dangereux est l'**inversion** de deux champs de
+même type, `Name` et `Email` par exemple : le littéral compile alors parfaitement et **affecte les
+valeurs aux mauvais champs**. Aucune erreur, un bug silencieux.
 
 Avec un littéral nommé, l'ajout d'un champ ne casse rien : le nouveau champ prend sa
 zéro-valeur. C'est la raison pratique de la règle, plus forte que l'argument de lisibilité.
@@ -224,6 +226,38 @@ func PolygonEqual(a, b Polygon) bool {
 func pointEqual(a, b Point) bool {
 	return math.Abs(a.X-b.X) < epsilon && math.Abs(a.Y-b.Y) < epsilon
 }
+
+func main() {
+	shapes := []struct {
+		name string
+		poly Polygon
+	}{
+		{"triangle", Polygon{[]Point{{0, 0}, {4, 0}, {0, 3}}}},
+		{"carré", Polygon{[]Point{{0, 0}, {2, 0}, {2, 2}, {0, 2}}}},
+		{"trapèze", Polygon{[]Point{{0, 0}, {6, 0}, {4, 2}, {1, 2}}}},
+	}
+	fmt.Printf("%-10s %10s %8s  %s\n", "forme", "périmètre", "aire", "boîte")
+	for _, s := range shapes {
+		perimeter, err := PolygonPerimeter(s.poly)
+		if err != nil {
+			fmt.Println(s.name, err)
+			continue
+		}
+		area, _ := PolygonArea(s.poly)   // mêmes conditions que le périmètre : pas d'échec ici
+		lo, hi, _ := BoundingBox(s.poly) // idem
+		fmt.Printf("%-10s %10.2f %8.2f  %v-%v\n", s.name, perimeter, area, lo, hi)
+	}
+
+	// La copie est indépendante : contrainte 2.
+	original := shapes[0].poly
+	copied := ClonePolygon(original)
+	fmt.Println("égaux avant :", PolygonEqual(original, copied))
+	copied.Vertices[0].X = 99
+	fmt.Println("égaux après :", PolygonEqual(original, copied), original.Vertices[0])
+
+	_, err := PolygonArea(Polygon{})
+	fmt.Println(err, errors.Is(err, ErrTooFewVertices))
+}
 ```
 
 **Les cinq points de correction :**
@@ -278,7 +312,7 @@ du lieu du bug.
 |---|---|---|---|
 | À la main | excellente | exacte, mais l'oubli est invisible | mauvaise |
 | Sérialisation/désérialisation (JSON, gob) | mauvaise (10 à 100×) | perd les champs non exportés, les cycles, les types non sérialisables | nulle |
-| `reflect` générique | moyenne | gère tout, mais les cycles demandent un suivi | nulle |
+| `reflect` générique | moyenne | ne peut pas écrire les champs non exportés ; les cycles demandent un suivi | nulle |
 | Génération de code (`go:generate`) | excellente | exacte, régénérée avec le type | faible |
 
 **La réponse honnête dépend du contexte.** Sur un chemin chaud, la version à la main
@@ -296,11 +330,11 @@ type Bonne struct { s string; i64 int64; f float64; i32 int32; b1, b2, b3 bool }
 
 | | `unsafe.Sizeof` |
 |---|---|
-| `Pire` | 72 octets |
-| `Bonne` | 56 octets |
+| `Pire` | 56 octets |
+| `Bonne` | 40 octets |
 
-Environ 22 % d'économie, obtenue uniquement en réordonnant. Sur un million d'instances : 72 Mo
-contre 56 Mo, soit 16 Mo de bourrage évités.
+*(Sur une machine 64 bits.)* Environ 29 % d'économie, obtenue uniquement en réordonnant. Sur un
+million d'instances : 56 Mo contre 40 Mo, soit 16 Mo de bourrage évités.
 
 **À partir de quand cela vaut-il la peine ?** Le critère n'est pas la taille absolue mais le
 produit *taille du gain × nombre d'instances × pression sur le cache*. Ordres de grandeur :
@@ -335,7 +369,8 @@ celles du domaine sont composées : elles ne modélisent pas la même chose.
 
 1. Littéral nommé, littéral positionnel, `&T{…}` pour un pointeur, et `var x T` pour la
    zéro-valeur.
-2. Il casse dès qu'un champ est ajouté ou déplacé — silencieusement si les types coïncident.
+2. Il ne compile plus dès qu'un champ est ajouté, et change de sens **sans erreur** si deux champs
+   de même type sont inversés.
    Et il est impossible depuis un autre package dès qu'un champ n'est pas exporté.
 3. Tous les champs, mais **superficiellement** : le descripteur du slice est copié, le tableau
    sous-jacent reste partagé.
@@ -345,7 +380,7 @@ celles du domaine sont composées : elles ne modélisent pas la même chose.
    ; `Billing *Address` est référencée, peut valoir `nil` et être partagée entre plusieurs
    structs.
 7. Une chaîne littérale accolée à un champ, ignorée par le compilateur, lue **à l'exécution**
-   par réflexion — par `encoding/json`, `database/sql`, les validateurs.
+   par réflexion — par `encoding/json`, `encoding/xml`, les validateurs.
 8. **Non.** Elle compile parfaitement. `go vet` détecte les balises **syntaxiquement**
    malformées, pas les noms de clés erronés.
 9. Il est lent (il utilise la réflexion), et sa notion d'égalité surprend : deux slices `nil`

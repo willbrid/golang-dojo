@@ -186,9 +186,7 @@ type Inventory struct {
 	items map[string]*Item
 }
 
-func NewInventory() *Inventory {
-	return &Inventory{items: make(map[string]*Item)} // sans ceci, Add paniquerait
-}
+func NewInventory() *Inventory { return &Inventory{} } // Add crée la map au besoin
 
 // Add ajoute un article ou augmente la quantité d'un SKU existant.
 // Choix documenté : sur un SKU existant, la quantité est CUMULÉE (c'est une
@@ -210,6 +208,9 @@ func (inv *Inventory) Add(sku, name string, qty int, priceCts int64) error {
 		it.quantity += qty
 		it.Name, it.priceCts = name, priceCts
 		return nil
+	}
+	if inv.items == nil { // initialisation paresseuse : var inv Inventory est utilisable
+		inv.items = make(map[string]*Item)
 	}
 	inv.items[sku] = &Item{SKU: sku, Name: name, quantity: qty, priceCts: priceCts}
 	return nil
@@ -259,7 +260,30 @@ func (inv *Inventory) LowStock(threshold int) []Item {
 	}
 	return out
 }
+
+func main() {
+	var inv Inventory // sans NewInventory : contrainte 8
+	fmt.Println(inv.Add("B-2", "Boulon", 10, 15), inv.Add("A-1", "Vis", 3, 5))
+	fmt.Println(inv.Add("A-1", "Vis M4", 1, 6)) // cumul de la quantité, nouveau prix
+
+	fmt.Println(inv.Add("", "x", 1, 1))
+	fmt.Println(inv.Add("C-3", "x", -1, 1))
+	fmt.Println(inv.Remove("A-1", 100))
+	err := inv.Remove("Z-9", 1)
+	fmt.Println(err, errors.Is(err, ErrUnknownSKU))
+
+	it, _ := inv.Get("A-1")
+	it.quantity = -50 // possible ici (même package), mais sur une COPIE
+	for _, low := range inv.LowStock(11) {
+		fmt.Println(low)
+	}
+	fmt.Println("valeur :", inv.TotalValue(), "centimes")
+}
 ```
+
+**La contrainte 8.** `Add` crée la map au premier besoin. Les autres méthodes ne font que lire, ce
+qu'une map nil permet. L'autre stratégie — retourner une erreur si `items` est nil — est correcte
+aussi, mais elle rend la zéro-valeur inutilisable et ajoute un cas d'erreur à toute l'API.
 
 **Le cœur de l'exercice est la contrainte 3.** Retourner `*Item` économiserait une copie de
 48 octets ; retourner une valeur préserve l'invariant. Ici la copie est dérisoire et
@@ -277,10 +301,7 @@ C'est exactement le type d'arbitrage évalué en revue de code : la bonne répon
 ```go
 package main
 
-import (
-	"errors"
-	"fmt"
-)
+import "fmt"
 
 // Ring est un tampon circulaire de taille fixe.
 // Quand il est plein, chaque Push écrase l'élément le plus ancien.
@@ -320,6 +341,24 @@ func (r *Ring) Slice() []int {
 	}
 	return out
 }
+
+func main() {
+	for _, size := range []int{1, 3} {
+		r, err := NewRing(size)
+		if err != nil {
+			fmt.Println(err)
+			return
+		}
+		fmt.Println("taille", size, ":", r.Slice(), r.Len())
+		for v := 1; v <= 2*size+1; v++ { // exactement plein, puis plus de deux tours
+			r.Push(v)
+			fmt.Print(r.Slice(), " ")
+		}
+		fmt.Println()
+	}
+	_, err := NewRing(0)
+	fmt.Println(err)
+}
 ```
 
 **Les trois points qui font la différence :**
@@ -339,6 +378,8 @@ acceptables si documenté).
 
 ```go
 package main
+
+import "fmt"
 
 type Node struct {
 	Value int
@@ -422,6 +463,25 @@ func (l *List) Reverse() {
 	}
 	l.head = prev
 }
+
+func main() {
+	var l List // la zéro-valeur suffit
+	fmt.Println(l.PopFront())
+	fmt.Println(l.Remove(1), l.Slice())
+
+	for v := 2; v <= 4; v++ {
+		l.PushBack(v)
+	}
+	l.PushFront(1)
+	fmt.Println(l.Slice(), l.Len())
+
+	// tête, queue, absent, puis élément unique
+	fmt.Println(l.Remove(1), l.Remove(4), l.Remove(9), l.Slice())
+	l.Reverse()
+	fmt.Println(l.Slice())
+	fmt.Println(l.PopFront())
+	fmt.Println(l.Remove(2), l.Slice(), l.Len())
+}
 ```
 
 **Le `**Node` de `Remove` est l'astuce centrale.** L'implémentation naïve traite séparément
@@ -462,6 +522,10 @@ déplacer un élément en tête en O(1) — une **liste doublement chaînée**. 
 `clé → pointeur vers le nœud`.
 
 ```go
+package main
+
+import "fmt"
+
 type entry struct {
 	key   string
 	value int
@@ -474,6 +538,45 @@ type LRU struct {
 	items    map[string]*entry
 	head     *entry // le plus récemment utilisé
 	tail     *entry // le plus ancien : la victime de l'éviction
+}
+
+func NewLRU(capacity int) (*LRU, error) {
+	if capacity <= 0 {
+		return nil, fmt.Errorf("capacité invalide : %d", capacity)
+	}
+	return &LRU{capacity: capacity, items: make(map[string]*entry, capacity)}, nil
+}
+
+func (c *LRU) Len() int { return len(c.items) }
+
+// remove détache e de la liste, en réparant ses deux voisins (ou head / tail).
+func (c *LRU) remove(e *entry) {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		c.head = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		c.tail = e.prev
+	}
+	e.prev, e.next = nil, nil
+}
+
+func (c *LRU) pushFront(e *entry) {
+	e.next = c.head
+	if c.head != nil {
+		c.head.prev = e
+	} else {
+		c.tail = e // la liste était vide
+	}
+	c.head = e
+}
+
+func (c *LRU) moveToFront(e *entry) {
+	c.remove(e)
+	c.pushFront(e)
 }
 
 func (c *LRU) Get(key string) (int, bool) {
@@ -498,6 +601,35 @@ func (c *LRU) Put(key string, value int) {
 	e := &entry{key: key, value: value}
 	c.items[key] = e
 	c.pushFront(e)
+}
+
+func (c *LRU) order() string { // du plus récent au plus ancien, pour la démonstration
+	s := ""
+	for e := c.head; e != nil; e = e.next {
+		s += fmt.Sprintf("%s=%d ", e.key, e.value)
+	}
+	return s
+}
+
+func main() {
+	c, err := NewLRU(2)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	c.Put("a", 1)
+	c.Put("b", 2)
+	fmt.Println(c.order())
+	fmt.Println(c.Get("a")) // a redevient la plus récente
+	c.Put("c", 3)           // évince b, pas a
+	fmt.Println(c.order())
+	fmt.Println(c.Get("b"))
+	c.Put("a", 10) // mise à jour ET rafraîchissement
+	c.Put("d", 4)  // évince c
+	fmt.Println(c.order(), c.Len())
+	fmt.Println(c.Get("c"))
+	_, err = NewLRU(0)
+	fmt.Println(err)
 }
 ```
 
@@ -527,7 +659,7 @@ métriques de taux de succès (niveau 12).
 8. Une **récursion infinie** : `%v` rappelle `String()`. Résultat : `fatal error: stack overflow`.
 9. Seulement si la construction exige une validation, une initialisation (map, channel,
    slice préalloué) ou une ressource. On l'appelle `New` tout court quand le package ne
-   construit qu'un seul type — d'où `list.New()`, `errors.New()`, `bytes.NewBuffer()`.
+   construit qu'un seul type — d'où `list.New()` et `errors.New()`.
 10. Parce que `GetName()` est redondant : le nom du champ dit déjà ce qu'on obtient. Un
     accesseur n'est justifié que s'il **valide**, **calcule** ou **protège** — pas s'il se
     contente d'exposer un champ, auquel cas autant exporter le champ.

@@ -32,17 +32,18 @@ la ligne fautive. `exit status 2` est le code de sortie d'un programme Go qui pa
 
 | Expression | Compile ? | Pourquoi |
 |---|---|---|
-| `&42` | **non** | Un littéral n'a pas d'adresse : il n'existe pas en mémoire en tant que variable |
+| `&42` | **non** | Un littéral n'est pas une variable, il n'a pas d'adresse. Depuis Go 1.26, `new(42)` donne un `*int` valant 42 |
 | `&x` | oui | Une variable est adressable |
 | `&[]int{1,2,3}[0]` | oui | Les éléments d'un **slice** sont adressables (le tableau existe en mémoire) |
 | `&m["a"]` | **non** | Les entrées de map ne sont pas adressables : le runtime peut les déplacer lors d'un redimensionnement |
 | `&s[0]` | oui | idem slice |
 | `&arr[0]` | oui | si `arr` est une variable (donc adressable) |
-| `&struct{N int}{N:1}` | oui | **Exception** : un littéral **composite** est adressable ; Go alloue implicitement |
+| `&struct{N int}{N:1}` | oui | **Exception** : `&` accepte un littéral **composite** ; Go crée une variable et en donne l'adresse |
 
-La règle : est adressable ce qui a une existence stable en mémoire. Les littéraux
-composites (`&T{}`) sont l'exception pratique voulue par le langage, parce que `&User{…}`
-est trop utile pour l'interdire.
+La règle : sont adressables les variables, les éléments de slice, les éléments d'un tableau
+adressable, les champs d'une struct adressable et ce que désigne un pointeur (`*p`). Un littéral
+composite n'est pas adressable au sens strict : la spécification en fait une exception explicite
+pour l'opérateur `&`, parce que `&User{…}` est très utile.
 
 ## E4 — Slices et pointeurs
 
@@ -53,7 +54,7 @@ func appendItemPtr(s *[]int) { *s = append(*s, 1) } // visible
 ```
 
 `*[]int` n'est **réellement nécessaire** que si la fonction doit **remplacer le descripteur**
-de l'appelant : `append`, tri qui réalloue, remise à nil. Pour modifier des éléments
+de l'appelant : ajout avec `append`, raccourcissement, remise à nil. Pour modifier des éléments
 existants, jamais.
 
 En pratique, l'idiome Go est de **retourner le nouveau slice** plutôt que de prendre un
@@ -85,6 +86,13 @@ fallait argumenter.
 ## Exercice intermédiaire — `ptrlib`
 
 ```go
+package main
+
+import (
+	"errors"
+	"fmt"
+)
+
 func Swap(a, b *int) {
 	if a == nil || b == nil {
 		return // ne jamais paniquer sur un nil : contrainte 1
@@ -156,9 +164,46 @@ func MinPtr(nums []int) *int {
 		if v < nums[best] {
 			best = i
 		}
-		_ = i
 	}
 	return &nums[best] // les éléments d'un slice SONT adressables
+}
+
+func values(ps []*int) []int { // pour l'affichage : les valeurs, pas les adresses
+	out := []int{}
+	for _, p := range ps {
+		out = append(out, *p)
+	}
+	return out
+}
+
+func main() {
+	x, y := 1, 2
+	Swap(&x, &y)
+	Swap(&x, nil) // sans effet
+	fmt.Println("Swap     :", x, y)
+
+	a, b := 5, 7
+	fmt.Println("Compact  :",
+		values(Compact(nil)),                      // vide
+		values(Compact([]*int{nil, nil})),         // tous nil
+		values(Compact([]*int{&a, &b})),           // aucun nil
+		values(Compact([]*int{nil, &a, nil, &b})), // mélange
+		values(Compact([]*int{&a})))               // un seul élément
+
+	fmt.Print("SumPtrs  : ")
+	fmt.Println(SumPtrs(&a, nil, &b))
+
+	Zero([]*int{&a, nil})
+	fmt.Println("Zero     :", a, b)
+
+	counters := map[string]*int{}
+	_ = Increment(counters, "go")
+	_ = Increment(counters, "go")
+	fmt.Println("Increment:", *counters["go"], Increment(nil, "go"))
+
+	nums := []int{4, 1, 3}
+	*MinPtr(nums) = 100 // modifie nums : c'est la preuve demandée par la contrainte 2
+	fmt.Println("MinPtr   :", nums, MinPtr(nil) == nil)
 }
 ```
 
@@ -241,17 +286,22 @@ identiques et valent la dernière lue.
 
 | | `[]int` (10⁶) | `[]*int` (10⁶) |
 |---|---|---|
-| Mémoire | 8 Mo | 8 Mo (pointeurs) + 10⁶ allocations de 8 octets ≈ **24 Mo** |
-| Somme | ~0,5 ms | ~5 à 15 ms |
+| Mémoire | 8 Mo | 8 Mo de pointeurs + 8 Mo de valeurs = **16 Mo** |
+| Somme, `int` alloués à la suite | ~0,8 ms | ~1,5 ms |
+| Somme, pointeurs mélangés (`rand.Shuffle`) | — | ~7 à 10 ms |
 
-Le rapport de mémoire est d'environ 3× : chaque `int` alloué séparément porte un surcoût
-d'allocation et d'alignement.
+*(Mesuré avec Go 1.27 sur une machine de bureau ; seuls les rapports comptent.)*
 
-Le rapport de **temps** est bien plus élevé, et n'est pas dû au nombre d'instructions —
-identique dans les deux cas. Il vient du **cache CPU** : `[]int` est contigu, chaque ligne de
-cache de 64 octets sert pour 8 valeurs et le préchargeur anticipe. `[]*int` oblige à suivre un
-pointeur vers une adresse imprévisible pour chaque élément : c'est un défaut de cache par
-accès, soit une centaine de nanosecondes perdues à chaque fois.
+Le rapport de mémoire est de 2×. L'allocateur regroupe les tout petits objets sans pointeur, donc
+le surcoût par `int` reste faible — mais le ramasse-miettes doit en plus parcourir un million de
+pointeurs.
+
+Le rapport de **temps** dépend surtout du **cache CPU**. `[]int` est contigu : chaque ligne de
+cache de 64 octets sert pour 8 valeurs et le préchargeur anticipe. Avec `[]*int`, tout dépend de
+l'endroit où sont les valeurs. Allouées à la suite, elles sont presque contiguës et l'écart
+reste modéré. Dispersées — le cas d'un programme qui a vécu —, chaque pointeur mène à une adresse
+imprévisible et les défauts de cache dominent : environ 10× ici. **Mesurer seulement le premier
+cas donne une conclusion trop optimiste.**
 
 D'où une règle de conception qui reviendra au niveau 11 : **préférer `[]T` à `[]*T`** sauf
 raison précise — objets volumineux, partage voulu, ou nécessité de `nil`.
@@ -265,12 +315,12 @@ raison précise — objets volumineux, partage voulu, ou nécessité de `nil`.
 4. Parce qu'une map se comporte déjà comme une référence. Un `*map` n'est utile que pour
    remplacer entièrement la map de l'appelant, ce qui est très rare.
 5. Panique : `invalid memory address or nil pointer dereference`.
-6. Non : un littéral n'est pas adressable. Il faut passer par une variable. (Exception : les
-   littéraux **composites**, `&T{…}`.)
+6. Non : un littéral n'est pas adressable. Il faut passer par une variable, ou écrire `new(42)`
+   depuis Go 1.26. (`&` accepte en revanche les littéraux **composites**, `&T{…}`.)
 7. **Oui.** Le compilateur détecte par *escape analysis* que la variable s'échappe et
    l'alloue sur le tas. Contrairement au C, c'est toujours sûr.
-8. Non — sauf via le paquet `unsafe`. Bénéfice : **aucun dépassement de tampon**, aucune
-   corruption mémoire dans du code Go ordinaire.
+8. Non — sauf via le paquet `unsafe`. Bénéfice : **aucun dépassement de tampon** dans du code Go
+   ordinaire (une *data race*, niveau 6, reste capable de corrompre la mémoire).
 9. Muter l'argument ; struct volumineuse ; valeur optionnelle à distinguer de la
    zéro-valeur ; type non copiable (contenant un `sync.Mutex`).
 10. Parce que c'est **souvent faux** : une petite struct sur la pile évite une allocation sur

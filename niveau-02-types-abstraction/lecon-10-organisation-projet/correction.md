@@ -93,12 +93,12 @@ monprojet/pkg/api         → depuis un autre module : fonctionne parfaitement
 
 Les deux fonctionnent depuis `monprojet` lui-même.
 
-**Ce que `pkg/` a apporté de vérifiable par le compilateur : rien.** C'est un répertoire au nom
+**Ce que `pkg/` a apporté de vérifiable par la commande `go` : rien.** C'est un répertoire au nom
 conventionnel, strictement équivalent à `api/` ou `lib/` du point de vue de l'outillage. Il
 allonge simplement tous les chemins d'import d'un segment.
 
-`internal/`, lui, est un **mécanisme du langage**, appliqué par le compilateur. C'est la seule
-frontière de visibilité au-delà du package.
+`internal/`, lui, est une **règle appliquée par la commande `go`** à chaque compilation. C'est la
+seule frontière de visibilité au-delà du package.
 
 ## E5 — Couche contre domaine
 
@@ -117,7 +117,8 @@ type creditChecker interface {
 }
 ```
 `user` l'implémente sans le savoir. **Un package touché**, plus une interface de trois lignes.
-**Aucun cycle possible** : la dépendance va de `order` vers `user`, jamais l'inverse.
+**Aucun cycle** : `order` ne nomme même pas `user` ; c'est `main`, qui connaît les deux, qui passe
+l'un à l'autre.
 
 C'est exactement l'expérience qui convainc : sur le papier les deux découpages se valent, à la
 première évolution transverse ils divergent radicalement.
@@ -159,9 +160,16 @@ un seul `main.go` à la racine, le second n'aurait nulle part où aller sans cr�
 
 **Contrainte 3 — la vérification :**
 ```bash
-$ go list -deps ./internal/task | grep -v '^internal/\|^\w*$' | grep '\.'
-# aucune sortie : que de la bibliothèque standard
+$ go list -f '{{.Imports}}' ./internal/task
+[errors fmt slices]        # par exemple : ni encoding/json, ni os
+
+$ go list -deps -f '{{if not .Standard}}{{.ImportPath}}{{end}}' ./internal/task
+taskman/internal/task      # lui-même, et rien d'autre du projet ni de l'extérieur
 ```
+La première commande est nécessaire : `encoding/json` et `os` font partie de la bibliothèque
+standard, donc la seconde ne les dénoncerait pas. Et `-deps` seul ne suffirait pas : `fmt` importe
+déjà `os` pour son propre compte.
+
 C'est la **définition opérationnelle** d'un domaine pur : il ne connaît ni JSON, ni
 l'environnement, ni la ligne de commande. On peut le réutiliser derrière une API HTTP sans
 toucher une ligne.
@@ -233,16 +241,19 @@ chi/
 
 - **Pas de `cmd/`** : c'est une bibliothèque, il n'y a pas de binaire.
 - **Pas de `pkg/`** : l'API publique est à la racine, comme dans la bibliothèque standard.
-- **Pas d'`internal/`** — un choix discutable : tout est exporté, donc tout est un engagement
-  de compatibilité. C'est aussi ce qui a rendu la migration `/v5` nécessaire.
+- **Pas d'`internal/`** : inutile ici. Les structures de l'arbre de routage (`node`, `endpoint` dans
+  `tree.go`) sont simplement **non exportées** : la minuscule suffit, puisque le routeur tient dans
+  un seul package.
 - **Découpage par capacité**, pas par couche : `middleware` regroupe ce qui décore, le reste
   est le routeur.
-- **Le `/v5`** dans le chemin de module : cinq versions majeures, cinq ruptures assumées.
+- **Le `/v5`** dans le chemin de module : d'après le `CHANGELOG`, la v5 a servi à adopter la règle du
+  numéro majeur dans le chemin, pas à refondre l'API. Un numéro majeur ne signale donc pas toujours
+  une grosse rupture.
 
-**Une décision qu'on aurait prise autrement :** l'absence d'`internal/`. Les structures de
-l'arbre de routage (`tree.go`) sont un détail d'implémentation exporté, ce qui interdit de les
-changer sans version majeure. Les mettre sous `internal/` aurait donné plus de liberté sans rien
-retirer aux utilisateurs.
+**Une décision qu'on aurait prise autrement :** `middleware/` est un seul package d'une trentaine de
+fichiers indépendants (authentification, compression, journalisation…). Le découper aurait permis de
+n'importer que le nécessaire ; le garder d'un bloc simplifie la découverte. L'argument se défend
+dans les deux sens : c'est l'argumentation qui compte.
 
 *(Le même exercice sur `cobra` ou `bubbletea` donne des réponses différentes — c'est le but :
 il n'existe pas de structure unique.)*
@@ -304,16 +315,15 @@ et des bibliothèques partagées, et où la distinction doit sauter aux yeux san
 `go.mod`. Hors de ce cas, `internal/` suffit — et la question « est-ce public ? » se règle en
 regardant si le chemin contient `internal`.
 
-*(Russ Cox et Dave Cheney se sont tous deux exprimés contre. L'équipe Go a publiquement pris
-ses distances avec `golang-standards/project-layout`, qui popularise cette structure sans être
-officiel.)*
+*(Le guide officiel go.dev/doc/modules/layout ne mentionne pas `pkg/`. Quant à
+`golang-standards/project-layout`, qui popularise cette structure, il n'est pas officiel.)*
 
 ## Réponses du quiz
 
 1. **Non**, Go n'impose aucune structure. `golang-standards/project-layout` n'est **pas
    officiel** et l'équipe Go s'en est explicitement distanciée.
 2. À partir de **deux** exécutables. Avec un seul, `main.go` à la racine est plus simple.
-3. `internal/` est appliqué par le **compilateur** : l'import depuis l'extérieur est refusé.
+3. `internal/` est appliqué par la **commande `go`** : l'import depuis l'extérieur est refusé.
    `pkg/` n'est qu'un nom de répertoire, sans aucun effet.
 4. Il crée des **cycles** dès qu'une relation devient bidirectionnelle ; il force à **exporter**
    des identifiants qui auraient dû rester privés ; et il disperse un même changement métier sur

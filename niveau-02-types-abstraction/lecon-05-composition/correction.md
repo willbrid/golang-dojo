@@ -187,7 +187,7 @@ type RetryHandler struct {
 
 func (r RetryHandler) Handle(req string) (string, error) {
 	var last error
-	for i := range r.Attempts {
+	for range max(1, r.Attempts) { // au moins un essai, même si Attempts n'est pas renseigné
 		out, err := r.Handler.Handle(req)
 		if err == nil {
 			return out, nil
@@ -196,7 +196,6 @@ func (r RetryHandler) Handle(req string) (string, error) {
 			return "", err // contrainte 4 : erreur définitive, on abandonne
 		}
 		last = err
-		_ = i
 	}
 	return "", fmt.Errorf("échec après %d tentatives : %w", r.Attempts, last)
 }
@@ -221,6 +220,13 @@ func main() {
 	)
 	fmt.Println(h.Handle("bonjour"))
 	fmt.Println(h.Handle(""))
+
+	// Contrainte 2 : quatre décorateurs identiques, seul leur nom change.
+	named := func(name string) func(Handler) Handler {
+		return func(n Handler) Handler { return LoggingHandler{Handler: n, Prefix: name} }
+	}
+	_, _ = Chain(EchoHandler{}, named("A"), named("B"), named("C"), named("D")).Handle("x")
+	// A → B → C → D → puis D ← C ← B ← A ←
 }
 ```
 
@@ -362,7 +368,7 @@ Notifications avec journalisation, réessai et limitation de débit.
 - **Une seule méthode** dans le contrat → une **fonction** suffit. C'est plus léger, et cela
   évite de déclarer un type pour rien. C'est ce que fait `http.HandlerFunc`.
 - **Plusieurs méthodes**, et le décorateur n'en modifie qu'une ou deux → **embedding
-  d'interface**. C'est ce que fait `httptest` avec `http.ResponseWriter`.
+  d'interface**. C'est la technique courante pour décorer un `http.ResponseWriter` (niveau 7).
 - **Plusieurs méthodes**, et l'on veut contrôler exactement ce qui est exposé → **champ nommé**
   et délégation explicite. Verbeux, mais aucune méthode ne fuit par accident.
 
