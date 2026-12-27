@@ -879,6 +879,62 @@ dépendance pour construire le graphe, sans télécharger tout le code.
 9. **Oublier `go mod tidy`** : `go.mod` diverge des imports réels.
 10. **Configurer `GOPRIVATE` trop tard** : le proxy public tente d'atteindre un dépôt privé, et l'échec est incompréhensible.
 
+Les erreurs 2 et 5 se voient à la lecture d'un `go.mod`. Ce programme cherche un `replace` vers un répertoire local, et une version majeure annoncée sans `/v2` à la fin du chemin. La lecture est volontairement simpliste (une directive par ligne) : elle ne remplace pas `go mod verify` ni `go mod tidy`.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+// check relit un go.mod avant de publier l'étiquette tag.
+func check(gomod, tag string) []string {
+	var problems []string
+	for _, line := range strings.Split(gomod, "\n") {
+		words := strings.Fields(line)
+		if len(words) < 2 {
+			continue
+		}
+		last := words[len(words)-1]
+		switch words[0] {
+		case "module":
+			major, _, _ := strings.Cut(tag, ".") // "v2.0.0" → "v2"
+			if major != "v0" && major != "v1" && !strings.HasSuffix(last, "/"+major) {
+				problems = append(problems, "étiquette "+tag+", mais le chemin ne finit pas par /"+major)
+			}
+		case "replace":
+			if strings.HasPrefix(last, "./") || strings.HasPrefix(last, "../") {
+				problems = append(problems, "replace local à retirer : "+last)
+			}
+		}
+	}
+	return problems
+}
+
+func main() {
+	bad := "module example.com/tools\n\ngo 1.27\n\nreplace example.com/lib => ../lib\n"
+	for _, p := range check(bad, "v2.0.0") {
+		fmt.Println("-", p)
+	}
+	good := "module example.com/tools/v2\n\ngo 1.27\n"
+	fmt.Println("problèmes :", len(check(good, "v2.0.0")))
+	fmt.Println("problèmes :", len(check("module example.com/tools\n", "v1.4.0")))
+}
+```
+
+Sortie :
+
+```
+- étiquette v2.0.0, mais le chemin ne finit pas par /v2
+- replace local à retirer : ../lib
+problèmes : 0
+problèmes : 0
+```
+
 ## Bonnes pratiques Go
 
 - `go mod tidy` avant chaque commit ; `go.mod` et `go.sum` versionnés.
@@ -890,6 +946,42 @@ dépendance pour construire le graphe, sans télécharger tout le code.
 - Limiter les dépendances : chaque `require` est une surface de maintenance et de sécurité.
   La bibliothèque standard Go couvre énormément — c'est un trait de culture du langage.
 - `go mod why` avant d'ajouter une dépendance qui semble déjà présente.
+
+Un programme connaît le chemin de son propre module et la version de Go qui l'a compilé : c'est ce que rend `debug.ReadBuildInfo`. Le chemin décidé « dès le premier jour » se retrouve ainsi dans chaque binaire, avec la liste de ses dépendances (vide ici : la bibliothèque standard suffit).
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"runtime/debug"
+	"strings"
+)
+
+func main() {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		fmt.Println("compilé sans module")
+		return
+	}
+	fmt.Println("module      :", info.Main.Path)
+	fmt.Println("compilé par :", strings.HasPrefix(info.GoVersion, "go1."))
+	fmt.Println("dépendances :", len(info.Deps))
+	for _, d := range info.Deps {
+		fmt.Println(" -", d.Path, d.Version)
+	}
+}
+```
+
+Sortie :
+
+```
+module      : exemple
+compilé par : true
+dépendances : 0
+```
 
 ## Ce que je dois retenir
 
