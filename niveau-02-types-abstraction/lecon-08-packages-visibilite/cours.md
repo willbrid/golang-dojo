@@ -111,8 +111,9 @@ github.com/user/monprojet/
     └── client/         importable par n'importe qui
 ```
 
-Un package sous `internal/` n'est importable que par du code dont le chemin de module partage
-le parent d'`internal`. Le compilateur le vérifie.
+Un package sous `internal/` n'est importable que par du code situé dans l'arborescence dont la
+racine est le **parent** d'`internal`. La commande `go` le vérifie à chaque compilation
+(`use of internal package … not allowed`).
 
 C'est le seul mécanisme de Go pour dire « exporté, mais pas pour vous ». Il est
 **extrêmement utile** : tout ce qui n'est pas destiné à être une API publique stable devrait
@@ -144,9 +145,10 @@ import . "fmt"                             // import POINT : à PROSCRIRE
   code illisible (« d'où vient cette fonction ? ») et casse les outils. À ne jamais utiliser
   hors de cas très particuliers en test.
 
-`gofmt` regroupe et trie les imports ; `goimports` les ajoute et les retire automatiquement.
-La convention est un groupe pour la bibliothèque standard, un pour le projet, un pour les
-tiers — séparés par une ligne vide.
+`gofmt` trie les imports à l'intérieur de chaque groupe ; `goimports` les ajoute et les retire
+en plus. La seule convention officielle est de placer la bibliothèque standard dans le premier
+groupe ; séparer ensuite tiers et projet par une ligne vide est un usage répandu, dont l'ordre
+varie selon les équipes.
 
 ### `init()` : à utiliser avec méfiance
 

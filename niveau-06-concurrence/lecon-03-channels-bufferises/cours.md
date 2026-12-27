@@ -64,8 +64,8 @@ seulement quand quelqu'un l'attend (`range`, `ok`).
 
 ### Qui ferme ?
 
-Les trois paniques du tableau ont la même cause : une goroutine qui ferme un channel dont elle ne
-contrôle pas les envois. D'où la règle :
+Les deux premières paniques du tableau ont la même cause : une goroutine qui ferme un channel dont
+elle ne contrôle pas les envois. (La troisième vient d'un `make` oublié.) D'où la règle :
 
 > **Seul l'émetteur ferme. Jamais le récepteur. Et s'il y a plusieurs émetteurs, aucun d'eux seul :
 > un coordinateur ferme quand tous ont fini.**

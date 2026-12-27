@@ -166,14 +166,15 @@ type User struct {
 
 Une balise est une **chaîne littérale** accolée au champ. Le compilateur ne l'interprète
 pas : elle est simplement conservée dans les métadonnées du type, et lue à l'exécution par
-réflexion (niveau 9) — par `encoding/json`, `database/sql`, les validateurs, etc.
+réflexion (niveau 9) — par `encoding/json`, `encoding/xml`, les validateurs, les ORM, etc.
 
 Deux conséquences pratiques :
 - Une faute de frappe dans une balise (`jsom:"id"`) **compile parfaitement** et échoue
   silencieusement à l'exécution. `go vet` possède une analyse `structtag` qui détecte les
-  balises malformées — une raison de plus de le lancer systématiquement.
-- Les balises se lisent avec des **guillemets obliques** (`` ` ``), jamais des guillemets
-  droits : la syntaxe `json:"id"` contient déjà des guillemets.
+  balises **malformées** (`json:id`, sans guillemets) — mais pas un nom de clé erroné comme
+  `jsom`, qui est syntaxiquement correct.
+- Les balises s'écrivent par convention avec des **accents graves** (`` ` ``) : la syntaxe
+  `json:"id"` contient déjà des guillemets, qu'il faudrait échapper dans `"…"`.
 
 Les balises seront exploitées au niveau 4 (JSON) et expliquées en profondeur au niveau 9
 (réflexion).
@@ -300,7 +301,7 @@ func main() {
 4. **Comparer avec `==` une struct contenant un slice** → ne compile pas.
 5. **Utiliser `reflect.DeepEqual` en production** pour comparer : c'est lent et il compare des choses inattendues (deux slices `nil` et vide y sont différents).
 6. **Exporter tous les champs par réflexe** : plus aucun invariant n'est protégeable.
-7. **Faute de frappe dans une balise** : compile, échoue silencieusement.
+7. **Faute de frappe dans une balise** : compile, échoue silencieusement, et `go vet` ne voit que les erreurs de syntaxe.
 8. **Struct de vingt champs** : elle cache presque toujours trois concepts distincts.
 9. **Optimiser l'alignement des champs sans mesure** : illisible pour un gain nul dans 99 % des cas.
 

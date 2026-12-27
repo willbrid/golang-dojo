@@ -116,8 +116,8 @@ func write(path string, data []byte) (err error) {
 }
 ```
 
-Sur un fichier ouvert en **écriture**, `Close` peut échouer — disque plein, quota dépassé,
-erreur de vidage du tampon. Un `defer f.Close()` nu perdrait cette erreur, et le programme
+Sur un fichier ouvert en **écriture**, `Close` peut échouer — disque plein ou quota dépassé
+signalés tardivement, notamment sur un système de fichiers réseau. Un `defer f.Close()` nu perdrait cette erreur, et le programme
 signalerait un succès alors que le fichier est tronqué. C'est un critère « prêt pour la
 production ». En **lecture seule**, `defer f.Close()` sans vérification est acceptable.
 
@@ -197,8 +197,9 @@ goroutine**. Une panique dans une goroutine lancée sans protection tue **tout l
 quel que soit le nombre de `recover` ailleurs. C'est la première cause d'arrêt inexpliqué en
 production Go. On y reviendra au niveau 6.
 
-Et deux erreurs fatales ne sont **pas** rattrapables : `fatal error: concurrent map writes` et
-`fatal error: all goroutines are asleep - deadlock!`. Le runtime refuse volontairement de
+Et les erreurs annoncées par `fatal error:` ne sont **pas** rattrapables :
+`concurrent map writes`, `all goroutines are asleep - deadlock!`, `stack overflow`,
+`out of memory`… Le runtime refuse volontairement de
 laisser continuer.
 
 ## Exemple
@@ -330,7 +331,7 @@ func main() {
 7. **Croire que `recover` protège les autres goroutines** : il ne protège que la sienne.
 8. **`panic` sur une erreur d'entrée/sortie ou une saisie utilisateur.**
 9. **`defer` après `os.Exit`** : jamais exécuté.
-10. **`defer` avant de vérifier l'erreur d'ouverture** : `defer f.Close()` sur un `f` nil panique.
+10. **`defer` avant de vérifier l'erreur d'ouverture** : la valeur est alors `nil`. `(*os.File).Close` le tolère (elle rend `os.ErrInvalid`), mais la plupart des types paniquent — le classique étant `defer resp.Body.Close()` avant d'avoir testé l'erreur d'une requête HTTP.
 
 ## Bonnes pratiques Go
 

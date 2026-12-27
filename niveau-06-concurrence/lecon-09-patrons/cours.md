@@ -46,7 +46,7 @@ Les trois règles du pipeline :
    la fuite classique des pipelines.
 3. **Chaque étage rend `<-chan`** : l'appelant ne peut ni écrire, ni fermer.
 
-Rappel de la leçon 2 : un échange sur un channel coûte ~100 ns. Un pipeline n'est utile que si
+Un échange sur un channel n'est pas gratuit : de l'ordre de la centaine de nanosecondes. Un pipeline n'est utile que si
 chaque étage a un travail **conséquent** par élément — sinon, envoyer des **lots**.
 
 ### Le worker pool (fan-out / fan-in)

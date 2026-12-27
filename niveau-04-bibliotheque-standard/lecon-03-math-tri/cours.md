@@ -141,13 +141,16 @@ r.IntN(100)
 
 ### `crypto/rand` : quand l'imprévisibilité compte
 
-`math/rand/v2` est **rapide** et statistiquement bon, mais **prévisible** pour un attaquant
-qui observe des sorties. Pour tout ce qui touche à la sécurité — jetons de session, mots de
+`math/rand/v2` est **rapide** et statistiquement bon, mais sa documentation prévient que ses
+sorties « peuvent être facilement prévisibles », quelle que soit la graine. Pour tout ce qui touche à la sécurité — jetons de session, mots de
 passe générés, clés, identifiants de réinitialisation, nonces — on utilise `crypto/rand` :
 
 ```go
-token := rand.Text()   // crypto/rand, Go 1.24 : 26 caractères base32, 128 bits d'aléa
+token := rand.Text()   // crypto/rand, Go 1.24 : texte base32, au moins 128 bits d'aléa
 ```
+
+La chaîne compte 26 caractères aujourd'hui, mais la documentation se réserve le droit de
+l'allonger : ne pas figer cette longueur (une colonne `CHAR(26)`, par exemple).
 
 Règle simple : **si une personne malveillante gagne quelque chose à deviner la valeur,
 `crypto/rand`**. Les deux paquets s'appellent `rand` : importer l'un sous un alias

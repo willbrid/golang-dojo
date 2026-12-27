@@ -31,8 +31,8 @@ service InventoryService {
 ```
 
 Les **numéros de champ** (`= 1`, `= 3`) sont l'identité de chaque champ dans le format binaire — pas
-le nom. D'où les règles d'évolution : on peut **ajouter** des champs, **renommer** un champ sans rien
-casser, mais **jamais réutiliser** un numéro ni changer le type d'un champ existant (on marque les
+le nom. D'où les règles d'évolution : on peut **ajouter** des champs, **renommer** un champ sans
+casser le format binaire (le JSON et le code Go généré, eux, changent), mais **jamais réutiliser** un numéro ni changer le type d'un champ existant (on marque les
 anciens numéros `reserved`). Un champ absent vaut sa zéro-valeur, comme en Go.
 
 ### Générer le code

@@ -82,7 +82,7 @@ D'où les règles :
 
 | Étape | Bonne pratique |
 |---|---|
-| **création** | aléatoire et long : `crypto/rand` (`rand.Text()` : 128 bits), jamais `math/rand` ni un mot choisi par un humain |
+| **création** | aléatoire et long : `crypto/rand` (`rand.Text()` : au moins 128 bits), jamais `math/rand` ni un mot choisi par un humain |
 | **stockage** | un gestionnaire de secrets (celui de l'hébergeur, ou un outil dédié), chiffré, avec des accès nominatifs et journalisés ; jamais Git, jamais une image (leçon 3), jamais un fichier de configuration validé (leçon 5) |
 | **distribution** | un fichier monté au démarrage (`*_FILE`, leçon 5), ou une variable d'environnement à défaut |
 | **usage** | lu une fois, jamais journalisé (leçon 6), jamais renvoyé dans une erreur |
@@ -277,7 +277,7 @@ import (
 )
 
 // NewToken renvoie un jeton aléatoire, imprévisible (crypto/rand, jamais math/rand).
-func NewToken() string { return rand.Text() } // 26 caractères, 128 bits d'aléa
+func NewToken() string { return rand.Text() } // 26 caractères, au moins 128 bits d'aléa
 
 // Verifier ne garde que l'empreinte du jeton attendu : une fuite de la mémoire ou d'une sauvegarde
 // ne donne pas le jeton lui-même.
@@ -350,7 +350,7 @@ BenchmarkCompare/constant/dernier-octet-8   12728 ns/op
 
 | Élément | Rôle |
 |---|---|
-| `rand.Text()` (`crypto/rand`) | Un jeton de 26 caractères en base 32 : 128 bits d'aléa, imprévisible. `math/rand` est fait pour la simulation, et une graine connue (ou devinée) redonne la même suite. |
+| `rand.Text()` (`crypto/rand`) | Un jeton de 26 caractères en base 32 : au moins 128 bits d'aléa, imprévisible. `math/rand` est fait pour la simulation, et une graine connue (ou devinée) redonne la même suite. |
 | `Verifier{want [32]byte}` | Seule l'empreinte du jeton est gardée. |
 | `sha256.Sum256` des deux côtés | Deux valeurs de 32 octets : la comparaison ne dépend pas de la longueur du jeton proposé. |
 | `subtle.ConstantTimeCompare(…) == 1` | Parcourt tous les octets, sans branche dépendant des données. Elle renvoie 1 si égales. |
@@ -386,7 +386,7 @@ BenchmarkCompare/constant/dernier-octet-8   12728 ns/op
 
 ## Ce que je dois retenir
 
-- `govulncheck` dit si **ton code appelle** une fonction vulnérable ; code de sortie 3 sinon.
+- `govulncheck` dit si **ton code appelle** une fonction vulnérable ; si c'est le cas, code de sortie 3.
 - `go.sum` et `sum.golang.org` garantissent que tout le monde reçoit le même code, pas qu'il est sain.
 - Un secret a un cycle de vie ; un secret qu'on ne peut pas changer sans arrêt finit par fuir pour de bon.
 - Un secret validé dans Git reste dans l'historique : il est compromis, on le révoque.

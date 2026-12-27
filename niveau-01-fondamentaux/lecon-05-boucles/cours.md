@@ -105,8 +105,8 @@ for i := range 3 {
 }
 ```
 
-Un label se place immédiatement avant la boucle, sans indentation supplémentaire — `gofmt`
-l'aligne sur la colonne du `for`. C'est le seul usage courant de quelque chose qui ressemble
+Un label se place immédiatement avant la boucle — `gofmt` le décale d'un cran **à gauche**
+du `for` qu'il désigne. C'est le seul usage courant de quelque chose qui ressemble
 à un saut, et il est parfaitement idiomatique quand l'alternative est un drapeau booléen
 propagé à la main.
 
@@ -138,15 +138,18 @@ Deux choses à retenir dès maintenant :
 
 ### Boucles et performance : deux réflexes
 
-**1. Ne pas recalculer l'invariant.**
+**1. Ne pas recalculer un invariant coûteux.**
 ```go
-for i := 0; i < len(s); i++ { }   // len(s) est appelé à chaque tour…
+for i := 0; i < len(s); i++ { }          // sans problème
+for i := 0; i < expensive(x); i++ { }    // expensive est appelée à CHAQUE tour
 ```
-En pratique le compilateur Go élimine cet appel quand `s` ne change pas — mais si le corps
-de la boucle est une fonction opaque, il ne peut plus. Dans le doute, sortir le calcul.
+La condition est réévaluée à chaque itération. Pour `len(s)`, cela ne coûte rien : `len`
+n'est pas un vrai appel de fonction, il lit une longueur déjà stockée. Pour une fonction qui
+calcule, sortir le résultat dans une variable avant la boucle.
 
 **2. Une boucle vide n'est pas optimisée.**
-Contrairement au C, le compilateur Go ne supprime pas une boucle sans effet. Utile à savoir
+Contrairement à la plupart des compilateurs C, le compilateur Go actuel ne supprime pas une
+boucle sans effet (c'est un choix d'implémentation, pas une garantie du langage). Utile à savoir
 pour les micro-mesures du niveau 11 — et pour comprendre pourquoi un benchmark naïf peut
 mesurer n'importe quoi.
 
@@ -245,7 +248,7 @@ row:
 | `for d := 2; d*d <= n; d++` | S'arrêter à la racine carrée. Écrire `d <= n` donnerait le bon résultat mais serait environ mille fois plus lent sur un grand `n`. |
 | `break search` | Sort des **deux** boucles. Sans le label, seule la boucle interne s'arrêterait et la recherche continuerait. |
 | `continue row` | Passe à l'itération suivante de la boucle **externe**. Sans label, `continue` ne sauterait qu'un `j`. |
-| Les labels non indentés | `gofmt` les aligne sur la colonne du `for` : c'est volontaire, ils doivent sauter aux yeux. |
+| Les labels en retrait à gauche | `gofmt` les place un cran à gauche du `for` : c'est volontaire, ils doivent sauter aux yeux. |
 | `for { … break }` | Boucle infinie dont la condition de sortie est **visible** dans le corps. |
 
 ## Erreurs fréquentes
@@ -254,7 +257,7 @@ row:
 2. **`break` qui ne sort que de la boucle interne** alors qu'on voulait sortir des deux.
 3. **Boucle infinie sans sortie identifiable** : `for {}` sans `break`, `return` ni `select`.
 4. **Modifier le compteur dans le corps** d'une boucle à trois clauses : illisible, et source de boucles infinies.
-5. **`i--` avec un compteur non signé** : `for i := uint(0); i < n; i--` ne se termine jamais, car `0-1` donne un nombre énorme.
+5. **`i--` avec un compteur non signé** : `for i := n - 1; i >= 0; i--` ne se termine jamais si `n` est un `uint`, car `i >= 0` est toujours vrai : `0-1` donne un nombre énorme.
 6. **Croire encore au piège de la variable de boucle** en Go ≥ 1.22 — ou l'ignorer sur du code ancien.
 7. **Capturer une variable déclarée hors de la boucle** dans une closure : le correctif de 1.22 ne s'applique pas.
 8. **Oublier d'incrémenter** dans une boucle à condition seule.

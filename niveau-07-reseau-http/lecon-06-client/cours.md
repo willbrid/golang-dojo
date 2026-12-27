@@ -25,8 +25,8 @@ jamais utiliser `http.DefaultClient` (ni `http.Get`, `http.Post`) dans du code d
 client := &http.Client{Timeout: 10 * time.Second}
 ```
 
-`Client.Timeout` borne **toute** la tentative : connexion, envoi, attente des en-têtes, et **lecture
-du corps**. Un délai plus fin par appel passe par le **contexte** de la requête (leçon 7).
+`Client.Timeout` borne **tout** l'appel : connexion, envoi, redirections, attente des en-têtes, et
+**lecture du corps**. Un délai plus fin par appel passe par le **contexte** de la requête (leçon 7).
 
 ### Un client, réutilisé
 
@@ -49,12 +49,13 @@ resp, err := client.Do(req)
 
 Le contexte permet d'annuler l'appel quand l'appelant n'en a plus besoin (le client de **notre**
 service s'est déconnecté, leçon 7). Les paramètres d'URL s'encodent avec `url.QueryEscape` ou
-`url.Values` — jamais par concaténation brute (`"Saint-Étienne"` contient un espace potentiel et des
-caractères non ASCII).
+`url.Values` — jamais par concaténation brute (`"Saint-Étienne"` contient un caractère non ASCII,
+`"Le Mans"` une espace).
 
 ### Le statut n'est pas une erreur
 
-`client.Do` rend une erreur **seulement** pour un problème de transport (réseau, délai, annulation).
+`client.Do` rend une erreur pour un problème de transport (réseau, délai, annulation) ou de politique du
+client (trop de redirections, refus de `CheckRedirect`), **jamais** à cause du statut.
 Un **404** ou un **500** est une réponse **réussie** du point de vue du client HTTP : `err == nil`.
 Il faut tester `resp.StatusCode` soi-même, et le transformer en erreur typée (`*StatusError`) que
 l'appelant pourra examiner avec `errors.As`.
@@ -362,7 +363,7 @@ injectée (N5 L3) et le test vérifie que chaque délai tombe dans l'intervalle 
 
 - `http.DefaultClient` n'a aucun délai : ne pas l'utiliser.
 - Réutiliser le client (pool de connexions du `Transport`).
-- `client.Do` ne rend une erreur que pour le transport ; **tester le statut**.
+- `client.Do` ne rend jamais d'erreur à cause du statut ; **tester le statut**.
 - **Toujours `Close`** le corps ; depuis Go 1.27, `Close` draine lui-même, la lecture complète manuelle n'est plus nécessaire en général.
 - Réessayer ce qui est idempotent et transitoire, avec *backoff* exponentiel, *jitter* et plafond.
 

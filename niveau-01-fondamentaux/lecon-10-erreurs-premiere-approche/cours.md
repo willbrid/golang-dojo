@@ -92,7 +92,8 @@ errors.New("erreur : échec")       // le mot « erreur » est redondant
 fmt.Errorf("failed to open file")  // pas de contexte : quel fichier ?
 ```
 
-Règles :
+Règles (la première vient des *Code Review Comments* ; les suivantes sont des usages
+répandus) :
 - **Pas de majuscule initiale, pas de ponctuation finale.** Parce que les messages
   s'emboîtent : `lecture de config : ouverture de app.yaml : no such file or directory`.
   Une majuscule au milieu de cette chaîne serait absurde.

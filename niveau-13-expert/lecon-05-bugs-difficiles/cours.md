@@ -430,7 +430,7 @@ func main() {
 
 ```go
 // Fichier : cmd/torn2/main.go
-// Commande torn : une course « bénigne » sur une variable d'interface. Une interface tient DEUX mots
+// Commande torn2 : une course « bénigne » sur une variable d'interface. Une interface tient DEUX mots
 // (le type et la donnée) ; une lecture concurrente peut voir le type de l'une et la donnée de l'autre.
 package main
 
@@ -534,7 +534,7 @@ valeurs impossibles en 3 s. Le corrigé de l'analyseur est l'objet de l'exercice
 | `start` fermé une fois | Les deux goroutines partent en même temps : on maximise le chevauchement. |
 | `runtime.GOMAXPROCS(procs)` | Le même test sous plusieurs ordonnancements. |
 | `f.Fuzz(… Ranges(s) …)` | La propriété la plus simple, « ne jamais paniquer », trouve déjà le défaut. |
-| `set` en `//go:noinline` | Garde l'écriture visible du compilateur ; sans cela, la boucle de l'écrivain disparaît. |
+| `set` en `//go:noinline` | Empêche le compilateur de voir que l'écriture est inutile ; sans cela, il la supprime de la boucle de l'écrivain. |
 | `Rect` en valeur, `Square` en pointeur | Deux représentations différentes de la donnée : une lecture déchirée appelle la méthode de l'un sur la donnée de l'autre. |
 
 ## Erreurs fréquentes

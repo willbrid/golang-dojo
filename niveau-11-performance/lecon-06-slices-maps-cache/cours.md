@@ -95,7 +95,8 @@ slice garde d'autres avantages : ordre déterministe, moins de mémoire, parcour
 
 ### L'alignement des champs
 
-Le compilateur aligne chaque champ sur sa taille (un `int64` commence à une adresse multiple de 8). Entre un
+Le compilateur aligne chaque champ selon son type (en 64 bits, un `int64` commence à une adresse multiple
+de 8). Entre un
 `bool` et un `int64`, il insère donc 7 octets de **rembourrage**.
 
 ```go

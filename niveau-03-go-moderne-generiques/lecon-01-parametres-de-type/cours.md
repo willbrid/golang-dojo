@@ -134,8 +134,9 @@ Trois points de syntaxe :
 
 1. Le récepteur s'écrit `*Stack[T]` : le type n'existe pas sans son paramètre. On peut
    renommer le paramètre dans le récepteur (`*Stack[E]`), mais on ne le fait pas.
-2. `var zero T` est **la** façon d'obtenir la zéro-valeur d'un type inconnu. Il n'y a pas
-   d'autre écriture : `nil` n'est pas une valeur valide pour un `T` quelconque, `0` non plus.
+2. `var zero T` est la façon **usuelle** d'obtenir la zéro-valeur d'un type inconnu
+   (`*new(T)` convient aussi, en moins lisible). `nil` n'est pas une valeur valide pour un `T`
+   quelconque, `0` non plus.
 3. Pour **utiliser** le type, il faut l'instancier : `Stack[int]{}`, `var s Stack[string]`.
    L'inférence ne s'applique pas aux littéraux de type.
 
@@ -163,11 +164,15 @@ C'est la question qui compte vraiment, et la réponse officielle tient en une r�
 
 ```go
 // Inutilement générique :
-func PrintAll[T fmt.Stringer](xs []T) { for _, x := range xs { fmt.Println(x.String()) } }
+func PrintOne[T fmt.Stringer](x T) { fmt.Println(x.String()) }
 
 // Équivalent, plus simple :
-func PrintOne(s fmt.Stringer) { fmt.Println(s.String()) }
+func PrintOne(x fmt.Stringer) { fmt.Println(x.String()) }
 ```
+
+Attention, l'équivalence ne vaut pas pour un **slice** : un `[]Celsius` n'est pas un
+`[]fmt.Stringer`. `func PrintAll[T fmt.Stringer](xs []T)` accepte le premier directement ; avec
+`[]fmt.Stringer`, l'appelant devrait recopier son slice. C'est la première ligne du tableau.
 
 Le générique se justifie quand **le type lui-même** doit être préservé dans la signature :
 
@@ -329,7 +334,7 @@ main.Stack[string] 1
 | `make([]U, 0, len(xs))` | On connaît la taille finale : préallocation (niveau 1, leçon 6). Un générique reste du Go ordinaire. |
 | `Filter` retourne `[]T` | Le point clé : l'appelant récupère un `[]string`, pas un `[]any` à convertir. |
 | `Map(short, strings.ToUpper)` | `strings.ToUpper` est de type `func(string) string` : `U` est inféré à `string`. |
-| `var zero T` | La seule manière d'écrire « la zéro-valeur de T ». |
+| `var zero T` | La manière usuelle d'écrire « la zéro-valeur de T ». |
 | `var st Stack[int]` | La zéro-valeur d'une `Stack` est utilisable : son slice nil accepte `append`. |
 | `errors.Join(errA, errB)` | Rend `nil` si les deux sont nil — une seule vérification pour deux `Pop`. |
 | `%T` sur `names` | Affiche `main.Stack[string]` : l'argument de type fait partie du nom du type. |

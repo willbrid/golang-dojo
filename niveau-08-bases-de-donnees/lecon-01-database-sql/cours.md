@@ -79,7 +79,7 @@ y revient en détail.
 | Méthode | Pour | Rend |
 |---|---|---|
 | `ExecContext(ctx, sql, args...)` | `INSERT`, `UPDATE`, `DELETE`, DDL — sans lignes en retour | `sql.Result` |
-| `QueryRowContext(ctx, sql, args...)` | une ligne exactement | `*sql.Row` (à `Scan`) |
+| `QueryRowContext(ctx, sql, args...)` | une ligne au plus attendue | `*sql.Row` (à `Scan`) |
 | `QueryContext(ctx, sql, args...)` | zéro, une ou plusieurs lignes | `*sql.Rows` (à parcourir **et fermer**) |
 
 Les versions **sans** `Context` (`Exec`, `Query`…) existent pour des raisons historiques : elles

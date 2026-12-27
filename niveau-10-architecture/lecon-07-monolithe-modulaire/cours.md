@@ -1,7 +1,7 @@
 # Leçon 7 — Monolithe modulaire et microservices
 
 > « Faut-il des microservices ? » est souvent posé trop tôt, et pour de mauvaises raisons. Un appel de
-> fonction coûte quelques centaines de nanosecondes et ne tombe jamais en panne ; le même appel à travers
+> fonction coûte quelques nanosecondes et ne tombe jamais en panne ; le même appel à travers
 > le réseau coûte des dizaines de microsecondes, peut échouer de mille façons, et oblige à versionner une
 > API. Cette leçon défend un défaut raisonnable — le **monolithe modulaire** : un seul binaire, découpé en
 > modules aux frontières **vérifiées** — et donne les critères qui justifient d'en extraire un service.

@@ -86,7 +86,8 @@ métriques s'effondre. Règles :
 - les détails par requête vont dans les **journaux** et les **traces**, pas dans les métriques.
 
 Depuis Go 1.23, `r.Pattern` donne le motif de la route choisie par le `ServeMux` — y compris dans un
-middleware placé **autour** du routeur, une fois `ServeHTTP` revenu (vérifié). Une route inconnue (404 du
+middleware placé **autour** du routeur, une fois `ServeHTTP` revenu (vérifié), à condition qu'aucun
+middleware intermédiaire n'ait copié la requête (`WithContext`, `Clone`). Une route inconnue (404 du
 routeur) laisse le motif vide : on la regroupe sous une seule valeur.
 
 ### Alerter sur les symptômes

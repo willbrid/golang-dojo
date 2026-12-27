@@ -42,7 +42,8 @@ pour un des termes.)
 Les objets valeur règlent une classe entière de bugs en Go : une `string` peut contenir n'importe quoi,
 un `CopyID` **non** — il ne s'obtient que par `ParseCopyID`, qui valide (le champ non exporté interdit
 `CopyID{"n'importe quoi"}` hors du paquet). Une fois la valeur construite, plus personne n'a à la
-revérifier. `Money` empêche d'additionner des euros avec un nombre de jours, et de calculer en
+revérifier. Une seule exception, que Go n'interdit pas : la valeur zéro `CopyID{}`, à traiter comme
+« absent ». `Money` empêche d'additionner des euros avec un nombre de jours, et de calculer en
 `float64` (N4 L3).
 
 ### L'agrégat
@@ -329,7 +330,7 @@ func Example() {
 
 | Élément | Ce qui compte |
 |---|---|
-| `CopyID{v string}` + `ParseCopyID` | Valeur valide par construction ; impossible d'en fabriquer une invalide hors du paquet. |
+| `CopyID{v string}` + `ParseCopyID` | Valeur valide par construction ; hors du paquet, la seule autre valeur possible est la valeur zéro `CopyID{}`. |
 | `Money` et ses méthodes | Les opérations rendent de nouvelles valeurs ; aucune arithmétique en `float64`. |
 | `loan` non exporté | Entité interne à l'agrégat : invisible et inaccessible de l'extérieur. |
 | `Member` aux champs non exportés | La seule façon de changer un adhérent est d'appeler ses méthodes ; `ada.loans = nil` ne compile pas. |

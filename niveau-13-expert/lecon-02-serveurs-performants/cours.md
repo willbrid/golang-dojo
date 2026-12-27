@@ -88,10 +88,11 @@ processus. Mesuré dans l'exemple (512 Mio vers une connexion locale, trois exé
   (sauf avec le chiffrement par le noyau, hors du périmètre de ce cours) ;
 - **la compression** à la volée.
 
-`http.ServeContent` et `http.ServeFile` utilisent `io.Copy`. Un fichier statique servi en HTTP clair
-bénéficie donc de `sendfile`, à condition qu'aucun middleware ne cache le `ResponseWriter`. Un middleware qui
-enveloppe le `ResponseWriter` (N7 L3) peut rester transparent en implémentant `Unwrap()`, que
-`http.ResponseController` sait suivre. Il doit se demander ce qu'il fait perdre.
+`http.ServeContent` et `http.ServeFile` utilisent `io.CopyN`, donc `io.Copy`. Un fichier statique servi en
+HTTP/1 clair bénéficie ainsi de `sendfile`, à condition qu'aucun middleware ne cache le `ResponseWriter`. Un
+middleware qui enveloppe le `ResponseWriter` (N7 L3) doit pour cela exposer lui-même `ReadFrom`, en le
+déléguant au `ResponseWriter` d'origine. La méthode `Unwrap()` ne suffit **pas** : seul
+`http.ResponseController` la suit (vidage, prise de contrôle de la connexion, délais), `io.Copy` l'ignore.
 
 ### Le budget d'allocation
 
@@ -652,8 +653,8 @@ pleine, et le netpoller a garé la goroutine jusqu'à ce qu'elle se vide.)
 ## Bonnes pratiques Go
 
 - Goroutine par connexion, lectures bloquantes, délais du serveur : le modèle par défaut.
-- `io.Copy` entre types concrets pour les gros transferts ; des enveloppes qui exposent `Unwrap` ou
-  `ReadFrom` si elles sont nécessaires.
+- `io.Copy` entre types concrets pour les gros transferts ; si une enveloppe est nécessaire, elle expose
+  `ReadFrom` (pour `sendfile`) et `Unwrap` (pour `http.ResponseController`).
 - Un test `AllocsPerRun` par chemin chaud, avec un budget égal à la mesure ; on le baisse quand on optimise.
 - Déplacer le travail vers l'écriture (pré-encodage, pré-calcul) quand les données sont beaucoup plus lues
   qu'écrites.

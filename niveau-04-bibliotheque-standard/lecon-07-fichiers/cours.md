@@ -138,8 +138,8 @@ f, err := root.Open("evil")          // le lien vers /etc/passwd : refusé aussi
 data, err := root.ReadFile("a.txt")  // ✓
 ```
 
-`os.Root` offre `Open`, `Create`, `OpenFile`, `ReadFile`, `WriteFile`, `Mkdir`, `MkdirAll`,
-`Remove`, `Stat`… Dès qu'un nom de fichier vient de l'extérieur : **`os.Root`**.
+`os.Root` offre `Open`, `Create`, `OpenFile`, `Mkdir`, `Remove`, `Stat`… et, depuis Go 1.25,
+`ReadFile`, `WriteFile`, `MkdirAll`, `RemoveAll`, `Rename`. Dès qu'un nom de fichier vient de l'extérieur : **`os.Root`**.
 
 ### Parcourir : `filepath.WalkDir`
 

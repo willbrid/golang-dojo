@@ -4,7 +4,7 @@
 > auxquels on n'a pas pensé : un octet invalide, un nombre gigantesque, un caractère qui
 > ressemble à un séparateur. Le **fuzzing** confie à la machine la tâche de chercher ces
 > entrées, des millions de fois par minute. Go l'intègre à `go test` depuis la version 1.18.
-> Cette leçon raconte une vraie séance : trois bugs trouvés en moins d'une minute dans un
+> Cette leçon raconte une vraie séance : trois bugs trouvés en moins de deux minutes dans un
 > code qui passait tous ses tests.
 
 ## Objectifs

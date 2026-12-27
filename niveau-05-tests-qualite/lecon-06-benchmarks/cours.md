@@ -55,7 +55,9 @@ Cette forme a deux pièges que `b.Loop` supprime :
 2. **Le compilateur pouvait supprimer l'appel** : si le résultat n'est pas utilisé et que la
    fonction n'a pas d'effet de bord, l'optimiseur a le droit de ne rien calculer, et l'on mesure
    une boucle vide (« 0.3 ns/op » est le signe classique). On contournait avec une variable
-   globale « puits ». `b.Loop` empêche cette élimination pour les appels de son corps.
+   globale « puits ». `b.Loop` empêche cette élimination : les arguments et les résultats des
+   appels écrits dans son corps sont gardés vivants. (La condition doit s'écrire exactement
+   `b.Loop()`.)
 
 Tout le code neuf utilise `b.Loop`. On rencontre encore `b.N` partout.
 
@@ -74,8 +76,8 @@ BenchmarkJoin/builder/n=1000-8   197860   6041 ns/op   6912 B/op   1 allocs/op
 | `6912 B/op` | octets alloués sur le tas par itération |
 | `1 allocs/op` | nombre d'allocations par itération |
 
-Les deux dernières colonnes sont souvent **plus parlantes** que le temps : elles sont
-déterministes (pas de bruit), et chaque allocation coûte du temps d'allocation **et** du travail
+Les deux dernières colonnes sont souvent **plus parlantes** que le temps : elles ne varient
+presque pas d'une mesure à l'autre, et chaque allocation coûte du temps d'allocation **et** du travail
 pour le ramasse-miettes (niveau 11). Réduire `allocs/op` est l'optimisation la plus fréquente.
 
 ### Le bruit
@@ -110,8 +112,9 @@ benchstat avant.txt apres.txt
 ```
 
 Il affiche, pour chaque benchmark et chaque métrique, la **médiane** avant et après, l'écart
-autour de la médiane (`± x %`), la variation (`-37.5 %`), et la **probabilité** que la
-différence soit due au hasard (`p=0.000 n=10`). Si la différence n'est pas statistiquement
+autour de la médiane (`± x %`), la variation (`-37.5 %`), et une **valeur p** (`p=0.000 n=10`) :
+la probabilité d'observer un écart au moins aussi grand si les deux versions étaient en réalité
+aussi rapides l'une que l'autre. Si la différence n'est pas statistiquement
 significative, il affiche `~` au lieu d'un pourcentage : **on ne conclut rien**.
 
 C'est la seule façon honnête de dire « c'est plus rapide ». Dans un projet open source, une
@@ -253,7 +256,7 @@ Et en retirant le `b.Grow(n)` de `Builder` (cinq mesures, n = 1 000) : environ *
 | `b.Run("plus/n=10")` | Nom hiérarchique : `-bench 'Join/builder'` filtre une implémentation. |
 | `plus` à n = 1 000 | 7 Mo alloués et 1 998 allocations **par appel** : la signature d'un coût quadratique (N4 L1). 200× plus lent que `builder`. |
 | `builder` contre `join` | `builder` gagne ici… parce qu'il est **spécialisé** (séparateur d'un octet). L'écart (6 µs contre 11 µs) est réel, mais le gain ne justifierait presque jamais de remplacer `strings.Join`, plus lisible. |
-| Sans `Grow` | 14 allocations : le buffer double 13 fois. Le `Grow` est l'optimisation **mesurée** qui compte ici. |
+| Sans `Grow` | 14 allocations : une première, puis 13 agrandissements du buffer (qui double tant qu'il est petit, puis grandit moins vite, N1 L6). Le `Grow` est l'optimisation **mesurée** qui compte ici. |
 
 ## Erreurs fréquentes
 
@@ -279,7 +282,7 @@ Et en retirant le `b.Grow(n)` de `Builder` (cinq mesures, n = 1 000) : environ *
 
 - `func BenchmarkXxx(b *testing.B) { for b.Loop() { … } }`.
 - `go test -run '^$' -bench . -benchmem`.
-- `ns/op`, `B/op`, `allocs/op` — les allocations sont déterministes.
+- `ns/op`, `B/op`, `allocs/op` — les allocations varient bien moins que le temps.
 - Le bruit dépasse facilement 10 % : `-count=10` et `benchstat`.
 - `~` dans `benchstat` = aucune différence démontrée.
 - Mesurer, **puis** optimiser — jamais l'inverse.

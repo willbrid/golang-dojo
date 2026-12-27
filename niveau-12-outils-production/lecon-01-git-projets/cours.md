@@ -101,7 +101,7 @@ Une version d'un module Go **est** une étiquette Git de la forme `vMAJEUR.MINEU
 | Étiquette | Sens |
 |---|---|
 | `v1.4.0` | version publiée |
-| `v1.5.0-rc.1` | préversion : `go get module@latest` ne la choisit pas |
+| `v1.5.0-rc.1` | préversion : `go get module@latest` ne la choisit pas dès qu'il existe une version publiée |
 | `v2.0.0` | version majeure 2 : le module doit s'appeler `…/v2` (N2 L9) |
 | `outils/v0.3.0` | version du module situé dans le sous-répertoire `outils/` d'un dépôt qui en contient plusieurs |
 

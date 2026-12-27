@@ -76,7 +76,8 @@ commence presque toujours par `top -cum`, puis on descend.
 
 La vue interactive (`go tool pprof -http=:8080 words.test cpu.out`) ajoute le graphe d'appels et le
 ***flamegraph*** : chaque pile est une colonne, chaque fonction un rectangle dont la **largeur** est
-proportionnelle à son temps cumulé ; les rectangles larges en haut de la pile sont les cibles. (La vue
+proportionnelle à son temps cumulé. pprof dessine la racine en haut et les fonctions appelées en dessous :
+les rectangles restés larges tout en bas sont les cibles. (La vue
 graphique demande Graphviz ; le *flamegraph* et `top` non.)
 
 ### La boucle de travail

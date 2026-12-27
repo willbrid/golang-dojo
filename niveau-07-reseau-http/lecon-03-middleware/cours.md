@@ -172,7 +172,7 @@ func WithRequestID(newID func() string) Middleware {
 	}
 }
 
-// RandomID : 128 bits d'aléa cryptographique (N4 L3).
+// RandomID : au moins 128 bits d'aléa cryptographique (N4 L3).
 func RandomID() string { return rand.Text() }
 
 // ---- Journalisation : il faut CAPTURER le statut, que http.ResponseWriter ne rend pas. ----

@@ -1,6 +1,6 @@
 # Leçon 8 — `context`
 
-> Les leçons 4 et 7 ont buté deux fois sur la même limite : un délai dépassé **abandonne
+> Les leçons 3 et 4 ont buté deux fois sur la même limite : un délai dépassé **abandonne
 > l'attente** mais **n'arrête pas le travail**. Un client HTTP qui se déconnecte, un utilisateur
 > qui annule, un budget de temps épuisé : dans tous ces cas, il faut que **toute la chaîne
 > d'appels** — et toutes les goroutines qu'elle a lancées — apprenne qu'il faut s'arrêter. C'est le
@@ -57,8 +57,8 @@ defer cancel()
 ```
 
 Les fonctions `With…` rendent une fonction `cancel` qui libère les ressources du contexte (sa
-minuterie, son lien avec le parent). Ne pas l'appeler est une **fuite**, jusqu'à l'expiration — ou
-pour toujours avec `WithCancel`. `go vet` le signale (`lostcancel`) :
+minuterie, son lien avec le parent). Ne pas l'appeler est une **fuite**, jusqu'à l'expiration du délai
+ou l'annulation du parent — donc, avec `WithCancel` et un parent qui n'est jamais annulé, pour toujours. `go vet` le signale (`lostcancel`) :
 
 ```
 the cancel function returned by context.WithTimeout should be called, not discarded, to avoid a context leak
@@ -93,9 +93,11 @@ jusqu'au bout, et l'annulation ne sert à rien. C'est une coopération.
 
 `ctx.Err()` ne dit que `context canceled` ou `context deadline exceeded`. Avec `WithCancelCause`
 et `context.Cause(ctx)` (Go 1.20), on sait **pourquoi** : `"arrêt du service"`, `"client
-déconnecté"`, `"budget de 1ms dépassé"`. Pour un délai, `Cause` rend `DeadlineExceeded` si aucune
-cause n'a été fournie : envelopper `context.Cause(ctx)` avec `%w` donne donc toujours une erreur
-testable avec `errors.Is`.
+déconnecté"`, `"budget de 1ms dépassé"`. Si aucune cause n'a été fournie, `Cause` rend la même
+valeur que `ctx.Err()` : envelopper `context.Cause(ctx)` avec `%w` permet alors de tester
+`context.DeadlineExceeded` ou `context.Canceled`. Attention : si une cause **a** été fournie, elle
+les remplace, et `errors.Is(err, context.DeadlineExceeded)` devient faux. Pour garder les deux :
+`fmt.Errorf("%w : %w", ctx.Err(), context.Cause(ctx))`.
 
 ### Les règles d'usage
 

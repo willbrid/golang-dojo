@@ -164,7 +164,7 @@ func Counter() func() int {
 	return func() int { n++; return n }
 }
 
-// 9. Un tableau trop grand pour la pile (implicite) : tas.
+// 9. Un tableau trop grand pour la pile (au-delà de 128 Kio pour une variable, en Go 1.27) : tas.
 func Big() int {
 	var a [1 << 20]byte // 1 Mio
 	a[0] = 1

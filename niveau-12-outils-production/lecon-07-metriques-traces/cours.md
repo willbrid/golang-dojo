@@ -599,7 +599,7 @@ ok  	example.com/svc/internal/obs	0.005s
 **Lecture de la sortie :**
 
 - **Les journaux** des deux services portent le **même** `trace_id` pour une même requête
-  (`dad6c5a9…` pour le livre 42), avec un `span_id` différent. On les retrouve ensemble par un seul filtre.
+  (`42fc239b…` pour le livre 42), avec un `span_id` différent. On les retrouve ensemble par un seul filtre.
 - **Les spans** forment un arbre :
   - `GET /books/{id}` (catalogue, racine) a pour enfants `charger le livre` (notre span) et `HTTP GET`
     (l'appel sortant, créé par `NewTransport`) ;

@@ -80,7 +80,7 @@ Un `chan T` se convertit **implicitement** en l'une ou l'autre forme à l'appel.
 détectée à la compilation :
 
 ```
-invalid operation: cannot send to receive-only channel <-chan int in
+invalid operation: cannot send to receive-only channel <-chan int in (variable of type <-chan int)
 ```
 
 Typer la direction **documente** le rôle de chaque fonction et empêche une classe d'erreurs.
@@ -100,7 +100,8 @@ fatal error: all goroutines are asleep - deadlock!
 
 goroutine 1 [chan send]:
 main.main()
-	…/main.go:2 +0x28
+	…/main.go:5 +0x28
+exit status 2
 ```
 
 Le runtime détecte que **toutes** les goroutines sont bloquées et arrête le programme. La pile
@@ -128,7 +129,8 @@ type request struct {
 
 Le serveur reçoit la requête, calcule, répond **sur le channel de la requête**. Chaque appelant
 reçoit sa propre réponse, sans confusion possible. C'est le principe de nombreux services internes
-écrits en Go, et de l'API de `net/http` sous le capot.
+écrits en Go ; le client de `net/http` procède ainsi, en interne, pour rendre chaque réponse à la
+goroutine qui l'attend.
 
 ## Exemple
 
@@ -141,8 +143,8 @@ import (
 	"time"
 )
 
-// stage lit ses entrées sur in, écrit ses sorties sur out.
-// Les types de paramètres FIXENT le sens : stage ne peut pas écrire sur in.
+// upper lit ses entrées sur in, écrit ses sorties sur out.
+// Les types de paramètres FIXENT le sens : upper ne peut pas écrire sur in.
 func upper(n int, in <-chan string, out chan<- string) {
 	for range n {
 		s := <-in

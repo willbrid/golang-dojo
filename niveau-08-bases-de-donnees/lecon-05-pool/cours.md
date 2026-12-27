@@ -33,7 +33,7 @@ inactive, ou la **ferme** s'il en a déjà assez en réserve (`MaxIdleConns`) ou
 |---|---|---|
 | `SetMaxOpenConns(n)` | **illimité** | Plafond de connexions ouvertes (utilisées + inactives). |
 | `SetMaxIdleConns(n)` | **2** | Connexions inactives gardées en réserve ; les autres sont fermées dès qu'elles sont rendues. |
-| `SetConnMaxLifetime(d)` | illimité | Âge maximal d'une connexion ; au-delà, elle est fermée à son prochain retour au pool. |
+| `SetConnMaxLifetime(d)` | illimité | Âge maximal d'une connexion ; au-delà, elle n'est plus réutilisée, et elle est fermée au plus tard avant sa prochaine réutilisation. |
 | `SetConnMaxIdleTime(d)` | illimité | Durée maximale d'inactivité avant fermeture. |
 
 Les deux valeurs par défaut sont mauvaises pour un service :

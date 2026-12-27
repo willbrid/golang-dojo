@@ -38,7 +38,7 @@ copie) vers `string`.
 | Découpe | `Split`, `SplitN`, `SplitAfter`, `Fields`, `FieldsFunc`, `Cut`, `CutPrefix`, `CutSuffix`, `CutLast` (1.27) | + versions itérateurs `SplitSeq`, `FieldsSeq`, `Lines` |
 | Nettoyage | `TrimSpace`, `Trim`, `TrimLeft`, `TrimRight`, `TrimPrefix`, `TrimSuffix`, `TrimFunc` | piège : voir plus bas |
 | Transformation | `ToUpper`, `ToLower`, `Map`, `Repeat`, `Replace`, `ReplaceAll`, `NewReplacer` | allouent une nouvelle chaîne |
-| Assemblage | `Join`, `Builder`, `Concat`… | |
+| Assemblage | `Join`, `Builder` | il n'existe pas de `strings.Concat` : c'est `+` |
 | Comptage | `Count` | `Count(s, "")` vaut nombre de runes + 1 |
 
 ### Piège 1 — `Split` et les chaînes vides
@@ -146,7 +146,7 @@ Mesurable dès quelques milliers de tours (voir exercices).
 | Formatage | `fmt.Fprintf(&sb, …)` — un `*Builder` est un `io.Writer` |
 | Deux ou trois morceaux, une fois | `a + b + c` — parfaitement idiomatique |
 
-Rappel de N3 L6 : un `Builder` ne se **copie** pas une fois utilisé — il panique s'il détecte
+Rappel de N2 L1 : un `Builder` ne se **copie** pas une fois utilisé — il panique s'il détecte
 la copie. On le passe par pointeur.
 
 ## Exemple

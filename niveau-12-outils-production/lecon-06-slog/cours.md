@@ -114,8 +114,8 @@ Deux protections, complémentaires :
 1. **`LogValuer`.** Un type décide lui-même de ce qu'il donne quand on le journalise. `User.LogValue()`
    ne renvoie que l'identifiant, et `Secret.LogValue()` (leçon 5) renvoie `[masqué]`. La protection voyage
    avec le type, quel que soit le logger.
-2. **`ReplaceAttr`.** Une fonction des options du gestionnaire, appelée pour **chaque** attribut avant son
-   écriture. Elle masque les clés sensibles (`password`, `token`, `authorization`…), même dans un groupe.
+2. **`ReplaceAttr`.** Une fonction des options du gestionnaire, appelée pour **chaque** attribut simple avant
+   son écriture (pas pour un groupe lui-même, mais pour chacun de ses membres). Elle masque les clés sensibles (`password`, `token`, `authorization`…), même dans un groupe.
    C'est un filet de sécurité pour ce que `LogValuer` n'a pas couvert, par exemple une `string` passée sous la
    clé `password`.
 

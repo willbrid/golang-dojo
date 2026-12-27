@@ -71,7 +71,7 @@ Conséquence pratique : **toujours vérifier l'erreur de `Write`**, et surtout c
 | `io.Copy(dst, src)` | copie jusqu'à EOF, rend le nombre d'octets ; EOF n'est **pas** rendu comme erreur |
 | `io.CopyN(dst, src, n)` | copie exactement `n` octets |
 | `io.ReadAll(r)` | lit tout en mémoire — **à éviter** sur des données non bornées |
-| `io.ReadFull(r, buf)` | remplit **tout** `buf`, ou erreur (`io.ErrUnexpectedEOF`) |
+| `io.ReadFull(r, buf)` | remplit **tout** `buf`, ou erreur : `io.EOF` si rien n'a été lu, `io.ErrUnexpectedEOF` si le flux s'arrête en cours de route |
 | `io.LimitReader(r, n)` | un `Reader` qui s'arrête après `n` octets |
 | `io.TeeReader(r, w)` | ce qui est lu de `r` est **aussi** écrit dans `w` |
 | `io.MultiWriter(w1, w2…)` | un `Writer` qui écrit dans tous |

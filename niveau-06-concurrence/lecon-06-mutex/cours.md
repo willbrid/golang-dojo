@@ -136,8 +136,8 @@ dit elle-même.
 | distribuer du travail | **channel** |
 | un compteur ou un drapeau isolé | `atomic` (leçon 7) |
 
-Les deux ne s'opposent pas. Le critère de *Go Code Review Comments* : utiliser ce qui rend le code
-**le plus simple**.
+Les deux ne s'opposent pas. Le critère du wiki officiel de Go (page « Use a sync.Mutex or a
+channel? ») : utiliser ce qui est **le plus expressif ou le plus simple**.
 
 ## Exemple
 

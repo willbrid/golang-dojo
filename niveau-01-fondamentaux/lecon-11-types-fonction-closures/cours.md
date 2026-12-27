@@ -119,8 +119,10 @@ Deux conséquences à retenir :
 
 - **La capture est par référence.** Si la variable change après la création de la closure,
   la closure voit la nouvelle valeur.
-- **Une closure alloue.** Elle porte un pointeur vers son environnement capturé. Ce n'est
-  pas une raison de s'en priver, mais dans une boucle très chaude, cela se mesure (niveau 11).
+- **Une closure peut allouer.** Si elle s'échappe — retournée, stockée —, elle et ses
+  variables capturées vont sur le tas. Appelée sur place, elle n'alloue généralement rien. Ce
+  n'est pas une raison de s'en priver, mais dans une boucle très chaude, cela se mesure
+  (niveau 11).
 
 Le piège classique de la variable de boucle a été corrigé en Go 1.22 (leçon 5), mais il
 reste entier pour une variable déclarée **hors** de la boucle :
@@ -309,7 +311,7 @@ func counter() func() int {
 4. **Croire que le correctif de Go 1.22 règle tous les cas de capture** : il ne concerne que la variable de boucle.
 5. **Capturer un slice ou une map sans le copier** quand la valeur retournée est censée être stable.
 6. **Empiler des closures sans nécessité** : trois niveaux d'indirection pour remplacer un `if` rendent le code plus difficile à déboguer, pas plus élégant.
-7. **Oublier qu'une closure alloue** dans une boucle exécutée des millions de fois.
+7. **Oublier qu'une closure qui s'échappe alloue** dans une boucle exécutée des millions de fois.
 8. **Utiliser un type fonction là où une interface serait plus claire** : une fonction pour un comportement, une interface pour un objet à plusieurs comportements (niveau 2).
 
 ## Bonnes pratiques Go
@@ -329,7 +331,7 @@ func counter() func() int {
 - Une fonction est une **valeur** : variable, paramètre, résultat, champ, entrée de map.
 - Le **type** d'une fonction est sa signature ; un type nommé le rend lisible et peut
   porter des **méthodes**.
-- Une **closure capture les variables par référence** ; elles s'échappent vers le tas.
+- Une **closure capture les variables par référence** ; si elle survit à la fonction, elles s'échappent vers le tas.
 - Chaque closure créée a son propre environnement — sauf si elle capture une variable
   partagée déclarée à l'extérieur.
 - Appeler une fonction `nil` panique.

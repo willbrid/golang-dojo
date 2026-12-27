@@ -27,9 +27,9 @@ Quelques faits :
   surcharge mentalement.
 - Pas d'**arguments par défaut**, pas d'arguments nommés à l'appel. L'équivalent idiomatique
   est le patron « options fonctionnelles », vu au niveau 3.
-- La **récursivité** fonctionne normalement ; la pile d'une goroutine démarre petite (~8 Ko)
+- La **récursivité** fonctionne normalement ; la pile d'une goroutine démarre petite (quelques Ko)
   et grandit dynamiquement, donc une récursion profonde est possible — jusqu'à une limite
-  d'1 Go par défaut, au-delà de laquelle le programme s'arrête sur `stack overflow`.
+  d'1 Go par défaut sur un système 64 bits, au-delà de laquelle le programme s'arrête sur `stack overflow`.
 
 ### Tout est passé par valeur
 
@@ -59,7 +59,7 @@ func divmod(a, b int) (int, int) {
 	return a / b, a % b
 }
 q, r := divmod(17, 5)     // 3, 2
-q, _ := divmod(17, 5)     // le « trou noir » _ ignore explicitement le second
+q, _ = divmod(17, 5)      // le « trou noir » _ ignore explicitement le second
 ```
 
 Go autorise autant de résultats qu'on veut. Deux idiomes s'appuient dessus :

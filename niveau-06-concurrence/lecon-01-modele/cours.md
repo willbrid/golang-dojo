@@ -33,7 +33,7 @@ Les arguments sont **évalués au moment du `go`**, dans la goroutine appelante,
 ### Ce qu'une goroutine coûte
 
 Une goroutine n'est **pas** un thread du système. Elle démarre avec une pile de quelques
-kilo-octets (2 Kio aujourd'hui), qui **grandit et rétrécit** à la demande. Créer une goroutine
+kilo-octets (2 Kio au minimum aujourd'hui), qui **grandit et rétrécit** à la demande. Créer une goroutine
 coûte de l'ordre de la microseconde. On peut en avoir des **centaines de milliers** dans un même
 processus — un serveur Go lance typiquement une goroutine par connexion.
 
@@ -52,7 +52,7 @@ Le runtime de Go exécute **M** goroutines sur **N** threads du système. Trois 
 
 Chaque P a une file de goroutines prêtes. Un M doit tenir un P pour exécuter une goroutine. Quand
 une goroutine **bloque** (lecture réseau, channel, verrou, `time.Sleep`), l'ordonnanceur la met de
-côté et en exécute une autre sur le même P — sans appel au noyau. Quand un P n'a plus rien, il
+côté et en exécute une autre sur le même P — sans immobiliser le thread. Quand un P n'a plus rien, il
 **vole** du travail dans la file d'un autre (*work stealing*). Depuis Go 1.14, une goroutine qui
 calcule longtemps sans jamais bloquer est **préemptée** (interrompue de force) pour ne pas
 monopoliser son P.
@@ -64,8 +64,9 @@ choix de conception les plus importants de Go.
 ### `GOMAXPROCS`
 
 `GOMAXPROCS` est le nombre de P, donc le nombre de goroutines qui exécutent du code Go **au même
-instant**. Par défaut, c'est le nombre de cœurs logiques — et, depuis Go 1.25, la **limite de CPU
-du conteneur** si elle est plus basse (un conteneur limité à 2 CPU sur une machine de 64 cœurs
+instant**, au maximum. Par défaut, c'est le nombre de cœurs logiques — et, depuis Go 1.25, sous
+Linux, la **limite de CPU du conteneur** si elle est plus basse (sans descendre sous 2 sur une
+machine qui a au moins 2 cœurs ; un conteneur limité à 2 CPU sur une machine de 64 cœurs
 obtient `GOMAXPROCS=2`, ce qui évite des pauses dues au bridage). On le lit avec
 `runtime.GOMAXPROCS(0)` et on le change avec la variable d'environnement `GOMAXPROCS`. Le
 modifier dans le code est presque toujours une erreur.

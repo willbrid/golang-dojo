@@ -239,7 +239,7 @@ instant virtuel qu'une soumission arrive, l'ordre des deux événements n'est pa
 | `Close` : `close(q.tasks)` puis `wg.Wait()` | Arrêt propre : plus d'admissions, les tâches en file sont terminées (leçon 3 : l'émetteur ferme — ici, la file elle-même). |
 | Arrivées 1/ms, capacité 0,67/ms | λ > μ : la surcharge est **réelle**, aucun réglage ne la fait disparaître. |
 | File de 4 | 63 refus, mais les tâches acceptées sont servies en **9 ms au plus**. |
-| File de 1 000 | **Aucun** refus… et une latence maximale de 102 ms, qui croîtrait sans fin si les arrivées continuaient. Au bout d'une minute de surcharge, la dernière tâche attendrait 20 secondes. |
+| File de 1 000 | **Aucun** refus… et une latence maximale de 102 ms, qui continuerait de croître avec les arrivées, jusqu'à 1,5 s une fois la file pleine. Avec une file **non bornée**, au bout d'une minute de surcharge, la dernière tâche attendrait 30 secondes. |
 | Charge à 75 % | Sous la capacité, la file reste vide : latence = temps de traitement, aucun refus. Le buffer ne sert qu'aux rafales. |
 
 ## Erreurs fréquentes

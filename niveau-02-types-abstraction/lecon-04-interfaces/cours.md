@@ -38,7 +38,8 @@ sans être modifiés. Impossible en Java sans adaptateur.
 Pour vérifier à la compilation qu'un type satisfait bien une interface, l'idiome est :
 
 ```go
-var _ Shape = (*Circle)(nil)   // erreur de compilation si Circle ne satisfait pas Shape
+var _ Shape = Circle{}         // erreur de compilation si Circle ne satisfait pas Shape
+var _ Shape = (*Circle)(nil)   // idem pour *Circle — à utiliser si les récepteurs sont des pointeurs
 ```
 
 ### Ce qu'une interface contient réellement
@@ -67,9 +68,9 @@ type error interface { Error() string }
 abstraction »* — plus une interface est grosse, plus l'abstraction est faible.
 
 `io.Reader` est probablement l'abstraction la plus rentable jamais écrite : un fichier, une
-connexion réseau, un buffer mémoire, un décompresseur, une chaîne — tous des `io.Reader`, et
-toute fonction qui en accepte un fonctionne avec les cinq. C'est ce qu'on visait dans le
-projet 1 en acceptant un `io.Reader` plutôt qu'un nom de fichier.
+connexion réseau, un buffer mémoire, un décompresseur, une chaîne (via `strings.NewReader`) —
+tous des `io.Reader`, et toute fonction qui en accepte un fonctionne avec les cinq. C'est ce
+que visera le projet 1 en acceptant un `io.Reader` plutôt qu'un nom de fichier.
 
 ### Définir l'interface **côté consommateur**
 
@@ -297,7 +298,7 @@ func main() {
 6. **Assertion sans le `, ok`** là où l'échec est possible → panique.
 7. **`switch` de type sur des types qu'on contrôle** : il fallait une méthode.
 8. **`any` partout** : on perd tout le bénéfice du typage statique. Depuis Go 1.18, les
-   génériques (niveau 2) remplacent la plupart des usages d'`any`.
+   génériques (niveau 3) remplacent la plupart des usages d'`any`.
 9. **Mélanger récepteurs valeur et pointeur** : seul `*T` satisfait alors l'interface, et le
    message d'erreur (« method has pointer receiver ») déroute. C'est la raison profonde de
    la règle de cohérence de la leçon 3.

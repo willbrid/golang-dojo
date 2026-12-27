@@ -57,8 +57,9 @@ font allouer 4 Gio au serveur — la bombe de décompression de N5 L7, version r
 
 `binary.BigEndian.PutUint32(b, v)` / `Uint32(b)` encodent les entiers dans un ordre d'octets fixé.
 Les protocoles réseau utilisent par convention le **gros-boutiste** (*big-endian*, « ordre réseau »).
-`binary.Read`/`binary.Write` encodent des structs entières, mais par réflexion — plus lents ; pour un
-protocole chaud, on encode à la main ou avec `binary.Append…` (Go 1.23).
+`binary.Read`/`binary.Write` (et `binary.Append`, Go 1.23) encodent des structs entières, mais par
+réflexion — plus lents ; pour un protocole chaud, on encode champ par champ, avec `PutUint32` ou
+`binary.BigEndian.AppendUint32` (Go 1.19).
 
 ### Délais : `SetDeadline`
 
@@ -349,7 +350,7 @@ rien : aucune entrée ne fait paniquer `Read` ni allouer plus de 1 Mio.
 | `io.ReadFull` pour l'en-tête et la charge | Correct quel que soit le découpage TCP — `TestByteByByte` le prouve en livrant un octet à la fois. |
 | `n > MaxPayload` **avant** `make` | `TestHugeLength` envoie une longueur de 4 Gio : refus, sans allocation. |
 | `io.ErrUnexpectedEOF` | `TestTruncated` : une charge coupée est distinguée d'une fin propre. |
-| `bufio.Writer` + `Flush` | En-tête et charge partent en un seul envoi réseau, sans copie intermédiaire. |
+| `bufio.Writer` + `Flush` | En-tête et charge sont regroupés dans le buffer : un petit message part en une seule écriture réseau. Un message plus grand que le buffer (4 Kio par défaut) en demande plusieurs. |
 | `conn.SetDeadline` renouvelé à chaque message | Délai d'**inactivité** : un client silencieux est déconnecté. |
 | `context.AfterFunc(ctx, ln.Close)` | L'annulation débloque `Accept` ; `Serve` rend alors `nil`. |
 | `context.AfterFunc(ctx, conn.Close)` | Et débloque les `Read` en cours dans chaque connexion. |

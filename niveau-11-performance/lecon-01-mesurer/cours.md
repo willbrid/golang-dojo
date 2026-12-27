@@ -48,8 +48,8 @@ BenchmarkConcat-8    26470    46421 ns/op    135328 B/op    198 allocs/op
 - `26470` : le nombre d'itérations exécutées ;
 - `ns/op` : le temps moyen par itération ;
 - `B/op` et `allocs/op` (avec `-benchmem`) : la mémoire allouée **sur le tas** et le nombre d'allocations
-  par itération. Ce sont souvent les chiffres les plus parlants, et ils sont **déterministes** : ils ne
-  varient pas d'une exécution à l'autre, contrairement au temps.
+  par itération. Ce sont souvent les chiffres les plus parlants, et ils sont **stables** : ils ne varient
+  presque pas d'une exécution à l'autre, contrairement au temps.
 
 Pour joindre 100 chaînes (mesuré) :
 
@@ -88,7 +88,7 @@ choix, qui sont ceux de `benchstat` (l'outil officiel de l'équipe Go, `golang.o
 - résumer chaque série par sa **médiane** et son étendue ;
 - comparer deux séries par un **test de Mann-Whitney** : il range toutes les mesures ensemble et regarde si
   celles d'une série sont systématiquement aux premiers rangs. La **p-valeur** est la probabilité
-  d'observer un tel déséquilibre si les deux versions étaient en réalité identiques. Sous 0,05, on retient la
+  d'observer un déséquilibre au moins aussi grand si les deux versions étaient en réalité identiques. Sous 0,05, on retient la
   différence ; au-dessus, on conclut « **pas de différence démontrée** » — ce qui n'est pas « pas de
   différence », mais « le bruit pourrait suffire à l'expliquer ».
 
@@ -327,7 +327,7 @@ Concat → Builder          45840 ns →     1942 ns   p=0.000   -95.8 %
 ## Ce que je dois retenir
 
 - Une mesure est bruitée : ici ±20 %. On la répète et on la résume par la médiane.
-- `B/op` et `allocs/op` sont déterministes et expliquent souvent `ns/op`.
+- `B/op` et `allocs/op` sont presque déterministes et expliquent souvent `ns/op`.
 - On compare par un test statistique ; p > 0,05 = pas de différence démontrée.
 - `benchstat` est l'outil standard pour cela.
 - Un micro-benchmark dit **combien** ; un profil dit **où** ; un test de charge dit **si ça compte**.

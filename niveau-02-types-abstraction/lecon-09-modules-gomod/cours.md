@@ -51,20 +51,23 @@ retract v1.0.1                          // je retire MA version publiée : elle 
 
 Points à connaître :
 
-- **`go 1.27` n'est pas une version minimale d'installation.** C'est la version du **langage**
-  demandée : elle active les fonctionnalités correspondantes et fixe la sémantique — la
-  variable de boucle de 1.22 en est l'exemple le plus concret (niveau 1, leçon 5). Depuis
-  Go 1.21, si le toolchain local est plus ancien que cette ligne, Go **télécharge
-  automatiquement** le bon toolchain.
+- **`go 1.27` a deux effets.** C'est la version du **langage** demandée : elle active les
+  fonctionnalités correspondantes et fixe la sémantique — la variable de boucle de 1.22 en est
+  l'exemple le plus concret (niveau 1, leçon 5). Et depuis Go 1.21, c'est aussi la version
+  **minimale requise** : un toolchain plus ancien refuse le module — ou, avec le réglage par
+  défaut `GOTOOLCHAIN=auto`, **télécharge automatiquement** une version suffisante. Un toolchain
+  plus récent, lui, compile en respectant la sémantique 1.27.
 - **`// indirect`** signale une dépendance qui n'est pas importée directement par le code du
   module : elle vient d'une dépendance de dépendance. `go mod tidy` gère ces marqueurs.
 - **`replace`** est très utile en développement local (travailler sur deux modules en
-  parallèle) et **catastrophique** si on l'oublie avant de publier : les utilisateurs du
-  module hériteraient d'un chemin qui n'existe pas chez eux. Pour un usage local, préférer
-  `go.work` (voir plus bas).
+  parallèle), et trompeur si on l'oublie avant de publier : il ne s'applique que dans le module
+  **principal**. Vos utilisateurs l'ignorent et compilent donc avec une **autre** version que
+  vous ; quant à `go install exemple.com/outil@v1.0.0`, il refuse un module qui contient un
+  `replace`. Pour un usage local, préférer `go.work` (voir plus bas). `exclude` suit la même
+  règle : module principal seulement.
 - **`retract`** permet à un auteur de signaler qu'une de ses versions publiées ne doit plus
-  être utilisée. Comme les versions Go sont immuables et mises en cache pour toujours, c'est
-  le seul moyen de « rappeler » une version.
+  être utilisée. Comme une version publiée est réputée immuable et reste en cache dans le proxy,
+  c'est le moyen prévu pour « rappeler » une version.
 
 ### `go.sum` : l'intégrité, pas les versions
 
@@ -72,12 +75,13 @@ Points à connaître :
 un fichier de verrouillage de versions (c'est le rôle de `go.mod`) : c'est une garantie que le
 contenu téléchargé est exactement celui qui a été vu la première fois.
 
-**`go.sum` se committe toujours.** Il est vérifié à chaque build. Un module dont l'empreinte
+**`go.sum` se committe toujours.** La commande `go` le confronte à chaque module qu'elle
+charge. Un module dont l'empreinte
 ne correspond plus provoque une erreur de sécurité explicite — c'est ce qui protège contre la
 substitution de code en amont.
 
-Deux services publics interviennent : le **proxy** (`proxy.golang.org`), qui met en cache les
-modules pour toujours, et la **base de sommes de contrôle** (`sum.golang.org`), qui les
+Deux services publics interviennent : le **proxy** (`proxy.golang.org`), qui garde les modules
+en cache même si le dépôt d'origine disparaît (autant que possible, sans garantie absolue), et la **base de sommes de contrôle** (`sum.golang.org`), qui les
 authentifie. Ils se configurent par `GOPROXY`, `GOSUMDB` et `GOPRIVATE` — cette dernière étant
 indispensable pour les dépôts d'entreprise privés.
 
@@ -201,8 +205,9 @@ go work init ./api ./lib
 4. C'est tout — il n'y a **pas de registre central** où publier. Le premier `go get` déclenche
    la mise en cache par le proxy.
 
-Point crucial : **une version publiée est immuable et définitivement mise en cache**. Supprimer
-l'étiquette ou forcer une réécriture ne la fait pas disparaître du proxy. D'où l'existence de
+Point crucial : **une version publiée doit être considérée comme définitive**. Supprimer
+l'étiquette ne la fait pas disparaître du proxy, et la réécrire provoque chez les autres une
+erreur de somme de contrôle. D'où l'existence de
 `retract`, et d'où l'importance de ne pas publier `v1.0.0` à la légère.
 
 ## Exemple
@@ -263,7 +268,7 @@ dépendance pour construire le graphe, sans télécharger tout le code.
 | Élément | Ce qui compte |
 |---|---|
 | `go mod init <chemin>` | Le chemin doit correspondre à l'URL du dépôt si le module sera publié un jour. Le changer après coup casse tous les imports. |
-| `go get …@v1.6.0` | Version explicite. Sans `@`, c'est `@latest`, ce qui rend le résultat dépendant du jour. |
+| `go get …@v1.6.0` | Version explicite. Sans `@`, c'est `@upgrade` — en pratique la dernière version, sauf si l'on en utilise déjà une plus récente —, ce qui rend le résultat dépendant du jour. |
 | `require github.com/google/uuid v1.6.0` | Version **minimale** demandée, pas la version figée. MVS choisira au moins celle-ci. |
 | Deux lignes dans `go.sum` | Contenu du module **et** de son `go.mod` : deux empreintes distinctes. |
 | `go mod why` | Répond à la question « qui a amené cette dépendance ? » — la première commande à lancer devant un `go.mod` qui a grossi. |
@@ -272,9 +277,9 @@ dépendance pour construire le graphe, sans télécharger tout le code.
 ## Erreurs fréquentes
 
 1. **Ne pas committer `go.sum`** : la vérification d'intégrité est perdue.
-2. **Committer un `replace` local** : le module devient inutilisable par les autres.
+2. **Committer un `replace` local** : les autres contributeurs n'ont pas ce répertoire, vos utilisateurs ignorent la directive, et `go install …@version` échoue.
 3. **Committer `go.work`** : il court-circuite les `go.mod` pour tout le monde.
-4. **Croire que `go 1.27` est une version minimale de compilateur.**
+4. **Augmenter la ligne `go` sans raison** : depuis Go 1.21, c'est une version minimale imposée à tous ceux qui importent le module.
 5. **Oublier `/v2`** dans le chemin d'import et dans `module` lors d'un passage en v2.
 6. **Publier `v1.0.0` trop tôt** : la promesse de compatibilité devient contraignante, et la version est immuable.
 7. **`go get -u ./...` sans relire le diff** : mises à jour mineures non maîtrisées d'un coup.
@@ -297,7 +302,7 @@ dépendance pour construire le graphe, sans télécharger tout le code.
 ## Ce que je dois retenir
 
 - Un **module** est l'unité de versionnement ; son nom est le chemin d'import racine.
-- `go 1.27` déclare la version du **langage**, pas du compilateur.
+- `go 1.27` fixe la version du **langage** et, depuis Go 1.21, la version **minimale** de Go requise.
 - **`go.sum` garantit l'intégrité**, `go.mod` déclare les versions.
 - Semver obligatoire, et **`/v2` dans le chemin** à partir de la version majeure 2.
 - **MVS** choisit le maximum des minimums : builds reproductibles, aucune mise à jour implicite.

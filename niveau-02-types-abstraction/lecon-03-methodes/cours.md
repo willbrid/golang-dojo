@@ -38,9 +38,10 @@ Deux règles à connaître d'emblée :
   déclarer `type MyString string` et lui en donner autant qu'on veut. Cette restriction
   évite les conflits du *monkey patching* d'autres langages : le comportement d'un type ne
   peut jamais être modifié à distance.
-- **Un type nommé de n'importe quelle sorte peut avoir des méthodes**, pas seulement une
+- **Presque tout type défini peut avoir des méthodes**, pas seulement une
   struct : `type Celsius float64`, `type IDs []int`, `type Handler func(int)`,
-  `type Counters map[string]int`.
+  `type Counters map[string]int`. Seules exceptions : un type défini à partir d'un pointeur
+  ou d'une interface.
 
 Le nom du récepteur est court par convention — une ou deux lettres, cohérentes sur tout le
 type (`u` pour `User`, jamais `this` ni `self`).
@@ -168,8 +169,7 @@ Elle n'est nécessaire que si la construction demande une **validation**, une
 suffit, ne pas écrire de constructeur.**
 
 Conventions de nommage : `NewUser` dans un package `models`, mais **`New`** tout court si le
-package ne construit qu'un type — d'où `list.New()`, `bytes.NewBuffer()`,
-`errors.New()`. Le nom du package fait partie du nom : `models.NewUser` est bien,
+package ne construit qu'un type — d'où `list.New()` et `errors.New()`. Le nom du package fait partie du nom : `models.NewUser` est bien,
 `models.NewModelsUser` est du bégaiement.
 
 ### Accesseurs
@@ -317,7 +317,7 @@ func main() {
 
 - Une méthode est une fonction avec un **récepteur** ; on n'en définit que sur des types
   **du package courant**.
-- N'importe quel type nommé peut avoir des méthodes, pas seulement une struct.
+- Un type défini peut avoir des méthodes même s'il n'est pas une struct (`type Celsius float64`).
 - **Ensemble de méthodes** : `T` n'a que les récepteurs valeur, `*T` a les deux.
 - **Récepteur pointeur** pour muter, pour les gros types, pour les types non copiables, et
   par **cohérence**.
