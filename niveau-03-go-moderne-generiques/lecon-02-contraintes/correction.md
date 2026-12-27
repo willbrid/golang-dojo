@@ -60,8 +60,8 @@ func Count[T comparable](xs []T, v T) int {
 valeurs comparées :
 
 ```go
-Count([]any{1, []int{1}}, any(1))          // 1 — aucune panique !
-Count([]any{[]int{1}}, any([]int{1}))      // panic: runtime error: comparing uncomparable type []int
+Count([]any{1, []int{1}}, any(1))     // 1 — aucune panique !
+Count([]any{[]int{1}}, any([]int{1})) // panic: runtime error: comparing uncomparable type []int
 ```
 
 Le premier appel ne panique pas : comparer deux interfaces commence par comparer leurs
@@ -236,11 +236,12 @@ func (v Version) String() string { return fmt.Sprintf("%d.%d.%d", v.Major, v.Min
    récepteur. `Comparer` seul ne dirait pas quel type. En écrivant `T Comparer[T]`, on
    exprime « `T` a une méthode `Compare(T) int` » — la contrainte **se réfère à `T`**. C'est
    l'idiome générique pour toute opération binaire.
-2. Tri par insertion : voir ci-dessus. Sortie : `[0.9.9 1.2.0 1.9.3 1.10.0]`.
-3. Un tri par `String()` compare des **textes** : `"1.10.0" < "1.2.0"` parce que `'1' < '2'`
+2. Tri par insertion : voir ci-dessus.
+3. `Version` compare d'abord `Major`, puis `Minor`, puis `Patch`. Sortie : `[0.9.9 1.2.0 1.9.3 1.10.0]`.
+4. Un tri par `String()` compare des **textes** : `"1.10.0" < "1.2.0"` parce que `'1' < '2'`
    au troisième caractère. On obtient `0.9.9 1.10.0 1.2.0 1.9.3` — l'erreur classique des
    numéros de version triés comme des chaînes.
-4. `int` **ne satisfait pas** `Comparer[int]` : il n'a pas de méthode. Les deux mondes ne se
+5. `int` **ne satisfait pas** `Comparer[int]` : il n'a pas de méthode. Les deux mondes ne se
    rejoignent pas — `SortSlice` ne trie pas des `int`, `slices.Sort` (contrainte
    `cmp.Ordered`) ne trie pas des `Version`. C'est pourquoi la bibliothèque standard propose
    **deux** fonctions : `slices.Sort` pour les types ordonnés et `slices.SortFunc` avec une

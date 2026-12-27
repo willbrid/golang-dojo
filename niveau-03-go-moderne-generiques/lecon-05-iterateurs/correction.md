@@ -167,6 +167,9 @@ fmt.Println("mal formées :", bad)
 
 Points de correction :
 
+- **`ByLevel` ne sert pas dans ce `main`** : le résumé doit compter **tous** les niveaux, donc voir
+  toutes les entrées. Elle convient à un programme qui n'affiche que les erreurs :
+  `for e, err := range ByLevel(Entries(os.Stdin), "ERROR") { … }`.
 - **Mémoire bornée** : une ligne à la fois. Attention à la limite par défaut de
   `bufio.Scanner` (64 Kio par ligne) — difficulté D5 du projet 1. Une ligne plus longue fait
   échouer `Scan` avec `bufio.ErrTooLong`, que notre conception remonte proprement comme
@@ -245,6 +248,7 @@ Points de correction :
 8. Un itérateur qui ne peut être parcouru qu'une fois parce qu'il consomme une ressource :
    un itérateur sur un `io.Reader`, un `bufio.Scanner`.
 9. Convertir un itérateur push en fonctions `next`/`stop` pour tirer les valeurs une à une ;
-   il faut **toujours** appeler `stop`.
+   il faut appeler `stop` dès qu'on n'ira pas jusqu'au bout — en pratique, toujours, avec
+   `defer stop()`.
 10. Quand la collection est petite, déjà en mémoire, et sera parcourue plusieurs fois ou
     indexée.

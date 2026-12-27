@@ -133,10 +133,10 @@ func (c *Config) GetOr[T any](key string, def T, parse func(string) (T, error)) 
 Utilisation :
 
 ```go
-port, err := cfg.Get("port", strconv.Atoi)                  // int
-debug, err := cfg.Get("debug", strconv.ParseBool)           // bool
-timeout, err := cfg.Get("timeout", time.ParseDuration)      // time.Duration
-workers, err := cfg.GetOr("workers", 4, strconv.Atoi)       // 4 si absent
+port, err := cfg.Get("port", strconv.Atoi)             // int
+debug, err := cfg.Get("debug", strconv.ParseBool)      // bool
+timeout, err := cfg.Get("timeout", time.ParseDuration) // time.Duration
+workers, err := cfg.GetOr("workers", 4, strconv.Atoi)  // 4 si absent
 ```
 
 Points de correction :
@@ -163,10 +163,11 @@ Points de correction :
 | Cohérence des messages d'erreur | dépend de chaque `parse` | uniforme |
 
 Pour une bibliothèque publique **aujourd'hui**, la réponse raisonnable est souvent : les
-deux. `GetInt`/`GetBool`/`GetDuration` couvrent 90 % des usages, et une fonction générique
-`Get` reste disponible pour le reste. Et la version minimale compte : imposer Go 1.27 en
-août 2026, c'est exclure les utilisateurs encore en 1.25 ou 1.26, que l'équipe Go supporte
-encore. Il n'y a pas de bonne réponse unique ; il y a une réponse **argumentée**.
+deux. `GetInt`/`GetBool`/`GetDuration` couvrent l'essentiel des usages, et une **fonction**
+générique `Get[T any](c *Config, …)` — possible depuis Go 1.18 — reste disponible pour le reste.
+Car la version minimale compte : imposer Go 1.27, c'est exclure les utilisateurs encore en
+1.26, que l'équipe Go supporte toujours (chaque version majeure est maintenue jusqu'à ce que
+deux plus récentes soient sorties). Il n'y a pas de bonne réponse unique ; il y a une réponse **argumentée**.
 
 ## Défi — `Option[T]`
 

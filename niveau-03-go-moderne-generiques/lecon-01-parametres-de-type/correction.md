@@ -193,9 +193,9 @@ func NewSet[T comparable](items ...T) Set[T] {
 	return s
 }
 
-func (s Set[T]) Add(v T)        { s.m[v] = struct{}{} }
-func (s Set[T]) Has(v T) bool   { _, ok := s.m[v]; return ok }
-func (s Set[T]) Len() int       { return len(s.m) }
+func (s Set[T]) Add(v T)      { s.m[v] = struct{}{} }
+func (s Set[T]) Has(v T) bool { _, ok := s.m[v]; return ok }
+func (s Set[T]) Len() int     { return len(s.m) }
 
 func Union[T comparable](a, b Set[T]) Set[T] {
 	out := NewSet[T]()

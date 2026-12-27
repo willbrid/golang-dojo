@@ -52,7 +52,8 @@ Remarques restantes dans l'original, hors structure :
 1. `os.Open` + `io.ReadAll` → `os.ReadFile` fait les deux et ferme le fichier.
 2. `"Empty file"` → majuscule interdite, et le message ne dit pas **quel** fichier.
 3. Le `data, err :=` interne **masque** le `err` externe (niveau 1, leçon 9) — sans bug ici,
-   mais l'analyseur `shadow` (`golang.org/x/tools/.../shadow`, branché via `go vet -vettool`) le signalerait.
+   mais l'analyseur `shadow` (`golang.org/x/tools/go/analysis/passes/shadow/cmd/shadow`, branché
+   via `go vet -vettool`) le signale.
 4. Les erreurs remontées sans contexte : `os.Open` en a déjà (le chemin y figure), donc ici
    c'est acceptable — **savoir le justifier** fait partie de la réponse.
 5. Le nom `process` ne dit rien : `countLines`.

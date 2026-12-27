@@ -52,12 +52,14 @@ a - b      : [1 9223372036854775807 -9223372036854775808 -1]
 cmp.Compare: [-9223372036854775808 -1 1 9223372036854775807]
 ```
 
-Avec la soustraction, le tri est absurde. Deux comparaisons donnent un signe faux :
+Avec la soustraction, le tri est absurde. Un `fmt.Println(a, b, a-b)` dans le comparateur montre
+que trois des comparaisons demandées par le tri donnent un signe faux (mesuré avec Go 1.27) :
 
 | Comparaison | Valeur mathématique | Valeur calculée en `int` | Conclusion du tri |
 |---|---|---|---|
 | `1 - math.MinInt` | +9 223 372 036 854 775 809 | **−9 223 372 036 854 775 807** | « 1 < MinInt » ✗ |
-| `math.MinInt - math.MaxInt` | −18 446 744 073 709 551 615 | **+1** | « MinInt > MaxInt » ✗ |
+| `math.MaxInt - (-1)` | +9 223 372 036 854 775 808 | **−9 223 372 036 854 775 808** | « MaxInt < -1 » ✗ |
+| `math.MaxInt - math.MinInt` | +18 446 744 073 709 551 615 | **−1** | « MaxInt < MinInt » ✗ |
 
 Le résultat ne tient pas sur 64 bits : on garde les 64 bits de poids faible, et le bit de
 signe bascule (complément à deux, niveau 1, leçon 2). Remarque : écrire ces calculs avec des
@@ -115,9 +117,9 @@ type Match struct {
 }
 
 type Stats struct {
-	Team                      string
-	Played, Won, Drawn, Lost  int
-	GoalsFor, GoalsAgainst    int
+	Team                     string
+	Played, Won, Drawn, Lost int
+	GoalsFor, GoalsAgainst   int
 }
 
 func (s *Stats) Diff() int   { return s.GoalsFor - s.GoalsAgainst }
@@ -176,7 +178,7 @@ Points de correction :
 - **Déterminisme (contrainte 3).** La boucle sur la map produit un ordre aléatoire ; c'est le
   **dernier critère** (le nom, unique) qui rend l'ordre total. Sans lui, deux équipes à égalité
   parfaite sortiraient dans un ordre qui change d'une exécution à l'autre — et le test des 20
-  exécutions afficherait plusieurs sorties. C'est la difficulté D6 du projet 1, résolue par
+  exécutions pourrait afficher plusieurs sorties. C'est la difficulté D6 du projet 1, résolue par
   la même idée.
 - **Trois premiers critères décroissants, le dernier croissant** : arguments `(b, a)` puis `(a, b)`.
 - **`get` en closure** : elle capture `table` et évite de répéter le « créer si absent ».
