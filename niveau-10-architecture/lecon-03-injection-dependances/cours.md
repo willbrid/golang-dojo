@@ -35,8 +35,8 @@ Ce qu'on évite par là :
 - les **variables globales** (`var DB *sql.DB`) que n'importe quel paquet modifie et que les tests
   partagent ;
 - les **`init()` à effets de bord** (ouvrir une connexion, lire l'environnement, lancer une goroutine) :
-  ils s'exécutent à l'import, avant `main`, dans un ordre que personne ne maîtrise, y compris pendant
-  `go test` ;
+  ils s'exécutent dès que le paquet est importé, avant `main`, dans un ordre fixé par le graphe des imports
+  et invisible dans le code, y compris pendant `go test` ;
 - les **singletons** et « localisateurs de services » (`registry.Get("db")`) : la dépendance existe, mais
   elle est cachée.
 
@@ -98,7 +98,7 @@ renseigné » de « zéro voulu » (un `Timeout` de 0 : défaut, ou pas de déla
 
 ### Et `wire` ?
 
-`github.com/google/wire` génère (leçon N9 L4) le code d'assemblage à partir de la liste des constructeurs :
+`github.com/google/wire` (dépôt archivé, qui n'évolue plus) génère (leçon N9 L4) le code d'assemblage à partir de la liste des constructeurs :
 on déclare les « fournisseurs », il écrit la fonction qui les appelle dans le bon ordre. Utile quand le
 graphe compte des dizaines de composants et change souvent. Pour la plupart des services, la racine de
 composition écrite à la main fait quelques dizaines de lignes lisibles, et c'est préférable : on voit

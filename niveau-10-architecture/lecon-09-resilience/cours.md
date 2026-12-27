@@ -282,6 +282,7 @@ type stored struct {
 
 // Idempotent : un POST rejoué avec la même clé Idempotency-Key rend la MÊME réponse,
 // sans réexécuter le handler — y compris si les deux arrivent en même temps.
+// Simplification : seuls le statut et le corps sont transmis, pas les en-têtes posés par next.
 // (En production : stockage partagé entre instances, avec expiration, et clé liée au client.)
 func Idempotent(next http.Handler) http.Handler {
 	var mu sync.Mutex
