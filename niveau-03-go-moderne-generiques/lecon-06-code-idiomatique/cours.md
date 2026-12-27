@@ -41,7 +41,7 @@ plus les imports : groupe stdlib, ligne vide, groupe externe.
 | Acronymes en casse uniforme | `UserId`, `HttpServer`, `parseUrl` | `UserID`, `HTTPServer`, `parseURL` | lisibilité, cohérence avec la stdlib |
 | Pas de `Get` pour un accesseur | `u.GetName()` | `u.Name()` | le setter, lui, s'appelle `SetName` |
 | Récepteur : 1 à 2 lettres, constant | `func (this *Server)`, `self` | `func (s *Server)` | ce n'est pas un objet au sens Java ; le même nom dans toutes les méthodes |
-| Paquet : un mot, minuscule, au singulier | `utils`, `common`, `helpers`, `stringUtils` | `strconv`, `user`, `slug` | un paquet qui s'appelle `utils` ne dit rien de ce qu'il contient (niveau 2, leçon 8) |
+| Paquet : un mot court, en minuscules | `utils`, `common`, `helpers`, `stringUtils` | `strconv`, `user`, `slug` | un paquet qui s'appelle `utils` ne dit rien de ce qu'il contient (niveau 2, leçon 8) |
 | Interface à une méthode : verbe + `er` | `IReader`, `ReaderInterface` | `Reader` | |
 | Variable d'erreur | `e`, `error1` | `err` ; sentinelle `ErrNotFound` ; type `NotFoundError` | |
 
@@ -123,7 +123,7 @@ méthode de cette formation :
 > ❌ « C'est pas idiomatique. »
 >
 > ✅ « `GetName` → `Name` : en Go les accesseurs ne prennent pas de préfixe `Get` (voir
-> CodeReviewComments, *Getters*). Ça rendra l'appel `u.Name()` cohérent avec la stdlib. »
+> Effective Go, *Getters*). Ça rendra l'appel `u.Name()` cohérent avec la stdlib. »
 
 Et distinguer la gravité : un bug, une violation de convention et une préférence personnelle
 ne pèsent pas pareil. Beaucoup de projets préfixent les remarques mineures par `nit:` (*nitpick*)
