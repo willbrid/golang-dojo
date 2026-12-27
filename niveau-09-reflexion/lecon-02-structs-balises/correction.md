@@ -25,7 +25,7 @@ chemin (`Index`). On écarte l'entrée `Base` elle-même (`Anonymous`), qui n'es
 | Balise | `Tag.Get("env")` | `go vet` |
 |---|---|---|
 | `` `env: "A"` `` | `""` | signalée (`bad syntax for struct tag value`) |
-| `` `env:"B",default:"1"` `` | `""` | signalée (`key:"value" pairs not separated by spaces`) |
+| `` `env:"B",default:"1"` `` | `"B"` (la première paire est valide ; c'est `default` qui rend `""`) | signalée (`key:"value" pairs not separated by spaces`) |
 | `` `env:'A'` `` | `""` | signalée (`bad syntax for struct tag value`) |
 | `` `env:"B" env:"C"` `` | `"B"` (la première) | **pas** signalée |
 
@@ -67,6 +67,7 @@ import (
 	"encoding"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"strconv"
 	"strings"
@@ -206,7 +207,7 @@ func set(f reflect.Value, raw string) error {
 		if err != nil {
 			return err
 		}
-		if x != x || x > 1e308 || x < -1e308 { // NaN et infinis refusés dans une configuration
+		if math.IsNaN(x) || math.IsInf(x, 0) { // refusés dans une configuration
 			return fmt.Errorf("valeur non finie")
 		}
 		f.SetFloat(x)
@@ -517,7 +518,7 @@ func DecodeCSV[T any](r io.Reader) ([]T, error) {
 		return nil, err
 	}
 	var out []T
-	for line := 2; ; line++ {
+	for {
 		rec, err := cr.Read()
 		if errors.Is(err, io.EOF) {
 			return out, nil
@@ -529,6 +530,8 @@ func DecodeCSV[T any](r io.Reader) ([]T, error) {
 		v := reflect.ValueOf(&item).Elem()
 		for _, b := range use {
 			if err := b.parse(v.FieldByIndex(b.index), rec[b.at]); err != nil {
+				// La ligne du FICHIER : un champ entre guillemets peut en occuper plusieurs.
+				line, _ := cr.FieldPos(b.at)
 				return nil, fmt.Errorf("ligne %d, colonne %q : %w", line, b.name, err)
 			}
 		}

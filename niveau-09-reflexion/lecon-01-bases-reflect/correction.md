@@ -89,10 +89,14 @@ if v.Kind() == reflect.Pointer && !v.IsNil() {
 		return
 	}
 	seen[v.Pointer()] = true
+	defer delete(seen, v.Pointer()) // on quitte ce pointeur : seul le chemin en cours compte
 }
 ```
 
-Le même mécanisme, avec une map de l'adresse d'origine vers la **copie**, est utilisé par `DeepCopy`
+Sans le `defer delete`, un pointeur simplement **partagé** (deux champs qui pointent vers la même valeur)
+serait annoncé à tort comme un cycle.
+
+Un mécanisme voisin, avec une map de l'adresse d'origine vers la **copie**, est utilisé par `DeepCopy`
 ci-dessous et testé par `TestDeepCopyCycle`. `encoding/json` fait de même : il détecte les cycles et rend
 `json: unsupported value: encountered a cycle via *main.Node`.
 
@@ -107,25 +111,33 @@ import "reflect"
 // DeepCopy copie récursivement v. Politique pour les champs NON exportés : copie
 // superficielle (ils sont recopiés tels quels avec la struct, mais leur contenu n'est
 // pas dupliqué), car reflect interdit de les modifier. Les chan et func sont partagés.
+// Les cycles qui passent par un pointeur sont reproduits ; une slice ou une map qui se
+// contient elle-même (à travers un any) ne l'est pas.
 func DeepCopy[T any](v T) T {
-	src := reflect.ValueOf(&v).Elem()
-	dst := reflect.New(src.Type()).Elem()
-	copyValue(dst, src, map[uintptr]reflect.Value{})
-	return dst.Interface().(T)
+	var out T // écrire dans out évite une assertion finale, qui paniquerait pour une interface nil
+	copyValue(reflect.ValueOf(&out).Elem(), reflect.ValueOf(&v).Elem(), map[visit]reflect.Value{})
+	return out
 }
 
-func copyValue(dst, src reflect.Value, seen map[uintptr]reflect.Value) {
+// visit : l'adresse ne suffit pas, car une struct et son premier champ ont la MÊME adresse.
+type visit struct {
+	ptr uintptr
+	typ reflect.Type
+}
+
+func copyValue(dst, src reflect.Value, seen map[visit]reflect.Value) {
 	switch src.Kind() {
 	case reflect.Pointer:
 		if src.IsNil() {
 			return
 		}
-		if done, ok := seen[src.Pointer()]; ok { // cycle : réutiliser la copie déjà faite
+		key := visit{src.Pointer(), src.Type()}
+		if done, ok := seen[key]; ok { // cycle : réutiliser la copie déjà faite
 			dst.Set(done)
 			return
 		}
 		p := reflect.New(src.Type().Elem())
-		seen[src.Pointer()] = p
+		seen[key] = p
 		copyValue(p.Elem(), src.Elem(), seen)
 		dst.Set(p)
 	case reflect.Slice:
@@ -276,10 +288,13 @@ func format(b *strings.Builder, v reflect.Value, top bool) {
 			b.WriteString("<nil>")
 			return
 		}
-		if top && (v.Elem().Kind() == reflect.Struct || v.Elem().Kind() == reflect.Slice || v.Elem().Kind() == reflect.Map) {
-			b.WriteByte('&')
-			format(b, v.Elem(), false)
-			return
+		if top {
+			switch v.Elem().Kind() {
+			case reflect.Struct, reflect.Slice, reflect.Array, reflect.Map:
+				b.WriteByte('&')
+				format(b, v.Elem(), false)
+				return
+			}
 		}
 		fmt.Fprintf(b, "%p", v.Interface())
 	case reflect.Interface:
@@ -388,6 +403,22 @@ func TestDeepCopyCycle(t *testing.T) {
 	}
 }
 
+// Deux cas qui faisaient paniquer une première version.
+func TestDeepCopyEdgeCases(t *testing.T) {
+	if err := DeepCopy[error](nil); err != nil {
+		t.Fatalf("interface nil : %v", err)
+	}
+	type first struct {
+		N int
+		P *int // pointe vers N : même adresse que la struct, autre type
+	}
+	w := &first{N: 1}
+	w.P = &w.N
+	if cp := DeepCopy(w); cp.N != 1 || *cp.P != 1 || cp.P == w.P {
+		t.Fatalf("pointeur vers le premier champ : %+v", cp)
+	}
+}
+
 type temp float64
 
 func (t temp) String() string { return fmt.Sprintf("%.1f°C", float64(t)) }
@@ -405,7 +436,7 @@ func TestFormatLikeFmt(t *testing.T) {
 		pair{1, "x"}, &pair{2, "y"}, []pair{{3, "z"}}, nilPtr, nil,
 		temp(21.5), []temp{1, 2}, time.Duration(1500) * time.Millisecond,
 		map[int][]string{2: {"x"}, 1: nil}, map[int]bool{10: true, 2: false, -1: true}, struct{}{}, []any{1, "a", nil},
-		[]*int{nil}, &[]int{1}, &map[string]int{"a": 1}, [][]int{{1}, {}},
+		[]*int{nil}, &[]int{1}, &[2]int{1, 2}, &map[string]int{"a": 1}, [][]int{{1}, {}},
 	}
 	for _, v := range values {
 		if got, want := Format(v), fmt.Sprintf("%v", v); got != want {
