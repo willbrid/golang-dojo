@@ -35,7 +35,14 @@ profils fusionnés (`go tool pprof` accepte plusieurs fichiers).
 ## E4 — Le poste suivant
 
 ```go
-// Ajouté à words.go
+// Fichier : lower.go
+package words
+
+import (
+	"strings"
+	"unicode"
+)
+
 // TopLower : étape 3 — convertir le texte entier UNE fois, puis découper sans allouer par mot.
 func TopLower(text string, k int) []Count {
 	return TopScanLowered(strings.ToLower(text), k)
@@ -61,6 +68,28 @@ func TopScanLowered(text string, k int) []Count {
 		counts[text[start:]]++
 	}
 	return top(counts, k)
+}
+```
+
+```go
+// Fichier : lower_test.go
+package words
+
+import (
+	"slices"
+	"testing"
+)
+
+func TestLowerSame(t *testing.T) {
+	if got, want := TopLower(text, 10), TopScan(text, 10); !slices.Equal(got, want) {
+		t.Fatalf("%v\nattendu %v", got, want)
+	}
+}
+
+func BenchmarkTopLower(b *testing.B) {
+	for b.Loop() {
+		TopLower(text, 10)
+	}
 }
 ```
 
@@ -138,7 +167,7 @@ func books(w http.ResponseWriter, r *http.Request) {
 
 func main() {
 	go func() { log.Fatal(http.ListenAndServe("127.0.0.1:6061", nil)) }() // administration
-	public := http.NewServeMux() // PAS le DefaultServeMux : /debug/pprof n'y est pas
+	public := http.NewServeMux()                                          // PAS le DefaultServeMux : /debug/pprof n'y est pas
 	public.HandleFunc("GET /books", books)
 	log.Fatal(http.ListenAndServe("127.0.0.1:8081", public))
 }
@@ -158,6 +187,8 @@ import (
 )
 
 func main() {
+	// Sans ce réglage, 2 connexions inactives seulement par hôte : 8 clients en rouvriraient sans cesse.
+	http.DefaultTransport.(*http.Transport).MaxIdleConnsPerHost = 8
 	var n atomic.Int64
 	stop := time.Now().Add(15 * time.Second)
 	var wg sync.WaitGroup
@@ -182,22 +213,22 @@ func main() {
    pas `http.DefaultServeMux` sur lequel `net/http/pprof` s'enregistre. Vérifié :
    `public /debug/pprof/ → 404`. (Erreur fréquente : `http.ListenAndServe(":8080", nil)` pour le service
    public, qui expose alors `/debug/pprof` à tout Internet.)
-2. **Profil de 10 s sous charge** (`go tool pprof -top -cum http://127.0.0.1:6061/debug/pprof/profile?seconds=10`) :
+2. **Profil de 5 s sous charge** (`go tool pprof -top -cum http://127.0.0.1:6061/debug/pprof/profile?seconds=5`) :
 
    ```
-   Duration: 10s, Total samples = 43.18s (431.75%)
-     37.70s 87.31%  net/http.(*conn).serve
-     33.80s 78.28%  main.books
-     19.33s 44.77%  encoding/json.(*Encoder).Encode
-      6.95s 16.10%  fmt.Sprintf
-      4.59s 10.63%  strings.ToUpper
-      4.56s 10.56%  syscall.Syscall
-      3.47s  8.04%  runtime.mallocgc
+   Duration: 5s, Total samples = 23.77s (475.33%)
+     21.37s 89.90%  net/http.(*conn).serve
+     19.78s 83.21%  main.books
+     10.81s 45.48%  encoding/json.(*Encoder).Encode
+      4.27s 17.96%  fmt.Sprintf
+      2.93s 12.33%  strings.ToUpper
+      2.17s  9.13%  syscall.Syscall
+      2.06s  8.67%  runtime.mallocgc
    ```
 
-   (431 % : en moyenne, 4,3 processeurs occupés pendant les 10 s.)
-3. **Répartition** : le handler 78 %, dont JSON 45 % et la construction des titres (`Sprintf` +
-   `ToUpper`) 27 % ; les appels système (écriture sur le réseau) 11 % ; le reste dans `net/http` et le
+   (475 % : en moyenne, 4,75 processeurs occupés pendant les 5 s.)
+3. **Répartition** : le handler 83 %, dont JSON 45 % et la construction des titres (`Sprintf` +
+   `ToUpper`) 30 % ; les appels système (écriture sur le réseau) 9 % ; le reste dans `net/http` et le
    *runtime*.
 4. **Correction d'un poste** : la construction des données — titres déjà en majuscules par construction,
    `strconv.Itoa` au lieu de `fmt.Sprintf`, 17 noms d'auteurs calculés une fois :
@@ -253,12 +284,21 @@ func main() {
 }
 ```
 
-   Débit mesuré, trois charges de 15 s alternées : **avant** 84 077, 100 599, 92 433 requêtes ;
-   **après** 130 798, 130 613, 132 588. Environ **+40 %**, pour un poste qui pesait 27 % du profil.
+   Débit mesuré, sept charges de 6 s alternées (requêtes par charge) :
+
+   ```
+   avant  59427 46600 47047 47459 46528 47476 46742   médiane 47 047
+   après  49341 56394 54757 55988 54308 55124 54583   médiane 54 757
+   ```
+
+   Soit **+16 %**, pour un poste qui pesait 30 % du profil. La première charge de chaque série s'écarte des
+   six autres, en sens opposés : une seule mesure aurait conclu à une régression. Le gain est inférieur aux
+   ×1,43 que promettrait la suppression complète du poste, parce que tout n'a pas disparu, et parce que le
+   générateur de charge partage les processeurs avec le service.
 
    Ce que le profil a révélé : le soupçon naturel portait sur le JSON (et il est bien le premier poste),
-   mais il est coûteux à remplacer ; la construction des titres, que personne ne regardait, pesait un quart du
-   temps et se corrigeait en trois lignes. Le profil ne dit pas seulement **où** ; il dit ce qui est **bon
+   mais il est coûteux à remplacer ; la construction des titres, que personne ne regardait, pesait près d'un
+   tiers du temps et se corrigeait en trois lignes. Le profil ne dit pas seulement **où** ; il dit ce qui est **bon
    marché** à corriger.
 
 ## Défi — Un profil sous concurrence

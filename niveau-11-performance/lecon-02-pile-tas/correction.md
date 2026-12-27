@@ -249,6 +249,19 @@ func deep(n int) byte {
 	return deep(n-1) + local[n%1024]
 }
 
+// deepThen appelle f au fond de la récursion : la pile est encore entièrement occupée pendant f.
+//
+//go:noinline
+func deepThen(n int, f func()) byte {
+	var local [1024]byte
+	local[n%1024] = byte(n)
+	if n == 0 {
+		f()
+		return local[0]
+	}
+	return deepThen(n-1, f) + local[n%1024]
+}
+
 func stackInUse() uint64 {
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
@@ -269,30 +282,21 @@ func TestOneDeepStack(t *testing.T) {
 }
 
 func TestManyShallowStacks(t *testing.T) {
+	const n = 100_000
 	before := stackInUse()
-	var wg sync.WaitGroup
+	var ready, wg sync.WaitGroup
+	ready.Add(n)
 	release := make(chan struct{})
-	var mu sync.Mutex
-	var during uint64
-	for i := range 100_000 {
+	for range n {
 		wg.Go(func() {
-			deep(10)
-			if i == 0 {
-				mu.Lock()
-				during = stackInUse()
-				mu.Unlock()
-			}
-			<-release
+			deepThen(10, func() { ready.Done(); <-release })
 		})
 	}
-	time.Sleep(200 * time.Millisecond)
-	mu.Lock()
-	d := stackInUse()
-	mu.Unlock()
+	ready.Wait() // toutes attendent au fond de leur pile
+	during := stackInUse()
 	close(release)
 	wg.Wait()
-	_ = during
-	t.Logf("100 000 goroutines, profondeur 10 × 1 Kio : StackInuse %d Mio → %d Mio", before>>20, d>>20)
+	t.Logf("%d goroutines, profondeur 10 × 1 Kio : StackInuse %d Mio → %d Mio", n, before>>20, during>>20)
 }
 ```
 
@@ -312,10 +316,13 @@ func TestManyShallowStacks(t *testing.T) {
 
    ≈ 100 Mio demandés, 128 Mio occupés : la pile **double** à chaque agrandissement (puissance de deux
    suivante), et chaque doublement **recopie** la pile entière.
-2. **100 000 goroutines de profondeur 10** : `StackInuse` → 2 284 Mio. Chacune a besoin d'environ 11 Kio, plus
-   que sa pile initiale ; elle double jusqu'à 16 Kio (et davantage avec les marges du *runtime*). Beaucoup de
-   petites piles coûtent ainsi plus cher qu'une seule grande. Les goroutines sont légères **tant que leur
-   pile reste petite**.
+2. **100 000 goroutines de profondeur 10** : `StackInuse` → 1 563 Mio, soit exactement 16 Kio par goroutine.
+   Chacune a besoin d'environ 11 Kio, plus que sa pile initiale ; elle double jusqu'à 16 Kio. Les goroutines
+   sont légères **tant que leur pile reste petite**.
+
+   Piège de mesure : les goroutines doivent attendre **au fond** de leur récursion (`deepThen`). Une première
+   version attendait après le retour de `deep` et ne trouvait que 871 Mio : le GC **rétrécit** la pile d'une
+   goroutine qui n'en utilise plus qu'une petite partie.
 3. Voir le point 1.
 4. Puisque la pile se **déplace** en mémoire quand elle grandit, un pointeur vers elle tenu par une autre
    goroutine deviendrait invalide. Le *runtime* ne met à jour que les pointeurs internes à la pile qu'il

@@ -103,19 +103,19 @@ var names = []string{
 }
 
 type Collector struct {
-	mu       sync.Mutex
-	samples  []metrics.Sample
-	prevGC   float64
-	prevAll  float64
-	last     Snapshot
-	high     int // nombre de lectures consécutives au-dessus du seuil
-	Log      io.Writer
-	Treshold float64
-	Sustain  int
+	mu        sync.Mutex
+	samples   []metrics.Sample
+	prevGC    float64
+	prevAll   float64
+	last      Snapshot
+	high      int // nombre de lectures consécutives au-dessus du seuil
+	Log       io.Writer
+	Threshold float64
+	Sustain   int
 }
 
 func New(log io.Writer) *Collector {
-	c := &Collector{Log: log, Treshold: 0.25, Sustain: 10}
+	c := &Collector{Log: log, Threshold: 0.25, Sustain: 10}
 	for _, n := range names {
 		c.samples = append(c.samples, metrics.Sample{Name: n})
 	}
@@ -138,7 +138,7 @@ func (c *Collector) Read() Snapshot {
 	}
 	c.prevGC, c.prevAll = gc, all
 	s.PauseMax, s.PauseP99 = quantiles(c.samples[5].Value.Float64Histogram())
-	if s.GCShare > c.Treshold {
+	if s.GCShare > c.Threshold {
 		if c.high++; c.high == c.Sustain && c.Log != nil {
 			fmt.Fprintf(c.Log, "alerte : GC à %.0f %% du CPU depuis %d lectures\n", s.GCShare*100, c.Sustain)
 		}
@@ -258,7 +258,11 @@ Points notables :
   `db.Stats()`, N8 L5) ; et ces compteurs ne bougent qu'aux cycles : une lecture sans cycle depuis la
   précédente donne 0 ;
 - les pauses arrivent sous forme d'**histogramme** (`Float64Histogram`) : on en tire le maximum et le p99 en
-  cumulant les cases (bornes supérieures) ;
+  cumulant les cases (bornes supérieures). Cet histogramme est cumulé **depuis le démarrage** : pour les
+  pauses de la dernière minute, il faudrait soustraire les cases de deux lectures ;
+- l'horloge : le test appelle `Read` lui-même, sans attendre ; seul `Run`, qui tient en une boucle, dépend du
+  temps. Pour l'adresse d'administration :
+  `mux.HandleFunc("GET /debug/gc", func(w http.ResponseWriter, _ *http.Request) { c.WriteText(w) })` ;
 - l'alerte n'est émise que si le seuil est dépassé pendant `Sustain` lectures **consécutives** (une pointe
   isolée ne compte pas, N8 L5 défi) ;
 - **pourquoi `runtime/metrics`** : `runtime.ReadMemStats` arrête brièvement le monde à chaque appel ; le lire

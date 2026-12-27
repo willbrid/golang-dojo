@@ -166,7 +166,7 @@ l'état évolue doit fixer son travail (`-benchtime Nx`) ou se remettre à zéro
 Le nouveau risque : deux goroutines qui manquent la même clé en même temps calculent toutes deux
 `slowSquare` et écrivent la même valeur. Ici c'est sans gravité (calcul pur, résultat identique). Si le
 calcul était coûteux ou avait des effets, il faudrait un mécanisme « une seule exécution par clé »
-(`golang.org/x/sync/singleflight`, ou une `map[int]*sync.Once`-like).
+(`golang.org/x/sync/singleflight`, ou une map de `*sync.Once`, une par clé).
 
 ## E3 — Le canal bufferisé
 
@@ -177,8 +177,9 @@ PipelineBuffered   28,0 ms
 
 Aucun gain. Le profil de blocage montre que l'attente a **changé de place** : le producteur ne bloque plus
 sur l'envoi (il remplit le tampon), mais sur `return <-done`, en attendant que le consommateur ait fini. Le
-débit est fixé par le consommateur (100 éléments × ≈ 280 µs : `time.Sleep(20 µs)` dure en réalité bien plus
-longtemps, la granularité des minuteries du système étant de l'ordre de la centaine de microsecondes). Un
+débit est fixé par le consommateur (100 éléments × ≈ 280 µs : `time.Sleep(20 µs)` dure ici bien plus
+longtemps que demandé. Quand plus rien n'est prêt à tourner, le *runtime* s'endort dans `epoll_wait`, dont le
+délai se compte en millisecondes entières : voir `runtime/netpoll_epoll.go`, sous Linux). Un
 tampon absorbe les **irrégularités** d'un débit ; il ne rend pas un étage lent plus rapide (N6 L3). Pour
 cela, il faut plus de consommateurs, ou un consommateur plus rapide.
 
@@ -303,19 +304,24 @@ Sous charge (12 clients, 10 s), profils lus par HTTP sur l'adresse d'administrat
 
 | Défaut | Profil qui le révèle | Commande | Mesure (version défectueuse) |
 |---|---|---|---|
-| goroutine qui attend pour toujours | `goroutineleak` (et `goroutine`) | `curl …/debug/pprof/goroutineleak?debug=1` | **27 105** goroutines fuies (27 802 au total) |
-| verrou tenu pendant le JSON | `mutex` **et** `block` | `go tool pprof -top -cum …/mutex` | `main.list` : **83 %** de la contention ; 51 % du temps de blocage dans `Mutex.Lock` |
-| 1 Mio par requête | `allocs` (`alloc_space`) | `go tool pprof -sample_index=alloc_space -top …/allocs` | `main.checksum` : **9,2 Go** alloués, 98 % du total |
+| goroutine qui attend pour toujours | `goroutineleak` (et `goroutine`) | `curl …/debug/pprof/goroutineleak?debug=1` | **16 148** goroutines fuies (16 152 au total) |
+| verrou tenu pendant le JSON | `mutex` **et** `block` | `go tool pprof -top -cum …/mutex` | `main.list` : **89 %** de la contention ; 81 % du temps de blocage dans `Mutex.Lock` |
+| 1 Mio par requête | `allocs` (`alloc_space`) | `go tool pprof -sample_index=alloc_space -top …/allocs` | `main.checksum` : **15,8 Go** alloués, 99 % du total |
 
-Résultat après correction : **333 851** requêtes contre **89 049** (×3,7), 0 goroutine fuie, et le premier
-poste d'allocations devient l'encodage JSON de `list` (202 Mo), suivi du `sync.Pool` lui-même (53 Mo : les
-tampons qu'il crée au démarrage et quand le GC le vide).
+Résultat après correction : **274 497** requêtes contre **48 445** (×5,7), 0 goroutine fuie, et le premier
+poste d'allocations devient `list` (430 Mo, surtout la copie faite sous le verrou), puis la lecture des
+requêtes par `net/http`. Le `sync.Pool` lui-même ne pèse plus que 46 Mo : les tampons qu'il crée au démarrage
+et quand le GC le vide.
+
+Le client de charge garde autant de connexions ouvertes qu'il a de goroutines
+(`MaxIdleConnsPerHost = 12`). Avec la valeur par défaut, 2, il en rouvrirait sans cesse, et une bonne part de
+la mesure porterait sur l'ouverture des connexions (leçon 7).
 
 Deux remarques de méthode :
 
 - dans le profil de contention, `top` (trié par temps propre) met en tête `sync.(*Mutex).Unlock`, et
-  `main.list` n'apparaît pas dans les trois premières lignes ; il faut `top -cum` (ou `-focus=main.list`) pour
-  le voir à 83 %. Même règle qu'à la leçon 4 ;
+  `main.list`, dont le temps propre est nul, n'apparaît pas dans les premières lignes ; il faut `top -cum` (ou
+  `-focus=main.list`) pour le voir à 89 %. Même règle qu'à la leçon 4 ;
 - le coût des profils échantillonnés (`SetBlockProfileRate(1_000_000)`, `SetMutexProfileFraction(100)`) n'a
   pas été distinguable du bruit sur cette charge (point 5 à mesurer sur ta machine, avec et sans, en
   alternant).
@@ -435,12 +441,19 @@ paramètre                    fuites réelles=2  détectées=2
    part toujours sur le tas) ; seule la variante « modifiée » ajoute `moved to heap: x`. La corrélation tient
    donc à la **forme de l'objet fermeture** (le canal et une valeur copiée, ou le canal et un pointeur vers une
    variable du tas), pas au fait de s'échapper.
-3. **Hypothèse** (non vérifiée dans le code du *runtime*) : la détection considère une goroutine comme
-   « pouvant encore être débloquée » si l'objet sur lequel elle attend est atteignable depuis des objets
-   marqués ; selon la façon dont l'objet fermeture est référencé et parcouru, le canal serait considéré comme
-   atteignable dans certains cas. Une hypothèse à confirmer ou réfuter en lisant `findMaybeRunnableGoroutines`
-   dans `runtime/mgc.go`.
-4. **Signaler** : sur le gestionnaire de tickets officiel du projet Go (`github.com/golang/go/issues`), avec
+3. **La cause**, lue dans le *runtime* de Go 1.27.5 et confirmée par l'expérience. Une goroutine est jugée
+   fuie si le canal qu'elle attend n'a pas été marqué par le GC (`isMaybeRunnable`, `runtime/mgc.go`). Avant
+   ce marquage, `setSyncObjectsUntraceable` cache au GC le champ `c` (le canal) des descripteurs d'attente.
+   Mais pour une attente sur un canal, il ne cache **pas** le champ `elem`, l'adresse de la valeur à envoyer.
+   - Avec `ch <- x` et `x` capturée par valeur, le compilateur donne directement l'adresse de la copie de `x`
+     **dans l'objet fermeture** (`go tool objdump` : `LEAQ 0x10(DX), BX`, où `DX` désigne la fermeture). Le GC
+     suit `elem`, marque la fermeture entière, donc le canal qu'elle contient : la goroutine passe pour vivante.
+   - Avec un paramètre, `elem` désigne la **pile** ; avec une capture par référence, la variable `x` seule sur
+     le tas. Aucune des deux ne mène au canal.
+
+   La prédiction se vérifie : `ch <- x + 1` ou `ch <- f(x)`, qui passent par une variable temporaire sur la
+   pile, sont **détectées** ; une goroutine qui capture `x` mais **reçoit** (`<-ch`) l'est aussi.
+4. **Signaler** (après avoir cherché si le cas y est déjà décrit) : sur le gestionnaire de tickets officiel du projet Go (`github.com/golang/go/issues`), avec
    la version exacte (`go version`), le programme minimal ci-dessus, la sortie obtenue et la sortie attendue.
    C'est ainsi que les défauts des outils se corrigent.
 

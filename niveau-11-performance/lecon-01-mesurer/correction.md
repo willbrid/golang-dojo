@@ -20,12 +20,19 @@ BenchmarkSquareLoop-8   1.478 ns/op     (b.Loop)
 BenchmarkSquareSink-8   0.3700 ns/op    (boucle b.N, résultat dans une globale)
 ```
 
-0,3 ns, c'est moins d'un cycle d'horloge : `Square` a été *inlinée*, et son résultat inutilisé **supprimé** ;
-on mesure une boucle vide. Avec une globale, la multiplication reste, mais l'appel est toujours *inliné*.
-`b.Loop` empêche l'élimination **et** l'*inlining* de l'appel dans la boucle : on mesure un vrai appel de
-fonction (≈ 1,5 ns). Aucune des trois n'est « la bonne » dans l'absolu : pour une fonction aussi petite,
-la question elle-même (« combien coûte `Square` ? ») n'a de sens que dans son contexte d'appel. C'est la
-limite des micro-benchmarks de fonctions minuscules.
+0,3 ns, c'est à peu près un cycle d'horloge : `Square` a été *inlinée*, et son résultat inutilisé
+**supprimé** ; on mesure une boucle vide. Avec une globale, la multiplication reste, et l'appel est toujours
+*inliné*.
+
+Avec `b.Loop`, `go test -gcflags=-m` affiche aussi `inlining call to Square` : l'appel est intégré. (Dans Go
+1.24 et 1.25, `b.Loop` l'empêchait ; ce n'est plus le cas depuis Go 1.26, disent ses notes de version.) Les
+≈ 1,5 ns viennent d'autre chose : le compilateur **garde en vie** les arguments et les résultats des appels
+écrits entre les accolades de la boucle. Ils sont donc réellement calculés et rangés à chaque tour. Pour
+comparaison, un vrai appel (`//go:noinline`) mesure 1,45 ns avec `b.N` et 2,4 ns avec `b.Loop`.
+
+Aucune des trois mesures n'est « la bonne » dans l'absolu : pour une fonction aussi petite, la question
+elle-même (« combien coûte `Square` ? ») n'a de sens que dans son contexte d'appel. C'est la limite des
+micro-benchmarks de fonctions minuscules : ici, le coût du dispositif de mesure dépasse celui de la fonction.
 
 ## E3 — Les tailles
 
@@ -390,6 +397,7 @@ package loadgen
 import (
 	"context"
 	"io"
+	"math"
 	"net/http"
 	"slices"
 	"sync"
@@ -409,7 +417,7 @@ func (r Result) Percentile(p float64) time.Duration {
 	if len(r.durations) == 0 {
 		return 0
 	}
-	i := int(float64(len(r.durations))*p/100+0.5) - 1
+	i := int(math.Ceil(float64(len(r.durations))*p/100)) - 1
 	return r.durations[min(max(i, 0), len(r.durations)-1)]
 }
 
@@ -495,6 +503,9 @@ func TestEndToEnd(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Write([]byte(join(parts)))
 			}))
+			// Par défaut, le client ne garde que 2 connexions inactives par hôte : avec 8 workers, il en
+			// rouvrirait sans cesse, et on mesurerait surtout cela.
+			srv.Client().Transport.(*http.Transport).MaxIdleConnsPerHost = 8
 			res := Run(t.Context(), srv.Client(), srv.URL, 8, time.Second)
 			srv.Close()
 			t.Logf("n=%-5d %-4s %7.0f req/s  p50=%-8v p99=%-8v erreurs=%d", n, name, res.Throughput(),
@@ -507,28 +518,29 @@ func TestEndToEnd(t *testing.T) {
 Mesuré (8 workers, 1 s par mesure, serveur `httptest` sur la même machine) :
 
 ```
-n=10    Join   42418 req/s  p50=125µs    p99=1.167ms
-n=10    +=     39126 req/s  p50=128µs    p99=1.449ms
-n=100   Join   37384 req/s  p50=132µs    p99=1.543ms
-n=100   +=      6857 req/s  p50=831µs    p99=4.802ms
-n=1000  Join   21358 req/s  p50=214µs    p99=2.202ms
-n=1000  +=       178 req/s  p50=43.971ms p99=53.578ms
+n=10    Join   41861 req/s  p50=99µs     p99=2.305ms
+n=10    +=     69409 req/s  p50=80µs     p99=715µs
+n=100   Join   69071 req/s  p50=81µs     p99=721µs
+n=100   +=      9230 req/s  p50=692µs    p99=2.804ms
+n=1000  Join   30843 req/s  p50=153µs    p99=1.428ms
+n=1000  +=       157 req/s  p50=44.118ms p99=98.291ms
 ```
 
 Conclusion :
 
-1. À 10 éléments, le micro-benchmark annonçait ×6 sur la fonction ; de bout en bout, l'écart (≈ 8 %) est
-   dans le bruit : la fonction est noyée dans le coût de HTTP.
-2. À 100 éléments, l'écart de bout en bout (×5 en débit) est **bien plus grand** que ce que le temps de la
+1. À 10 éléments, le micro-benchmark annonçait ×6 sur la fonction ; de bout en bout, on ne voit que du bruit.
+   Ici, `+=` paraît même plus rapide que `Join` ; l'exécution précédente disait le contraire (63 760 contre
+   77 320 req/s). La fonction est noyée dans le coût de HTTP, et une seule exécution ne permet pas de conclure.
+2. À 100 éléments, l'écart de bout en bout (×7 en débit) est **bien plus grand** que ce que le temps de la
    fonction seule laissait prévoir : les 135 Ko alloués par requête font travailler le ramasse-miettes,
    qui ralentit **toutes** les requêtes (leçon 3) — un coût que le micro-benchmark ne pouvait pas montrer.
-3. À 1 000 éléments, le service s'effondre (178 req/s, p50 à 44 ms). Le micro-benchmark dit **combien**,
+3. À 1 000 éléments, le service s'effondre (157 req/s, p50 à 44 ms). Le micro-benchmark dit **combien**,
    la mesure de bout en bout dit **si ça compte**, et ici les allocations comptaient plus que le temps.
 
 ## Quiz
 
-1. Il exclut la préparation du chronomètre, empêche l'élimination et l'*inlining* de l'appel, et règle
-   seul le nombre d'itérations.
+1. Il exclut la préparation du chronomètre, garde en vie arguments et résultats (ce qui empêche
+   l'élimination de l'appel) et n'exécute la fonction de benchmark qu'une fois par mesure.
 2. Temps par itération, octets et nombre d'allocations sur le tas par itération ; les deux derniers sont
    déterministes.
 3. Fréquence du processeur, autres programmes, ramasse-miettes (aussi : caches, alignement du code).

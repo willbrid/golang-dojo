@@ -347,8 +347,8 @@ bufio.Scanner         59 appels à Read  380µs
 - **Un `Read` d'un octet par appel système** : 236 601 appels, un par octet du fichier, plus le dernier qui
   renvoie `io.EOF`. Il faut 109 ms.
 - **`bufio.Reader`** lit par blocs de 4 Kio : 59 appels, **×90** plus rapide.
-- **`bufio.Scanner`** gagne encore ×3. Il cherche les fins de ligne avec `bytes.IndexByte` (optimisé en
-  assembleur, leçon 4) au lieu d'examiner un octet à la fois dans le code Go.
+- **`bufio.Scanner`** gagne encore ×3. Il cherche les fins de ligne avec `bytes.IndexByte` (écrit en
+  assembleur sur la plupart des architectures) au lieu d'examiner un octet à la fois dans le code Go.
 
 Les durées viennent d'une seule exécution (`time.Since`) : elles donnent l'ordre de grandeur, pas une mesure
 fine (leçon 1).
@@ -443,7 +443,8 @@ cœurs se partagent. **Le parallélisme accélère le calcul, pas l'accès à la
 ## Exercice intermédiaire — Optimiser un programme de bout en bout
 
 Les cinq étapes dans un même paquet. Pour comparer, on mesure par un benchmark plutôt que par `time` : le
-fichier de 1 000 000 de lignes (environ 34 Mo) est généré une fois et lu à chaque itération.
+fichier de 1 000 000 de lignes (environ 34 Mo) est généré une fois dans le dossier temporaire du système
+(`ventes-1M.csv`, à supprimer ensuite) et lu à chaque itération.
 
 ```go
 // Fichier : ventes/ventes.go

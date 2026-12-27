@@ -273,8 +273,10 @@ Les valeurs contiguës le **garantissent**.
 
 **Jusqu'à 1 024**, l'écart reste d'environ ×2. Même parcourue par colonnes, la matrice tient dans le L3
 (6 Mio). Une ligne de cache chargée pour la colonne j sert encore pour les colonnes j+1 à j+15 : chacune
-coûte un accès au L3, pas à la mémoire centrale. Le ×2 restant tient à ce que le parcours par lignes profite
-du préchargeur et de la vectorisation.
+coûte un accès au L3, pas à la mémoire centrale. Le ×2 restant tient à deux choses : le parcours par lignes
+profite du préchargeur, et sa boucle intérieure reste dans **une** slice (`m[i]`), alors que l'autre doit
+relire un en-tête de slice et vérifier une borne à chaque élément. (La vectorisation n'y est pour rien : le
+compilateur Go ne vectorise pas cette boucle.)
 
 **Au-delà de 6 Mio** (N = 1 500), la matrice ne tient plus dans le L3 et le parcours par colonnes va chercher
 en mémoire centrale. L'écart grimpe à ×8, puis ×20.
