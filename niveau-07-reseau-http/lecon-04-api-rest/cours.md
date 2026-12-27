@@ -45,8 +45,9 @@ créée (`POST /v1/invoices/9/sendings`). C'est un choix à faire **une fois** e
 | PATCH | non | pas forcément |
 
 L'idempotence compte parce que **le réseau perd des réponses** : un client qui n'a pas reçu la réponse
-à son `DELETE` peut le renvoyer sans risque ; un second `DELETE` de la même ressource doit donc réussir
-aussi (204, pas 404). Un `POST` renvoyé crée **deux** ressources — d'où, pour les opérations sensibles
+à son `DELETE` peut le renvoyer sans risque. L'idempotence porte sur l'**effet** (la ressource est
+supprimée), pas sur la réponse : un second `DELETE` peut rendre 204 ou 404. Cette leçon choisit 204, plus
+simple pour un client qui réessaie. Un `POST` renvoyé crée **deux** ressources — d'où, pour les opérations sensibles
 (paiement), une **clé d'idempotence** fournie par le client (`Idempotency-Key`), que le serveur mémorise
 pour rejouer la même réponse (N5 L3, exercice du paiement ; niveau 10).
 
@@ -291,7 +292,7 @@ func (a *API) patch(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, t)
 }
 
-// DELETE est idempotent : supprimer une tâche déjà supprimée rend aussi 204.
+// DELETE est idempotent ; on choisit de rendre 204 même si la tâche est déjà supprimée.
 func (a *API) delete(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(w, r)
 	if !ok {
@@ -377,7 +378,8 @@ aussi de documentation de son comportement.
 1. **Des verbes dans les URL** (`/getTasks`, `/tasks/delete`).
 2. **`POST` pour tout**, y compris la lecture.
 3. **`200` pour une création**, ou sans `Location`.
-4. **`DELETE` qui rend 404** au second appel : les réessais échouent.
+4. **`DELETE` qui rend 404** au second appel, sans le documenter : permis par HTTP, mais un client qui
+   réessaie doit savoir que ce 404 veut dire « déjà supprimé ».
 5. **`PATCH` avec des types valeur** : impossible de distinguer « absent » de « zéro ».
 6. **Pagination par décalage** sur de grandes collections, ou **sans borne** sur `limit`.
 7. **Tableau JSON nu** en réponse de liste : impossible d'ajouter des métadonnées.

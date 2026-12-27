@@ -167,7 +167,7 @@ func (s *Service) Register(email, password string) error {
 	if len([]rune(password)) < 12 {
 		return ErrWeakPassword
 	}
-	if len(password) > 72 { // bcrypt ignore tout au-delà de 72 octets : refuser plutôt que tronquer
+	if len(password) > 72 { // limite de bcrypt : au-delà, GenerateFromPassword rend ErrPasswordTooLong
 		return errors.New("mot de passe trop long (72 octets maximum)")
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), s.cost) // sel aléatoire inclus dans le hash
@@ -199,7 +199,7 @@ func (s *Service) Login(email, password string) (string, error) {
 	if err := bcrypt.CompareHashAndPassword(hash, []byte(password)); err != nil || !ok {
 		return "", ErrInvalidCredentials
 	}
-	token := rand.Text() // 128 bits, crypto/rand (N4 L3)
+	token := rand.Text() // au moins 128 bits, crypto/rand (N4 L3)
 	s.mu.Lock()
 	s.sessions[tokenKey(token)] = session{email: email, expires: s.now().Add(s.ttl)}
 	s.mu.Unlock()
@@ -366,10 +366,10 @@ func BenchmarkBcrypt(b *testing.B) {
 | Élément | Ce qui compte |
 |---|---|
 | `users` stocke un hachage bcrypt | Le test vérifie que le mot de passe n'apparaît pas en clair. |
-| 12 caractères minimum, 72 octets maximum | La longueur compte plus que la complexité ; bcrypt ignorerait silencieusement la suite au-delà de 72 octets. |
+| 12 caractères minimum, 72 octets maximum | La longueur compte plus que la complexité ; l'algorithme bcrypt s'arrête à 72 octets, et le paquet Go refuse au-delà (`ErrPasswordTooLong`) : autant le dire clairement à l'utilisateur. |
 | `ErrInvalidCredentials` pour les deux échecs | Indiscernables pour l'attaquant — le test le vérifie. |
 | `s.dummy` comparé quand l'email est inconnu | Même durée de réponse : pas d'énumération par le temps. |
-| `rand.Text()` | 128 bits d'aléa cryptographique. |
+| `rand.Text()` | Au moins 128 bits d'aléa cryptographique. |
 | Sessions indexées par `sha256(jeton)` | Le test vérifie que le jeton brut n'est pas la clé. |
 | Expiration comparée à une horloge injectée | Le test fait avancer le temps de 2 h et constate le 401. |
 | Cookie `HttpOnly`, `Secure`, `SameSite=Lax` | Trois attributs, trois attaques évitées — le test lit l'en-tête `Set-Cookie`. |

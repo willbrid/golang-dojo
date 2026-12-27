@@ -76,8 +76,9 @@ ML-KEM-768 (algorithme post-quantique normalisé par le NIST, FIPS 203). La sess
 **l'un des deux** n'est pas cassé. Go 1.26 a ajouté d'autres combinaisons hybrides
 (`SecP256r1MLKEM768`, `SecP384r1MLKEM1024`). Mesuré dans l'exemple : une connexion entre deux programmes
 Go 1.27 négocie `X25519MLKEM768`, sans aucune configuration. `r.TLS.CurveID` (Go 1.25) permet de le
-vérifier. Seules les **signatures** des certificats restent classiques : leur migration dépend des
-autorités de certification.
+vérifier. Les **signatures** des certificats, elles, restent le plus souvent classiques. Go 1.27 sait
+pourtant utiliser ML-DSA (post-quantique, FIPS 204) dans `crypto/x509` et, en TLS 1.3, dans `crypto/tls` :
+la migration dépend désormais des autorités de certification.
 
 ### La mise à niveau de connexion
 

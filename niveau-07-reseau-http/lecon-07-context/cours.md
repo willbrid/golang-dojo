@@ -32,7 +32,7 @@ C'est la racine de tout le travail fait pour cette requête : on ne crée **jama
 ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 defer cancel()
 
-user, err := db.QueryRowContext(ctx, …)          // niveau 8
+rows, err := db.QueryContext(ctx, …)               // niveau 8
 req, _ := http.NewRequestWithContext(ctx, …)       // leçon 6
 ```
 
@@ -320,7 +320,7 @@ la réponse arrive quand même, puis le programme affiche « arrêt propre ».
 | `Run` : `ListenAndServe` dans une goroutine | Le `select` attend soit un échec de démarrage, soit le signal d'arrêt. |
 | `context.Background()` pour `Shutdown` | Le contexte de signal est déjà annulé : il ferait échouer `Shutdown` immédiatement. |
 | `ErrServerClosed` filtré | C'est la sortie **normale** de `ListenAndServe` après `Shutdown`. |
-| `TestGracefulShutdown` | Arrêt demandé **pendant** une requête de 300 ms : elle se termine normalement, puis le serveur refuse les connexions. Les `time.Sleep` sont tolérés ici : c'est un test d'intégration avec un vrai réseau, que `synctest` ne sait pas virtualiser (leçon 2). |
+| `TestGracefulShutdown` | Arrêt demandé **pendant** une requête de 300 ms : elle se termine normalement, puis le serveur refuse les connexions. Les `time.Sleep` sont tolérés ici : c'est un test d'intégration avec de vraies sockets, que `synctest` ne sait pas virtualiser (leçon 2). |
 | `net.Listen("…:0")` | Le système choisit un port libre : pas de conflit entre tests. |
 
 ## Erreurs fréquentes

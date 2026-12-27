@@ -45,7 +45,7 @@ un `Handler` par simple conversion. Ce petit adaptateur est au cœur de tout l'�
 mux := http.NewServeMux()
 mux.HandleFunc("GET /notes/{id}", getNote)
 mux.HandleFunc("POST /notes", createNote)
-mux.Handle("/static/", http.FileServer(http.Dir("public")))
+mux.Handle("/static/", http.FileServer(http.Dir("public"))) // sert public/static/… (sinon : http.StripPrefix)
 ```
 
 Depuis **Go 1.22**, un motif peut contenir :
@@ -82,7 +82,9 @@ n'en a aucun. Et on l'arrête proprement avec `Shutdown` (leçon 7).
 
 ### Une goroutine par requête
 
-Le serveur sert **chaque connexion dans sa propre goroutine** (niveau 6, leçon 1). Conséquences :
+Le serveur sert **chaque connexion dans sa propre goroutine** (niveau 6, leçon 1). En HTTP/1.1, les
+requêtes d'une même connexion y sont traitées l'une après l'autre ; en HTTP/2, où une connexion en
+transporte plusieurs à la fois, chaque requête a sa propre goroutine. Conséquences :
 
 - les handlers s'exécutent **en parallèle** : tout état partagé (une map, un compteur) doit être
   protégé (N6 L6) — l'exemple utilise un `Mutex` ;

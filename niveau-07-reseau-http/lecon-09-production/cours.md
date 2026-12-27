@@ -93,7 +93,8 @@ proxy := &httputil.ReverseProxy{
 ```
 
 C'est un `http.Handler` complet : il gère la transmission en flux, les en-têtes « hop-by-hop » à ne
-pas transmettre, HTTP/2, les WebSockets. Utiliser `Rewrite` (Go 1.20) plutôt que l'ancien `Director` :
+pas transmettre, HTTP/2, les WebSockets. Utiliser `Rewrite` (Go 1.20) plutôt que l'ancien `Director`,
+déprécié depuis Go 1.26 :
 `Rewrite` retire d'abord les en-têtes de transfert reçus du client, ce qui évite d'en relayer de faux.
 
 ### *Open redirect* et *SSRF*
@@ -315,8 +316,8 @@ func TestProxy(t *testing.T) {
 ```
 
 `go test -race -v ./prod` : les quatre tests passent. `TestSlowHeaders` montre une connexion coupée
-après 200 ms au lieu de rester ouverte indéfiniment ; `TestHeaderValueCount` obtient bien un **431** au
-vingtième en-tête avec une limite de 10.
+après 200 ms au lieu de rester ouverte indéfiniment ; `TestHeaderValueCount` obtient bien un **431** avec
+vingt en-têtes pour une limite de 10.
 
 ## Explication du code
 

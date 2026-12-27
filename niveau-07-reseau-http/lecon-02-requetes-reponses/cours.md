@@ -53,11 +53,12 @@ serveur (c'est différent côté **client**, leçon 6).
 
 ```go
 w.Header().Set("Content-Type", "application/json")   // 1. les en-têtes
-w.WriteHeader(http.StatusCreated)                      // 2. le statut — envoie les en-têtes
+w.WriteHeader(http.StatusCreated)                      // 2. le statut — fige les en-têtes
 json.NewEncoder(w).Encode(v)                           // 3. le corps
 ```
 
-Le **premier** `Write` ou `WriteHeader` envoie la ligne de statut et les en-têtes sur le réseau. Après :
+Le **premier** `Write` ou `WriteHeader` **fige** la ligne de statut et les en-têtes (leur envoi effectif
+sur le réseau peut attendre que le buffer se vide). Après :
 
 - un `w.Header().Set(…)` n'a **plus aucun effet** ;
 - un second `WriteHeader` est ignoré, avec un avertissement dans le journal du serveur :
@@ -99,7 +100,7 @@ systématique entre erreurs du domaine et statuts.
 
 ### Streamer : `http.ResponseController`
 
-Par défaut, la réponse est **bufferisée** : le client ne reçoit rien tant que le buffer (4 Kio) n'est
+Par défaut, la réponse est **bufferisée** : le client ne reçoit rien tant que le buffer (quelques Kio) n'est
 pas plein ou que le handler n'a pas fini. Pour envoyer au fil de l'eau (progression, événements,
 gros export) :
 
@@ -260,7 +261,7 @@ func TestCreateOrder(t *testing.T) {
 	}
 }
 
-// Pas de vrai serveur ici : synctest ne sait pas virtualiser le réseau.
+// Pas de vrai serveur ici : une socket réelle bloquerait la bulle synctest.
 // On appelle le handler directement ; le Recorder implémente Flush.
 func TestCountdown(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -295,7 +296,7 @@ vérifie, en **temps virtuel**, que le compte à rebours dure exactement 3 secon
 | `writeJSON` | L'ordre en-têtes → statut → corps, écrit **une fois** dans une fonction utilitaire. |
 | `http.NewResponseController(w).Flush()` | Chaque ligne part immédiatement. |
 | `select` sur `r.Context().Done()` | Le compte à rebours s'arrête si le client se déconnecte. |
-| `TestCountdown` sans serveur | `synctest` ne virtualise pas le réseau (une bulle autour d'un `httptest.NewServer` reste bloquée) : on appelle le handler directement, avec un `Recorder` qui sait faire `Flush`. |
+| `TestCountdown` sans serveur | `synctest` ne virtualise pas les sockets réelles (une bulle autour d'un `httptest.NewServer` reste bloquée) : on appelle le handler directement, avec un `Recorder` qui sait faire `Flush`. Go 1.27 offre une autre voie : `httptest.NewTestServer(t, handler)`, un serveur sur un réseau **en mémoire**. |
 
 ## Erreurs fréquentes
 
