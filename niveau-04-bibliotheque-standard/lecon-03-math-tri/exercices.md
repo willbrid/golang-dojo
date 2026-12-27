@@ -23,7 +23,7 @@ Quelle règle d'arrondi `%.0f` applique-t-il ?
 
 **E3 — 2⁵³.**
 Trouver le plus petit entier `n` positif tel que `float64(n) + 1 == float64(n)`. Le trouver par
-une boucle, puis expliquer le résultat à l'aide du nombre de bits de mantisse.
+une boucle qui **double** `n` à chaque tour (avancer de 1 en 1 prendrait des mois), puis expliquer le résultat à l'aide du nombre de bits de mantisse.
 
 **E4 — Jeton.**
 Écrire deux fonctions qui produisent un code de réinitialisation de mot de passe à 8 chiffres :

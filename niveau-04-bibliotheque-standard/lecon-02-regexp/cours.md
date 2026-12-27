@@ -49,6 +49,63 @@ regexp.Compile(`a(?=b)`)    // error parsing regexp: invalid or unsupported Perl
 Pour un serveur qui applique des expressions à des données **non fiables**, cette garantie
 vaut largement les fonctionnalités perdues.
 
+Le programme chronomètre l'expression pathologique : multiplier la taille par 10 multiplie le temps
+par environ 10, jamais par 2¹⁰. On n'affiche que des booléens, parce que les durées changent d'une
+machine à l'autre.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// hasDouble remplace la rétro-référence (\w)\1.
+func hasDouble(s string) bool {
+	prev := rune(-1)
+	for _, r := range s {
+		if r == prev {
+			return true
+		}
+		prev = r
+	}
+	return false
+}
+
+func main() {
+	for _, expr := range []string{`(\w)\1`, `a(?=b)`, `(?<!x)a`, `(?i)go`} {
+		_, err := regexp.Compile(expr)
+		fmt.Printf("%-10s %v\n", expr, err)
+	}
+
+	re := regexp.MustCompile(`(a+)+$`)
+	text := strings.Repeat("a", 50_000) + "!"
+	start := time.Now()
+	fmt.Println(re.MatchString(text), "en moins d'une seconde :", time.Since(start) < time.Second)
+
+	fmt.Println(hasDouble("balle"), hasDouble("bal"))
+	// Lookahead (\d+)(?= €) : capturer le contexte, ne garder que le groupe.
+	fmt.Println(regexp.MustCompile(`(\d+) €`).FindStringSubmatch("total 42 €")[1])
+}
+```
+
+Sortie :
+
+```
+(\w)\1     error parsing regexp: invalid escape sequence: `\1`
+a(?=b)     error parsing regexp: invalid or unsupported Perl syntax: `(?=`
+(?<!x)a    error parsing regexp: invalid named capture: `(?<!x)a`
+(?i)go     <nil>
+false en moins d'une seconde : true
+true false
+42
+```
+
 ### Compiler une fois
 
 ```go
@@ -66,6 +123,47 @@ configuration, on utilise `regexp.Compile` et on traite l'erreur.
 
 Un `*regexp.Regexp` peut être utilisé par plusieurs goroutines simultanément (niveau 6).
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"regexp"
+)
+
+// Constante du programme : MustCompile, une fois.
+var dateRe = regexp.MustCompile(`(\d{4})-(\d{2})-(\d{2})`)
+
+// search reçoit un motif de l'extérieur : Compile, et l'erreur est traitée.
+func search(pattern, text string) (string, error) {
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return "", fmt.Errorf("motif refusé : %w", err)
+	}
+	return re.FindString(text), nil
+}
+
+func main() {
+	fmt.Println(dateRe.FindString("du 2026-11-01 au 2026-11-30"))
+	fmt.Println(search(`\d+`, "abc 42"))
+	fmt.Println(search(`(\d+`, "abc 42"))
+
+	defer func() { fmt.Println("panique :", recover()) }()
+	regexp.MustCompile(`[a-`)
+}
+```
+
+Sortie :
+
+```
+2026-11-01
+42 <nil>
+ motif refusé : error parsing regexp: missing closing ): `(\d+`
+panique : regexp: Compile(`[a-`): error parsing regexp: missing closing ]: `[a-`
+```
+
 ### Les littéraux bruts
 
 Toujours écrire les expressions entre **accents graves** :
@@ -73,6 +171,43 @@ Toujours écrire les expressions entre **accents graves** :
 ```go
 regexp.MustCompile(`\d+\.\d+`)    // lisible
 regexp.MustCompile("\\d+\\.\\d+") // la même, en chaîne interprétée : à éviter
+```
+
+Dans une chaîne interprétée, `"\d"` ne compile même pas : `\d` n'est pas une séquence d'échappement
+Go. Et `"\b"` compile, mais désigne le caractère « retour arrière », pas la limite de mot.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"regexp"
+)
+
+func main() {
+	raw := regexp.MustCompile(`\d+\.\d+`)
+	escaped := regexp.MustCompile("\\d+\\.\\d+")
+	fmt.Println(raw.String() == escaped.String(), raw.FindString("v 1.27"))
+
+	// fmt.Println("\d+") // ERREUR : unknown escape
+
+	fmt.Println(regexp.MustCompile(`\bgo\b`).MatchString("le go !"))
+	fmt.Println(regexp.MustCompile("\bgo\b").MatchString("le go !")) // piège silencieux
+
+	// Un accent grave dans le motif : concaténer, ou \x60.
+	fmt.Println(regexp.MustCompile(`\x60[^\x60]+\x60`).FindString("lancer `go run`"))
+}
+```
+
+Sortie :
+
+```
+true 1.27
+true
+false
+`go run`
 ```
 
 ### L'API : un nom construit par morceaux
@@ -103,6 +238,53 @@ re.FindAllStringSubmatch("le 2026-11 et 2027-01", -1)
 
 Et pour un simple test : `re.MatchString(s)`.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"regexp"
+)
+
+func main() {
+	re := regexp.MustCompile(`(\d{4})-(\d{2})`)
+	s := "le 2026-11 et 2027-01"
+
+	fmt.Println(re.MatchString(s))
+	fmt.Println(re.FindString(s))
+	fmt.Println(re.FindAllString(s, -1), re.FindAllString(s, 1))
+	fmt.Println(re.FindStringSubmatch(s))
+	fmt.Println(re.FindAllStringSubmatch(s, -1))
+	fmt.Println(re.FindStringIndex(s), s[3:10])
+	fmt.Println(re.FindStringSubmatchIndex(s)) // paires début/fin : tout, groupe 1, groupe 2
+
+	// Sans « String » : des []byte.
+	fmt.Printf("%s\n", re.Find([]byte(s)))
+
+	// Aucune correspondance : "", nil. Tester avant d'indexer.
+	fmt.Printf("%q %v\n", re.FindString("rien"), re.FindStringSubmatch("rien") == nil)
+
+	fmt.Printf("%q\n", regexp.MustCompile(`\s*[,;]\s*`).Split("a , b;c", -1))
+}
+```
+
+Sortie :
+
+```
+true
+2026-11
+[2026-11 2027-01] [2026-11]
+[2026-11 2026 11]
+[[2026-11 2026 11] [2027-01 2027 01]]
+[3 10] 2026-11
+[3 10 3 7 8 10]
+2026-11
+"" true
+["a" "b" "c"]
+```
+
 ### Attention : une correspondance **partielle** suffit
 
 ```go
@@ -112,6 +294,42 @@ regexp.MustCompile(`\d+`).MatchString("abc123def")   // true
 `MatchString` cherche l'expression **n'importe où**. Pour valider un format complet, il faut
 **ancrer** : `^\d+$`. Oublier les ancres est la première source de failles dans les
 validations par expression régulière : `[a-z]+` « valide » `<script>alert(1)</script>a`.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"regexp"
+)
+
+var (
+	loose  = regexp.MustCompile(`[a-z]+`)
+	strict = regexp.MustCompile(`^[a-z]+$`)
+	// Piège des alternatives : ^ ne s'applique qu'à la première, $ qu'à la dernière.
+	altBad  = regexp.MustCompile(`^oui|non$`)
+	altGood = regexp.MustCompile(`^(?:oui|non)$`)
+)
+
+func main() {
+	for _, s := range []string{"abc", "abc1", "<script>alert(1)</script>a", ""} {
+		fmt.Printf("%-28q %-5t %t\n", s, loose.MatchString(s), strict.MatchString(s))
+	}
+	fmt.Println(altBad.MatchString("ouistiti"), altGood.MatchString("ouistiti"), altGood.MatchString("non"))
+}
+```
+
+Sortie :
+
+```
+"abc"                        true  true
+"abc1"                       true  false
+"<script>alert(1)</script>a" true  false
+""                           false false
+true false true
+```
 
 ### Groupes nommés
 
@@ -123,6 +341,51 @@ year := m[re.SubexpIndex("year")]
 
 Depuis Go 1.22, la syntaxe `(?<year>…)` est aussi acceptée. Les noms rendent le code
 résistant à l'ajout d'un groupe au milieu de l'expression, qui décalerait tous les indices.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"regexp"
+)
+
+var re = regexp.MustCompile(`(?P<year>\d{4})-(?<month>\d{2})`) // les deux syntaxes
+
+// groups rend les groupes nommés sous forme de map.
+func groups(re *regexp.Regexp, s string) map[string]string {
+	m := re.FindStringSubmatch(s)
+	if m == nil {
+		return nil
+	}
+	out := map[string]string{}
+	for i, name := range re.SubexpNames() {
+		if name != "" { // l'indice 0 (tout) et les groupes anonymes n'ont pas de nom
+			out[name] = m[i]
+		}
+	}
+	return out
+}
+
+func main() {
+	m := re.FindStringSubmatch("le 2026-11")
+	fmt.Println(m[re.SubexpIndex("year")], m[re.SubexpIndex("month")], re.SubexpIndex("jour"))
+	fmt.Println(groups(re, "le 2026-11"), groups(re, "rien") == nil)
+
+	// (?:…) groupe sans capturer : aucun indice décalé.
+	fmt.Println(regexp.MustCompile(`(?:M|Mme) (\p{L}+)`).FindStringSubmatch("Mme Curie"))
+}
+```
+
+Sortie :
+
+```
+2026 11 -1
+map[month:11 year:2026] true
+[Mme Curie Curie]
+```
 
 ### Remplacer
 
@@ -141,6 +404,55 @@ re.ReplaceAllString("2026-11", "${1}x")  // "2026x"
 Pour un remplacement calculé : `ReplaceAllStringFunc(s, func(match string) string { … })`.
 Pour insérer du texte sans interpréter `$` : `ReplaceAllLiteralString`.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+func main() {
+	re := regexp.MustCompile(`(?P<year>\d{4})-(?P<month>\d{2})`)
+	s := "2026-11"
+
+	fmt.Println(re.ReplaceAllString(s, "$month/$year"))
+	fmt.Println(re.ReplaceAllString(s, "$2/$1"))
+	fmt.Printf("%q %q\n", re.ReplaceAllString(s, "$1x"), re.ReplaceAllString(s, "${1}x"))
+
+	// Remplacement calculé.
+	num := regexp.MustCompile(`\d+`)
+	fmt.Println(num.ReplaceAllStringFunc("3 pommes, 10 poires", func(m string) string {
+		n, err := strconv.Atoi(m)
+		if err != nil {
+			return m // trop grand pour un int : inchangé
+		}
+		return strconv.Itoa(n * 2)
+	}))
+	fmt.Println(regexp.MustCompile(`\bgo\b`).ReplaceAllStringFunc("le go et gopher", strings.ToUpper))
+
+	// $ littéral : ReplaceAllLiteralString, ou $$.
+	price := regexp.MustCompile(`PRIX`)
+	fmt.Printf("%q %q %q\n", price.ReplaceAllString("PRIX", "$5"),
+		price.ReplaceAllLiteralString("PRIX", "$5"), price.ReplaceAllString("PRIX", "$$5"))
+}
+```
+
+Sortie :
+
+```
+11/2026
+11/2026
+"" "2026x"
+6 pommes, 20 poires
+le GO et gopher
+"" "$5" "$5"
+```
+
 ### `\w`, `\b` et l'Unicode
 
 ```go
@@ -151,11 +463,86 @@ regexp.MustCompile(`\p{L}+`).FindAllString("été élève", -1) // [été élèv
 En RE2, `\w`, `\d`, `\b` et `\s` sont **ASCII seulement**. Pour du texte français, utiliser
 les classes Unicode : `\p{L}` (lettre), `\p{Nd}` (chiffre décimal), `\p{Lu}` (majuscule).
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"regexp"
+)
+
+func find(expr, s string) {
+	fmt.Printf("%-14s %q\n", expr, regexp.MustCompile(expr).FindAllString(s, -1))
+}
+
+func main() {
+	s := "Été 2026, élève n° ٣"
+	find(`\w+`, s)
+	find(`\p{L}+`, s)
+	find(`\p{Lu}`, s)
+	find(`\d+`, s)
+	find(`\p{Nd}+`, s) // le chiffre arabe ٣ compte aussi
+	find(`[\p{L}\d]+`, s)
+
+	// \b est ASCII : « é » n'est pas un caractère de mot, la limite tombe au milieu.
+	find(`\bt\b`, "été")
+	find(`(?i)été`, s) // la casse, elle, suit Unicode
+}
+```
+
+Sortie :
+
+```
+\w+            ["t" "2026" "l" "ve" "n"]
+\p{L}+         ["Été" "élève" "n"]
+\p{Lu}         ["É"]
+\d+            ["2026"]
+\p{Nd}+        ["2026" "٣"]
+[\p{L}\d]+     ["Été" "2026" "élève" "n"]
+\bt\b          ["t"]
+(?i)été        ["Été"]
+```
+
 ### Gourmand ou paresseux
 
 `a+` prend le plus possible (`"aaa"` dans `"baaab"`), `a+?` le moins possible (`"a"`). Classique
 pour extraire entre deux délimiteurs : `".*?"` plutôt que `".*"`, qui irait jusqu'au
 **dernier** guillemet de la ligne.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"regexp"
+)
+
+func main() {
+	s := `nom="Ada" ville="Lyon"`
+	for _, expr := range []string{`".*"`, `".*?"`, `"[^"]*"`} {
+		fmt.Printf("%-9s %q\n", expr, regexp.MustCompile(expr).FindAllString(s, -1))
+	}
+	fmt.Println(regexp.MustCompile(`a+`).FindString("baaab"), regexp.MustCompile(`a+?`).FindString("baaab"))
+
+	// Paresseux ne veut pas dire « le plus court possible » : la recherche part du
+	// premier caractère qui convient, et ne le lâche plus.
+	fmt.Println(regexp.MustCompile(`a.*?c`).FindString("aabc"))
+}
+```
+
+Sortie :
+
+```
+".*"      ["\"Ada\" ville=\"Lyon\""]
+".*?"     ["\"Ada\"" "\"Lyon\""]
+"[^"]*"   ["\"Ada\"" "\"Lyon\""]
+aaa a
+aabc
+```
 
 ### Quand ne pas en utiliser
 
@@ -175,6 +562,52 @@ Côté performance, la réalité est nuancée, et se **mesure** : sur un motif p
 le motif contient une classe, `(?i)` ou `\b`, on mesure facilement un facteur 50 sur un gros
 texte, et un appel court (`^#` sur une ligne) coûte de l'ordre de 100 fois un
 `strings.HasPrefix`. On les réserve aux motifs réellement variables.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"net/mail"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+func main() {
+	fmt.Println(strings.HasPrefix("# titre", "#"))
+
+	_, err := strconv.Atoi("99999999999999999999") // une regexp \d+ l'accepterait
+	fmt.Println(err)
+
+	_, err = time.Parse("2006-01-02", "2026-02-30") // \d{4}-\d{2}-\d{2} aussi
+	fmt.Println(err)
+
+	_, err = netip.ParseAddr("300.1.1.1")
+	fmt.Println(err)
+
+	u, err := url.Parse("https://ada@exemple.com:8443/a?q=1")
+	fmt.Println(u.Hostname(), u.Port(), u.Query().Get("q"), err)
+
+	addr, err := mail.ParseAddress("Ada <ada@exemple.com>")
+	fmt.Println(addr.Name, addr.Address, err)
+}
+```
+
+Sortie :
+
+```
+true
+strconv.Atoi: parsing "99999999999999999999": value out of range
+parsing time "2026-02-30": day out of range
+ParseAddr("300.1.1.1"): IPv4 field has value >255
+exemple.com 8443 1 <nil>
+Ada ada@exemple.com <nil>
+```
 
 ## Exemple
 
@@ -262,7 +695,7 @@ compile : error parsing regexp: invalid escape sequence: `\1`
 | `[^\]]+`, `[^"]*` | Classes niées plutôt que `.*?` : plus explicites et sans ambiguïté. |
 | `m == nil` | Pas de correspondance ; tester **avant** d'indexer. |
 | `get := func(name string) …` | Closure sur `m` : le code reste lisible malgré sept groupes. |
-| `idRe` avec `(/\|$)` et `${1}` | Remplace `/42` qu'il soit suivi d'un `/` ou en fin de chaîne, en remettant le séparateur capturé. `${1}` avec accolades : obligatoire ici puisque rien ne sépare `1` d'un éventuel texte suivant. |
+| `idRe` avec `(/\|$)` et `${1}` | Remplace `/42` qu'il soit suivi d'un `/` ou en fin de chaîne, en remettant le séparateur capturé. `${1}` avec accolades : la forme sûre, quel que soit le texte ajouté ensuite. Limite : le `/` final est **consommé**, donc deux identifiants qui se suivent (`/1/2`) ne sont pas tous remplacés (`/{id}/2`) ; il faudrait appliquer le remplacement deux fois. |
 | `a.Status[0] == '4'` | Pas besoin d'une regexp pour tester le premier chiffre. |
 
 ## Erreurs fréquentes
@@ -278,6 +711,50 @@ compile : error parsing regexp: invalid escape sequence: `\1`
 8. **Analyser du HTML ou du JSON** avec des expressions régulières.
 9. **`.*` gourmand** entre deux délimiteurs.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"regexp"
+)
+
+var idRe = regexp.MustCompile(`^[A-Z]{2}\d+$`)
+
+func main() {
+	// 2. Validation sans ancres.
+	fmt.Println(regexp.MustCompile(`[A-Z]{2}\d+`).MatchString("x; DROP AB1 --"), idRe.MatchString("x; DROP AB1 --"))
+
+	// 3. $1x au lieu de ${1}x.
+	re := regexp.MustCompile(`(\d+)px`)
+	fmt.Printf("%q %q\n", re.ReplaceAllString("12px", "$1em"), re.ReplaceAllString("12px", "${1}em"))
+
+	// 4. \w sur du texte accentué.
+	fmt.Printf("%q\n", regexp.MustCompile(`^\w+$`).FindString("élève"))
+
+	// 5. Motif d'utilisateur : échapper s'il doit être littéral.
+	user := "c++ (1.0)"
+	fmt.Println(regexp.QuoteMeta(user))
+	fmt.Println(regexp.MustCompile(regexp.QuoteMeta(user)).MatchString("j'aime c++ (1.0)"))
+
+	// 9. .* gourmand.
+	fmt.Println(regexp.MustCompile(`<.*>`).FindString("<b>x</b>"), regexp.MustCompile(`<[^>]*>`).FindString("<b>x</b>"))
+}
+```
+
+Sortie :
+
+```
+true false
+"" "12em"
+""
+c\+\+ \(1\.0\)
+true
+<b>x</b> <b>
+```
+
 ## Bonnes pratiques Go
 
 - Variables de paquet + `MustCompile` pour les expressions constantes.
@@ -286,6 +763,61 @@ compile : error parsing regexp: invalid escape sequence: `\1`
 - Groupes nommés dès qu'il y en a plus de deux.
 - `regexp.QuoteMeta(s)` pour insérer un texte littéral dans une expression.
 - Toujours se demander si `strings` ne suffit pas.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+)
+
+// (?x) n'existe pas en RE2 : on commente en assemblant des morceaux.
+var logRe = regexp.MustCompile(
+	`^(?P<level>INFO|WARN|ERROR) ` + // niveau
+		`\[(?P<module>[^\]]+)\] ` + // module entre crochets
+		`(?P<msg>.*)$`, // le reste
+)
+
+type entry struct{ level, module, msg string }
+
+func parse(line string) (entry, error) {
+	m := logRe.FindStringSubmatch(line)
+	if m == nil {
+		return entry{}, fmt.Errorf("ligne %q non reconnue", line)
+	}
+	g := func(name string) string { return m[logRe.SubexpIndex(name)] }
+	return entry{g("level"), g("module"), g("msg")}, nil
+}
+
+// highlight insère un mot fourni par l'utilisateur dans une expression.
+func highlight(text, word string) string {
+	re, err := regexp.Compile(`(?i)` + regexp.QuoteMeta(word))
+	if err != nil {
+		return text
+	}
+	return re.ReplaceAllStringFunc(text, strings.ToUpper)
+}
+
+func main() {
+	fmt.Println(parse("WARN [db] requête lente"))
+	fmt.Println(parse("bonjour"))
+	fmt.Println(highlight("Le go, c'est Go.", "go"))
+	fmt.Println(highlight("a.b ab", "a.b")) // le point est littéral
+}
+```
+
+Sortie :
+
+```
+{WARN db requête lente} <nil>
+{  } ligne "bonjour" non reconnue
+Le GO, c'est GO.
+A.B ab
+```
 
 ## Ce que je dois retenir
 
