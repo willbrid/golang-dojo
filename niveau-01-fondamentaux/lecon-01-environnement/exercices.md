@@ -6,7 +6,7 @@
 ## Exercices faciles
 
 **E1 — Environnement.**
-Mettre à jour Go vers 1.27.0, puis relever la sortie de :
+Installer Go 1.27 ou une version plus récente, puis relever la sortie de :
 ```bash
 go version
 go env GOROOT GOPATH GOMODCACHE
@@ -73,7 +73,7 @@ usage: tempconv <valeur> <C|F>
 vers une destination au choix), le verbe `%.1f`.*
 
 **Le point caché de l'exercice :** séparer le calcul des entrées/sorties. C'est le
-fondement du niveau 3 (tests) et du niveau 7 (architecture). Une fonction qui calcule
+fondement du niveau 5 (tests) et du niveau 10 (architecture). Une fonction qui calcule
 *et* qui affiche est presque intestable.
 
 ---

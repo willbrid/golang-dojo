@@ -31,6 +31,60 @@ Quelques faits :
   et grandit dynamiquement, donc une récursion profonde est possible — jusqu'à une limite
   d'1 Go par défaut sur un système 64 bits, au-delà de laquelle le programme s'arrête sur `stack overflow`.
 
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+func add(a, b int) int           { return a + b }
+func divmod(a, b int) (int, int) { return a / b, a % b }
+func greet(msg string)           { fmt.Println(msg) } // aucun résultat
+
+// Pas de surcharge : une autre opération, même voisine, porte un autre nom.
+func addFloats(a, b float64) float64 { return a + b }
+
+// Pas d'arguments par défaut : une seconde fonction porte la valeur habituelle.
+func indent(s string) string            { return indentWith(s, 2) }
+func indentWith(s string, n int) string { return fmt.Sprintf("%*s%s", n, "", s) }
+
+// Récursive : elle s'appelle elle-même, sur un problème plus petit.
+func factorial(n int) int {
+	if n <= 1 {
+		return 1
+	}
+	return n * factorial(n-1)
+}
+
+// depth descend n fois, pour montrer que la pile grandit à la demande.
+func depth(n int) int {
+	if n == 0 {
+		return 0
+	}
+	return 1 + depth(n-1)
+}
+
+func main() {
+	fmt.Println(add(2, 3), addFloats(0.5, 0.25))
+	fmt.Println(divmod(17, 5))
+	greet("bonjour")
+	// x := greet("bonjour") // ERREUR : greet("bonjour") (no value) used as value
+	fmt.Printf("%q %q\n", indent("a"), indentWith("a", 4))
+	fmt.Println(factorial(10), depth(1_000_000))
+}
+```
+
+Sortie :
+
+```
+5 0.75
+3 2
+bonjour
+"  a" "    a"
+3628800 1000000
+```
+
 ### Tout est passé par valeur
 
 Les arguments sont **copiés**. Copier un `int` est gratuit ; copier une struct de 200 octets
@@ -51,6 +105,60 @@ func setKey(m map[string]int)   { m["k"] = 1 }       // VISIBLE
 
 La distinction est celle de la leçon 6 : modifier le **contenu** partagé est visible,
 remplacer le **descripteur** ne l'est pas. Les pointeurs (niveau 2) complètent le tableau.
+
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+func double(n int)            { n *= 2; fmt.Println("dans double :", n) }
+func fill(s []int)            { s[0] = 99 }
+func grow(s []int)            { s = append(s, 1); fmt.Println("dans grow   :", s) }
+func setKey(m map[string]int) { m["k"] = 1 }
+func zero(a [3]int)           { a[0] = 0; fmt.Println("dans zero   :", a) }
+
+// La façon idiomatique de « modifier » : retourner la nouvelle valeur.
+func doubled(n int) int      { return n * 2 }
+func appended(s []int) []int { return append(s, 1) }
+
+func main() {
+	n := 21
+	double(n)
+	fmt.Println("après       :", n)
+
+	s := []int{1, 2, 3}
+	fill(s)
+	grow(s)
+	fmt.Println("après       :", s) // 99 : visible ; le 1 ajouté : non
+
+	a := [3]int{1, 2, 3}
+	zero(a) // un tableau, lui, est copié en entier
+	fmt.Println("après       :", a)
+
+	m := map[string]int{}
+	setKey(m)
+	fmt.Println("map         :", m)
+
+	n = doubled(n)
+	s = appended(s)
+	fmt.Println(n, s)
+}
+```
+
+Sortie :
+
+```
+dans double : 42
+après       : 21
+dans grow   : [99 2 3 1]
+après       : [99 2 3]
+dans zero   : [0 2 3]
+après       : [1 2 3]
+map         : map[k:1]
+42 [99 2 3 1]
+```
 
 ### Retours multiples
 
@@ -74,6 +182,68 @@ Convention absolue : quand il y a une erreur, elle est **le dernier résultat**.
 Au-delà de trois résultats, une struct nommée devient plus lisible qu'une liste de valeurs
 anonymes — et elle survit mieux aux évolutions.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+)
+
+func divmod(a, b int) (int, int) { return a / b, a % b }
+
+// Absence normale : (T, bool)
+func firstEven(nums []int) (int, bool) {
+	for _, n := range nums {
+		if n%2 == 0 {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+// Échec possible : (T, error), l'erreur en dernier (leçon 10)
+func safeDiv(a, b int) (int, error) {
+	if b == 0 {
+		return 0, errors.New("division par zéro")
+	}
+	return a / b, nil
+}
+
+func sub(a, b int) int { return a - b }
+
+func main() {
+	q, r := divmod(17, 5)
+	fmt.Println(q, r)
+	_, r = divmod(20, 6) // on ne garde que le reste
+	fmt.Println(r)
+	// x := divmod(17, 5) // ERREUR : assignment mismatch: 1 variable but divmod returns 2 values
+
+	// Les résultats d'un appel peuvent alimenter directement un autre appel.
+	fmt.Println(sub(divmod(17, 5)))
+
+	fmt.Println(firstEven([]int{3, 8, 5}))
+	fmt.Println(firstEven([]int{3, 5}))
+
+	if _, err := safeDiv(1, 0); err != nil {
+		fmt.Println("échec :", err)
+	}
+}
+```
+
+Sortie :
+
+```
+3 2
+2
+1
+8 true
+0 false
+échec : division par zéro
+```
+
 ### Résultats nommés
 
 ```go
@@ -95,6 +265,48 @@ retourner à vide dans une fonction de quarante lignes, non.
 
 À noter : les résultats nommés sont initialisés à leur **zéro-valeur** dès l'entrée dans la
 fonction.
+
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+// Le return nu renvoie x et y : acceptable, la fonction tient en trois lignes.
+func split(sum int) (x, y int) {
+	x = sum * 4 / 9
+	y = sum - x
+	return
+}
+
+// Les noms documentent ; les return restent explicites.
+func find(nums []int, target int) (index int, found bool) {
+	fmt.Println("à l'entrée :", index, found) // zéro-valeurs
+	for i, n := range nums {
+		if n == target {
+			return i, true // affecte index et found, puis sort
+		}
+	}
+	return -1, false
+}
+
+func main() {
+	fmt.Println(split(17))
+	fmt.Println(find([]int{4, 8, 15}, 15))
+	fmt.Println(find([]int{4, 8, 15}, 7))
+}
+```
+
+Sortie :
+
+```
+7 10
+à l'entrée : 0 false
+2 true
+à l'entrée : 0 false
+-1 false
+```
 
 ### Fonctions variadiques
 
@@ -125,6 +337,65 @@ Points techniques :
 Une fonction variadique ne remplace **pas** des arguments optionnels : `f(a, b, opts ...int)`
 où `opts` vaudrait « la précision » est illisible. Le bon outil sera le patron des options
 fonctionnelles (niveau 3).
+
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+func sum(nums ...int) int {
+	total := 0
+	for _, n := range nums {
+		total += n
+	}
+	return total
+}
+
+// Un paramètre fixe d'abord, le variadique en dernier.
+func label(name string, nums ...int) string {
+	return fmt.Sprintf("%s (%d valeurs, nil=%t) : %d", name, len(nums), nums == nil, sum(nums...))
+}
+
+func negate(nums ...int) {
+	for i := range nums {
+		nums[i] = -nums[i]
+	}
+}
+
+func main() {
+	xs := []int{1, 2, 3}
+	fmt.Println(label("aucune"))
+	fmt.Println(label("trois", 1, 2, 3))
+	fmt.Println(label("étalé", xs...))
+
+	// fmt.Println(sum(0, xs...)) // ERREUR : too many arguments in call to sum
+
+	// Arguments séparés : un nouveau tableau est créé. Étalement : xs est partagé.
+	negate(xs[0], xs[1], xs[2])
+	fmt.Println(xs)
+	negate(xs...)
+	fmt.Println(xs)
+
+	// []int n'est pas []any : pour Println, xs est UN argument, pas trois.
+	fmt.Println(xs, len(xs))
+	args := []any{1, "deux", 3.5}
+	fmt.Println(args...)
+}
+```
+
+Sortie :
+
+```
+aucune (0 valeurs, nil=true) : 0
+trois (3 valeurs, nil=false) : 6
+étalé (3 valeurs, nil=false) : 6
+[1 2 3]
+[-1 -2 -3]
+[-1 -2 -3] 3
+1 deux 3.5
+```
 
 ### Portée lexicale et masquage
 
@@ -158,12 +429,69 @@ if cond {
 ```
 
 Le compilateur ne dit rien : les deux variables sont bien utilisées **à l'intérieur** du
-bloc. Le linter `shadow` (via `golangci-lint`) le détecte ; `go vet` seul, non. La parade
+bloc. L'analyseur `shadow` (à activer dans `golangci-lint`, sous `govet`) le détecte ; `go vet` seul, non. La parade
 est d'utiliser `=` et de déclarer `var err error` avant, ou de restructurer.
 
 Règle de lecture : `:=` **déclare toujours au moins une nouvelle variable dans le bloc
 courant**. Dans `a, err := f()`, si `a` est nouveau et `err` existe déjà dans **le même**
 bloc, `err` est réaffecté — mais dans un bloc **imbriqué**, les deux sont neufs.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strconv"
+)
+
+var level = "package"
+
+func main() {
+	fmt.Println(level) // pas encore masquée : la variable du package
+	level := "fonction"
+	if true {
+		level := "bloc"
+		fmt.Println(level)
+	}
+	fmt.Println(level)
+
+	// Le bug : n et err sont NEUFS dans le bloc
+	n, err := strconv.Atoi("1")
+	if err == nil {
+		n, err := strconv.Atoi("42")
+		_, _ = n, err
+	}
+	fmt.Println("masqué   :", n)
+
+	// La correction : = affecte les variables existantes
+	if err == nil {
+		n, err = strconv.Atoi("42")
+	}
+	fmt.Println("affecté  :", n, err)
+
+	// Même bloc : m est neuve, err est réutilisée (une seule variable err)
+	m, err := strconv.Atoi("x")
+	fmt.Println("même bloc:", m, err != nil)
+
+	// Même les noms intégrés se masquent.
+	len := 3
+	fmt.Println(len)
+}
+```
+
+Sortie :
+
+```
+package
+bloc
+fonction
+masqué   : 1
+affecté  : 42 <nil>
+même bloc: 0 true
+3
+```
 
 ### Conception : ce qui distingue une bonne fonction
 
@@ -174,6 +502,58 @@ bloc, `err` est réaffecté — mais dans un bloc **imbriqué**, les deux sont n
   testable en une ligne (niveau 5) et sûre en concurrence (niveau 6).
 - **Calcul séparé des entrées/sorties.** C'est le point le plus rentable de tout le niveau 1 :
   une fonction qui calcule *et* affiche est presque intestable.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"slices"
+)
+
+// Median est pure : elle ne dépend que de son paramètre et ne modifie rien.
+// ok vaut false si nums est vide.
+func Median(nums []float64) (median float64, ok bool) {
+	if len(nums) == 0 {
+		return 0, false
+	}
+	sorted := slices.Clone(nums) // sans cette copie, l'appelant verrait ses données triées
+	slices.Sort(sorted)
+	mid := len(sorted) / 2
+	if len(sorted)%2 == 1 {
+		return sorted[mid], true
+	}
+	return (sorted[mid-1] + sorted[mid]) / 2, true
+}
+
+// ScaleInPlace multiplie chaque élément par k. Elle modifie nums : son nom le dit.
+func ScaleInPlace(nums []float64, k float64) {
+	for i := range nums {
+		nums[i] *= k
+	}
+}
+
+// main se charge des affichages ; les calculs sont ailleurs.
+func main() {
+	nums := []float64{9, 1, 5, 3}
+	m, _ := Median(nums)
+	fmt.Println(m, nums)
+	ScaleInPlace(nums, 10)
+	fmt.Println(nums)
+	_, ok := Median(nil)
+	fmt.Println(ok)
+}
+```
+
+Sortie :
+
+```
+4 [9 1 5 3]
+[90 10 50 30]
+false
+```
 
 ## Exemple
 
@@ -280,6 +660,54 @@ func main() {
 8. **Fonction trop longue.** Go n'impose pas de limite, mais au-delà d'une cinquantaine de lignes il y a presque toujours deux responsabilités.
 9. **Chercher la surcharge** : elle n'existe pas. Il faut des noms distincts (`Parse`, `ParseWithBase`) ou des génériques (niveau 3).
 
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+func addAll(dst []int, nums ...int) { dst = append(dst, nums...) }
+
+func fixed(dst []int, nums ...int) []int { return append(dst, nums...) }
+
+// 9. Pas de surcharge : deux noms.
+func Parse(s string) int { return ParseWithBase(s, 10) }
+
+func ParseWithBase(s string, base int) int {
+	n := 0
+	for _, r := range s { // chiffres décimaux seulement, sans contrôle : simple illustration
+		n = n*base + int(r-'0')
+	}
+	return n
+}
+
+func main() {
+	// 2. append dans la fonction : invisible
+	list := []int{1}
+	addAll(list, 2, 3)
+	fmt.Println(list)
+	list = fixed(list, 2, 3)
+	fmt.Println(list)
+
+	// Variante plus sournoise : s'il reste de la capacité, l'ajout écrit dans le tableau partagé.
+	base := make([]int, 1, 4)
+	addAll(base, 7)
+	fmt.Println(base, base[:2])
+
+	fmt.Println(Parse("101"), ParseWithBase("101", 2))
+}
+```
+
+Sortie :
+
+```
+[1]
+[1 2 3]
+[0] [0 7]
+101 5
+```
+
 ## Bonnes pratiques Go
 
 - Une fonction, une responsabilité, un nom qui la décrit sans « And ».
@@ -290,6 +718,56 @@ func main() {
 - Documenter tout effet de bord, ou mieux : ne pas en avoir.
 - Commentaire de documentation sur toute fonction exportée, commençant par son nom.
 - Séparer systématiquement le calcul de l'affichage.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+// Initials retourne les initiales des mots de name, en majuscules.
+func Initials(name string) string {
+	var b strings.Builder
+	for _, w := range strings.Fields(name) {
+		for _, r := range w { // première rune du mot
+			b.WriteString(strings.ToUpper(string(r)))
+			break
+		}
+	}
+	return b.String()
+}
+
+// Longest retourne le plus long des mots, et ok=false s'il n'y en a aucun.
+func Longest(words ...string) (word string, ok bool) {
+	for _, w := range words {
+		if !ok || len(w) > len(word) {
+			word, ok = w, true
+		}
+	}
+	return word, ok
+}
+
+func main() { // seul endroit qui affiche
+	fmt.Println(Initials("ada  lovelace"), Initials("élise dupont"))
+	if w, ok := Longest(strings.Fields("un deux trois")...); ok {
+		fmt.Println(w)
+	}
+	_, ok := Longest()
+	fmt.Println(ok)
+}
+```
+
+Sortie :
+
+```
+AL ÉD
+trois
+false
+```
 
 ## Ce que je dois retenir
 

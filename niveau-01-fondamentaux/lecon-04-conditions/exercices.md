@@ -65,11 +65,11 @@ Un calculateur d'impôt sur le revenu simplifié, entièrement en branchements.
 ```
 $ go run . 45000 2
 revenu imposable : 45000 €
-parts            : 2
+parts            : 2.0
 quotient familial: 22500 €
-tranche marginale: 30 %
-impôt            : 3542 €
-taux moyen       : 7,87 %
+tranche marginale: 11 %
+impôt            : 2530 €
+taux moyen       : 5.62 %
 ```
 
 **Barème par part** (fictif, volontairement) : 0 % jusqu'à 11 000 €, 11 % de 11 001 à
@@ -78,7 +78,7 @@ taux moyen       : 7,87 %
 **Contraintes :**
 1. Le calcul se fait **par tranches successives**, pas en appliquant un seul taux au total. *(C'est l'erreur que fait tout le monde. Que vaut l'impôt sur 28 001 € si l'on applique 30 % au tout ?)*
 2. Aucune boucle : le barème a quatre tranches, elles s'écrivent explicitement. *(Question à noter pour plus tard : à partir de combien de tranches ce choix devient-il intenable ?)*
-3. Le calcul vit dans une fonction **pure** `Tax(income float64, parts float64) (amount float64, marginalRate float64)`.
+3. Le calcul vit dans une fonction **pure** `Tax(income, parts float64) (amount, marginalRate float64, err error)`.
 4. Les résultats sont **nommés** parce que `(float64, float64)` seul serait ambigu.
 5. Un revenu négatif, un nombre de parts nul ou négatif : erreur explicite, code de sortie 1, aucune panique.
 6. Le nombre de parts peut être décimal (1,5 part). Attention au type.

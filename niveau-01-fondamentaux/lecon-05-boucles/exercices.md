@@ -103,6 +103,6 @@ complexité algorithmique est identique, la performance ne l'est pas du tout.)*
 5. À quoi sert un label devant une boucle ? Où `gofmt` le place-t-il ?
 6. Qu'a changé Go 1.22 concernant la variable de boucle ?
 7. Qu'est-ce qui pilote cette sémantique dans un module donné ?
-8. Pourquoi `for i := uint(0); i < n; i--` ne se termine-t-il jamais ?
+8. Pourquoi `for i := n - 1; i >= 0; i--` ne se termine-t-il jamais quand `n` est un `uint` ?
 9. Le compilateur Go supprime-t-il une boucle sans effet ?
 10. Sur quels types `range` fonctionne-t-il ? *(Citer ceux déjà vus et ceux qui arrivent.)*

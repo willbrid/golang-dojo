@@ -56,9 +56,9 @@ Convertisseur d'unités de données, avec les bons types.
 
 ```
 $ go run . 1536
-1536 B = 1.50 KiB = 0.00 MiB
+1536 B = 1.50 KiB
 $ go run . 5368709120
-5368709120 B = 5242880.00 KiB = 5120.00 MiB = 5.00 GiB
+5368709120 B = 5.00 GiB
 ```
 
 **Contraintes :**

@@ -8,6 +8,13 @@
 4. Lire et écrire un programme Go minimal sans copier-coller.
 5. Comprendre pourquoi Go compile vers un **binaire unique** et ce que ça change concrètement.
 
+> **Les programmes complets de cette formation.** Chaque section se termine par un programme qui
+> met en œuvre ses notions, suivi de sa **sortie réelle**. Le recopier, **prédire la sortie**, puis
+> le lancer et comparer. Certains emploient des éléments étudiés plus tard (ici, `for` et `if`) :
+> les lire pour ce qu'ils montrent, sans chercher à tout retenir. Quand un bloc commence par
+> `// Fichier : nom`, il faut créer plusieurs fichiers, dans un même répertoire contenant un
+> `go.mod`.
+
 ## Explication
 
 ### Ce qu'est Go, en une phrase honnête
@@ -37,6 +44,62 @@ où Python en écrit une — c'est un choix assumé, pas un oubli.
 > compilation. Une faute de type devient une erreur de compilation, pas un plantage à 3h
 > du matin en production.
 
+Le programme suivant **prouve** quatre de ces affirmations au lieu de les énoncer : il compte les
+mots-clés du langage avec le paquet officiel `go/token`, affiche la plateforme pour laquelle il a
+été compilé, montre une erreur de type refusée à la compilation, et déclenche le ramasse-miettes.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"go/token"
+	"runtime"
+)
+
+func main() {
+	// Petit : tous les mots-clés du langage, comptés par la bibliothèque officielle.
+	n := 0
+	for t := token.BREAK; t <= token.VAR; t++ {
+		if t.IsKeyword() {
+			fmt.Print(t, " ")
+			n++
+		}
+	}
+	fmt.Println("\nmots-clés :", n)
+
+	// Compilé : le système et le processeur visés sont fixés dans le binaire.
+	fmt.Println("plateforme :", runtime.GOOS, runtime.GOARCH) // ex. linux amd64
+
+	// Statiquement typé : cette ligne est refusée AVANT toute exécution.
+	// var age int = "douze"
+	// ERREUR : cannot use "douze" (untyped string constant) as int value in variable declaration
+	age := 12
+	fmt.Printf("type de age : %T\n", age)
+
+	// Ramasse-miettes : la mémoire devenue inutile est récupérée sans intervention.
+	var before, after runtime.MemStats
+	data := make([]byte, 50_000_000) // environ 50 Mo
+	data[0] = 1
+	runtime.ReadMemStats(&before)
+	data = nil   // plus personne n'utilise ces octets
+	runtime.GC() // demandé ici pour la démonstration ; en temps normal, Go s'en charge seul
+	runtime.ReadMemStats(&after)
+	fmt.Println("50 Mo libérés :", data == nil && before.HeapAlloc-after.HeapAlloc > 49_000_000)
+}
+```
+
+Sortie :
+
+```
+break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var 
+mots-clés : 25
+type de age : int
+50 Mo libérés : true
+```
+
 ### Les trois unités d'organisation : module, package, fichier
 
 C'est **le** point que les débutants confondent le plus. Fixons-le tout de suite :
@@ -59,11 +122,119 @@ Retenir la règle la plus contre-intuitive pour qui vient de Java, C# ou Python 
 **en Go, le package est le répertoire, pas le fichier**. Deux fichiers du même répertoire
 se voient mutuellement sans aucun import ; ils partagent le même espace de noms.
 
+Un même module, deux packages, trois fichiers. `calc/add.go` et `calc/check.go` appartiennent au
+même package : le premier appelle `checkSmall`, définie dans le second, **sans import**. `main.go`,
+lui, est dans un autre package : il doit importer `calc`, et ne voit que ce qui est exporté.
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple.com/unites
+
+go 1.27
+```
+
+```go
+// Fichier : calc/add.go
+// Package calc regroupe des calculs simples.
+package calc
+
+// Add est exportée (majuscule) : visible depuis les autres packages.
+func Add(a, b int) int {
+	return checkSmall(a) + checkSmall(b) // définie dans check.go, même package : aucun import
+}
+```
+
+```go
+// Fichier : calc/check.go
+package calc
+
+// checkSmall n'est pas exportée (minuscule) : visible dans tout le package calc, et nulle part ailleurs.
+func checkSmall(n int) int {
+	if n > 1000 {
+		return 1000
+	}
+	return n
+}
+```
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"fmt"
+
+	"exemple.com/unites/calc" // chemin du MODULE + répertoire du PACKAGE
+)
+
+func main() {
+	fmt.Println(calc.Add(2, 3))
+	fmt.Println(calc.Add(5000, 1)) // 5000 est ramené à 1000 par checkSmall
+	// fmt.Println(calc.checkSmall(3)) // ERREUR : name checkSmall not exported by package calc
+}
+```
+
+Sortie :
+
+```
+5
+1001
+```
+
 ### `package main` : ce qui rend un programme exécutable
 
 Un package nommé `main` **et** contenant une fonction `func main()` produit un
 **exécutable**. Tout autre nom de package produit une **bibliothèque**, qui ne peut pas
 être lancée, seulement importée.
+
+Le package d'une bibliothèque peut être compilé et importé, mais pas lancé. La seconde commande
+ci-dessous le montre : Go refuse, avec un message explicite.
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple.com/prog
+
+go 1.27
+```
+
+```go
+// Fichier : main.go
+// Package main : avec une fonction main, il produit un exécutable.
+package main
+
+import (
+	"fmt"
+
+	"exemple.com/prog/greet"
+)
+
+func main() {
+	fmt.Println(greet.Hello("Go"))
+	// Quand main se termine, le programme se termine.
+}
+```
+
+```go
+// Fichier : greet/greet.go
+// Package greet est une bibliothèque : importable, mais pas exécutable.
+package greet
+
+// Hello renvoie une salutation.
+func Hello(name string) string { return "Bonjour, " + name + " !" }
+```
+
+Sortie :
+
+```
+$ go run .
+Bonjour, Go !
+$ go run ./greet
+package exemple.com/prog/greet is not a main package
+```
 
 ## Exemple
 
@@ -153,6 +324,49 @@ mais est absurde ; `go vet` le signale. Depuis **Go 1.27**, `go test` lance en p
 vérification `stdversion` par défaut : elle détecte l'usage d'une API plus récente que la
 version Go déclarée dans `go.mod`.
 
+Le même petit programme, passé par les commandes principales. `gofmt -l` liste les fichiers mal
+formatés (ici aucun, donc rien ne s'affiche) ; `go vet` trouve l'erreur que `go build` accepte.
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple.com/outils
+
+go 1.27
+```
+
+```go
+// Fichier : main.go
+package main
+
+import "fmt"
+
+func main() {
+	count := 3
+	fmt.Printf("juste : %d fichiers\n", count)
+	fmt.Printf("faux  : %d fichiers\n", "trois") // compile, mais %d attend un entier
+}
+```
+
+Une session complète :
+
+```
+$ gofmt -l .
+$ go build -o bin/outils .
+$ ./bin/outils
+juste : 3 fichiers
+faux  : %!d(string=trois) fichiers
+$ go vet ./...
+main.go:8:22: fmt.Printf format %d has arg "trois" of wrong type string
+$ go doc fmt.Sprintf
+package fmt // import "fmt"
+
+func Sprintf(format string, a ...any) string
+    Sprintf formats according to a format specifier and returns the resulting
+    string.
+```
+
 ### Le fichier `go.mod`
 
 ```
@@ -173,6 +387,58 @@ go 1.27
   Depuis Go 1.21, c'est aussi la version **minimale** requise : une chaîne d'outils plus
   ancienne refuse de compiler le module (ou télécharge une version suffisante).
 
+Un binaire Go garde la trace du module qui l'a produit. Ce programme relit son propre `go.mod`
+compilé, et montre la différence entre la version du **langage** (`go 1.27` dans `go.mod`) et celle
+du **compilateur** (celle qui est installée).
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple.com/hello
+
+go 1.27
+```
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"fmt"
+	"runtime/debug"
+)
+
+func main() {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		fmt.Println("informations de compilation absentes")
+		return
+	}
+	fmt.Println("module      :", info.Main.Path) // la ligne « module » de go.mod
+	fmt.Println("package     :", info.Path)      // le package main compilé
+	fmt.Println("compilateur :", info.GoVersion) // la version installée, pas la ligne « go »
+	fmt.Println("dépendances :", len(info.Deps)) // aucune : seulement la bibliothèque standard
+
+	// La ligne « go 1.27 » décide des fonctionnalités autorisées. Avec « go 1.21 », cette boucle
+	// serait refusée : cannot range over 3 (untyped int constant): requires go1.22 or later
+	for i := range 3 {
+		fmt.Print(i, " ")
+	}
+	fmt.Println()
+}
+```
+
+Sortie :
+
+```
+module      : exemple.com/hello
+package     : exemple.com/hello
+compilateur : go1.27.5
+dépendances : 0
+0 1 2
+```
+
 ## Erreurs fréquentes
 
 1. **Lancer `go build` ou `go run .` sans `go.mod`** → `go: go.mod file not found in current directory or any parent directory`. (`go run main.go`, avec un nom de fichier, fonctionne.) Réflexe : toujours `go mod init <chemin>` d'abord.
@@ -189,6 +455,39 @@ go 1.27
 5. **Nommer un répertoire `hello` et le package `salut`.** Autorisé, mais déroutant : par convention le nom du package est celui du répertoire.
 6. **Prendre `os.Args[0]` pour le premier argument.** C'est le chemin du programme.
 
+Chaque ligne en commentaire reproduit une des erreurs ci-dessus : la décommenter pour lire le
+message du compilateur.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"os"
+	// "strings" // ERREUR 2 : "strings" imported and not used
+)
+
+func main() { // erreur n° 4 si l'accolade passe à la ligne : unexpected semicolon or newline before {
+	// unused := 5 // ERREUR 2 : declared and not used: unused
+
+	// Erreur n° 6 : os.Args[0] est le programme, pas le premier argument.
+	fmt.Println("arguments :", len(os.Args)-1)
+	if len(os.Args) > 1 { // sans ce test, os.Args[1] paniquerait quand il n'y a pas d'argument
+		fmt.Println("premier   :", os.Args[1])
+	}
+}
+```
+
+Sortie :
+
+```
+$ go run . rouge vert
+arguments : 2
+premier   : rouge
+```
+
 ## Bonnes pratiques Go
 
 - **Formater à la sauvegarde**, toujours. Du code non formaté est rejeté en revue.
@@ -200,6 +499,65 @@ go 1.27
   **Jamais de `snake_case`** pour les identifiants Go.
 - Un commentaire de documentation commence par le nom de l'élément documenté :
   `// greeting construit …`. C'est ce que `go doc` affiche.
+
+Le programme applique ces règles, puis `go doc` montre à quoi servent les commentaires de
+documentation (`-u` inclut les éléments non exportés).
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple.com/price
+
+go 1.27
+```
+
+```go
+// Fichier : main.go
+// La commande price affiche un prix toutes taxes comprises.
+package main
+
+import "fmt"
+
+// VATRate est le taux de TVA, en pourcentage. Exportée : PascalCase.
+const VATRate = 20
+
+// withTax renvoie le prix TTC en centimes. Non exportée : camelCase, jamais with_tax.
+func withTax(cents int) int {
+	return cents + cents*VATRate/100
+}
+
+func main() {
+	for i := range 3 { // portée de trois lignes : un nom d'une lettre suffit
+		cents := (i + 1) * 1000
+		fmt.Println(cents, "->", withTax(cents))
+	}
+}
+```
+
+Sortie :
+
+```
+$ go run .
+1000 -> 1200
+2000 -> 2400
+3000 -> 3600
+$ go doc -u -all .
+La commande price affiche un prix toutes taxes comprises.
+
+CONSTANTS
+
+const VATRate = 20
+    VATRate est le taux de TVA, en pourcentage. Exportée : PascalCase.
+
+
+FUNCTIONS
+
+func main()
+func withTax(cents int) int
+    withTax renvoie le prix TTC en centimes. Non exportée : camelCase, jamais
+    with_tax.
+```
 
 ## Ce que je dois retenir
 

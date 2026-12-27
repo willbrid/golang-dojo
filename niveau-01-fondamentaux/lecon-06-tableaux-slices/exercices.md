@@ -95,7 +95,7 @@ Une première version qui **retient** les 50 Mo, une seconde qui ne retient que 
 Prouver l'écart avec `runtime.ReadMemStats` et `runtime.GC()` : afficher `HeapAlloc` après
 avoir mis le gros buffer hors de portée dans les deux cas.
 
-*Le (c) est le premier contact avec le raisonnement du niveau 8 : ne pas croire, mesurer.*
+*Le (c) est le premier contact avec le raisonnement du niveau 11 : ne pas croire, mesurer.*
 
 ---
 

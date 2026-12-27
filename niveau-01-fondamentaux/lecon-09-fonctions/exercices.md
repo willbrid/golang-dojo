@@ -5,7 +5,7 @@ Code dans `mes-solutions/niveau-01/lecon-09/`.
 ## Exercices faciles
 
 **E1 — Retours multiples.**
-Écrire `MinMax(nums ...int) (min, max int, ok bool)` qui retourne le minimum, le maximum et
+Écrire `MinMax(nums ...int) (lo, hi int, ok bool)` qui retourne le minimum, le maximum et
 `false` si aucune valeur n'est fournie. Traiter le troisième résultat à l'appel.
 *Question à trancher par écrit : pourquoi `(T, bool)` ici plutôt que `(T, error)` ?
 Qu'est-ce qui distingue les deux idiomes ?*
@@ -42,7 +42,8 @@ func load() error {
 	return use(cfg)
 }
 ```
-Puis installer `golangci-lint` et vérifier que le linter `shadow` le détecte.
+Puis installer `golangci-lint`, activer l'analyseur `shadow` de `govet` dans sa configuration, et
+vérifier qu'il le détecte.
 
 ---
 

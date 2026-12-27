@@ -25,6 +25,62 @@ Règle de choix, celle qu'appliquent les développeurs Go :
   zéro-valeur (`var buf bytes.Buffer`), ou quand le type déduit ne serait pas le bon
   (`var ratio float64 = 3` — sans quoi `3` donnerait un `int`).
 
+Deux précisions utiles avant le programme. D'abord, `:=` **exige au moins une variable nouvelle** à
+sa gauche : `a, b := 1, 2` puis `b, c := 3, 4` est accepté, `b` y est simplement réaffectée. Ensuite,
+`var` accepte un bloc parenthésé, pratique au niveau du package.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"bytes"
+	"fmt"
+)
+
+// Au niveau du package : var obligatoire, seul ou en bloc.
+var (
+	appName = "démo" // type déduit : string
+	counter int      // zéro-valeur : 0
+)
+
+// total := 3 // ERREUR : syntax error: non-declaration statement outside function body
+
+func main() {
+	var x int = 42 // 1. type et valeur
+	var y = 42     // 2. type déduit
+	z := 42        // 3. forme courte
+	var w int      // 4. zéro-valeur
+	fmt.Println(x, y, z, w, appName, counter)
+
+	// Quand le type déduit n'est pas le bon, var l'impose.
+	auto := 3
+	var ratio float64 = 3
+	fmt.Printf("auto : %T, ratio : %T\n", auto, ratio)
+
+	// Quand la zéro-valeur est ce qu'on veut, var le dit clairement.
+	var buf bytes.Buffer
+	buf.WriteString("prêt sans initialisation")
+	fmt.Println(buf.String())
+
+	// Plusieurs variables ; := réaffecte b, parce que c est nouvelle.
+	a, b := 1, 2
+	b, c := 3, 4
+	fmt.Println(a, b, c)
+	// a, b := 5, 6 // ERREUR : no new variables on left side of :=
+}
+```
+
+Sortie :
+
+```
+42 42 42 0 démo 0
+auto : int, ratio : float64
+prêt sans initialisation
+1 3 4
+```
+
 ### La zéro-valeur : il n'y a pas de « non initialisé » en Go
 
 Toute variable déclarée sans valeur reçoit la **zéro-valeur** de son type. Ce n'est pas
@@ -122,6 +178,98 @@ Conséquence pratique, développée au niveau 2 : passer un `[3]int` à une fonc
 les trois entiers ; passer une `[]int` copie trois mots, quelle que soit la taille des
 données.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"sync"
+)
+
+type Point struct {
+	X, Y  int
+	Label string
+}
+
+type Config struct {
+	Tags map[string]string
+}
+
+func main() {
+	// Une zéro-valeur par famille de types
+	var (
+		i  int
+		f  float64
+		b  bool
+		s  string
+		pt Point
+		t  [3]int
+	)
+	fmt.Printf("%v %v %v %q %+v %v\n", i, f, b, s, pt, t)
+
+	// Utilisables sans initialisation
+	var buf bytes.Buffer
+	var mu sync.Mutex
+	mu.Lock()
+	buf.WriteString("ok")
+	mu.Unlock()
+	fmt.Println(buf.String())
+
+	// nil n'est pas ce que fmt affiche
+	var sl []int
+	var m map[string]int
+	var p *int
+	fmt.Println(sl, m, p)
+	fmt.Println(sl == nil, m == nil, p == nil)
+	fmt.Println(sl == nil, []int{} == nil) // une slice vide, elle, n'est pas nil : même affichage []
+
+	// Slice nil : tout fonctionne. Map nil : lecture seulement.
+	fmt.Println(len(sl), len(m), m["absent"])
+	sl = append(sl, 1)
+	fmt.Println(sl)
+	tryWrite(m)
+
+	// Le bug classique, puis sa correction
+	var c Config
+	fmt.Println("Tags nil :", c.Tags == nil)
+	c.Tags = make(map[string]string)
+	c.Tags["env"] = "prod"
+	fmt.Println(c.Tags)
+
+	// Un tableau est une valeur : l'affecter le copie en entier.
+	u := t
+	u[0] = 9
+	fmt.Println(t, u)
+	// fmt.Println(t == nil) // ERREUR : invalid operation: t == nil (mismatched types [3]int and untyped nil)
+}
+
+// tryWrite écrit dans m et affiche la panique au lieu d'arrêter le programme.
+// (defer et recover sont étudiés au niveau 2, leçon 7.)
+func tryWrite(m map[string]int) {
+	defer func() { fmt.Println("panique :", recover()) }()
+	m["x"] = 1
+}
+```
+
+Sortie :
+
+```
+0 0 false "" {X:0 Y:0 Label:} [0 0 0]
+ok
+[] map[] <nil>
+true true true
+true false
+0 0 0
+[1]
+panique : assignment to entry in nil map
+Tags nil : true
+map[env:prod]
+[0 0 0] [9 0 0]
+```
+
 ### Les types primitifs
 
 ```go
@@ -152,6 +300,67 @@ Points à retenir :
   aux protocoles binaires. Piège classique : avec `n` non signé,
   `for i := n - 1; i >= 0; i--` boucle éternellement. `i >= 0` est toujours vrai, car
   `0 - 1` donne un nombre énorme au lieu de −1.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"math"
+	"strconv"
+)
+
+func main() {
+	// Bornes : elles viennent du nombre de bits.
+	fmt.Println("int8   :", math.MinInt8, math.MaxInt8)
+	fmt.Println("uint8  :", 0, math.MaxUint8)
+	fmt.Println("int64  :", math.MinInt64, math.MaxInt64)
+	fmt.Println("int    :", strconv.IntSize, "bits sur cette machine")
+
+	// Alias : byte EST uint8, rune EST int32. Aucune conversion nécessaire.
+	var b byte = 'A'
+	var u uint8 = b
+	var r rune = 'é'
+	fmt.Printf("%T %T %T : %d %d %d\n", b, u, r, b, u, r)
+
+	// float32 perd de la précision bien plus tôt que float64.
+	var small float32 = 16_777_216 // 2^24
+	var big float64 = 16_777_216
+	fmt.Println(small+1 == small, big+1 == big)
+
+	// Jamais de flottant pour de l'argent.
+	x, y := 0.1, 0.2
+	fmt.Println("euros    :", x+y, x+y == 0.3)
+	cents := 10 + 20
+	fmt.Printf("centimes : %d,%02d €\n", cents/100, cents%100)
+
+	// Non signé : sous 0, on repart du maximum.
+	var n uint8 = 0
+	n--
+	fmt.Println("0 - 1    :", n)
+
+	// Complexes : rares, mais prédéclarés.
+	z := complex(3, 4)
+	fmt.Println("complexe :", z, real(z), imag(z))
+}
+```
+
+Sortie :
+
+```
+int8   : -128 127
+uint8  : 0 255
+int64  : -9223372036854775808 9223372036854775807
+int    : 64 bits sur cette machine
+uint8 uint8 int32 : 65 65 233
+true false
+euros    : 0.30000000000000004 false
+centimes : 0,30 €
+0 - 1    : 255
+complexe : (3+4i) 3 4
+```
 
 ### Pas de conversion implicite. Jamais.
 
@@ -200,6 +409,53 @@ entière, donc Go refuse plutôt que de deviner. Sur une variable, il tronque.
 C'est l'un des rares endroits où Go laisse passer une erreur — dès que la valeur transite
 par une variable, la vérification vous incombe.
 
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+func main() {
+	// Types différents : conversion obligatoire
+	i := 3
+	// var f float64 = i // ERREUR : cannot use i (variable of type int) as float64 value in variable declaration
+	f := float64(i)
+	var big int64 = 10
+	// fmt.Println(big + i) // ERREUR : invalid operation: big + i (mismatched types int64 and int)
+	fmt.Println(f, big+int64(i))
+
+	// Constantes : le compilateur vérifie
+	// fmt.Println(int8(300)) // ERREUR : constant 300 overflows int8
+	// fmt.Println(int(3.99)) // ERREUR : cannot convert 3.99 (untyped float constant) to type int
+	// fmt.Println(int8(127) + 1) // ERREUR : int8(127) + 1 (constant 128 of type int8) overflows int8
+	fmt.Println(int(4.0)) // exact : accepté
+
+	// Variables : tout passe, en silence
+	n, x := 300, 3.99
+	var a int8 = 127
+	fmt.Println(int8(n)) // 300 = 256 + 44 : seuls les 8 bits de poids faible restent
+	fmt.Println(int(x), int(-x))
+	fmt.Println(a + 1)
+
+	// La vérification, à écrire soi-même
+	if n < -128 || n > 127 {
+		fmt.Println(n, "ne tient pas dans un int8")
+	}
+}
+```
+
+Sortie :
+
+```
+3 13
+4
+44
+3 -3
+-128
+300 ne tient pas dans un int8
+```
+
 ### Constantes, et la subtilité des constantes non typées
 
 ```go
@@ -236,6 +492,60 @@ fmt.Println(Huge)            // ERREUR : constant overflows int
 
 C'est la raison pour laquelle `math.MaxInt64` ou `time.Second` s'utilisent si naturellement.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"math"
+	"time"
+)
+
+const Pi = 3.14159        // non typée
+const MaxUsers int = 1000 // typée
+
+const (
+	Prefix  = "app_"
+	Version = "1.0"
+)
+
+// const start = time.Now() // ERREUR : time.Now() (value of struct type time.Time) is not constant
+
+func main() {
+	fmt.Println(Pi, MaxUsers, Prefix+Version)
+
+	// Non typée : elle prend le type du contexte
+	const n = 100
+	var a int = n
+	var b float64 = n
+	var c int8 = n
+	fmt.Printf("%T %T %T\n", a, b, c)
+
+	// Typée : elle ne s'adapte plus
+	// var d float64 = MaxUsers // ERREUR : cannot use MaxUsers (constant 1000 of type int) as float64 value in variable declaration
+
+	// Précision arbitraire à la compilation
+	const Huge = 1 << 100
+	const Small = Huge >> 98
+	fmt.Println(Small)
+	// fmt.Println(Huge) // ERREUR : cannot use Huge (untyped int constant 1267650600228229401496703205376) as int value in argument to fmt.Println (overflows)
+
+	// Pourquoi la bibliothèque standard en profite
+	fmt.Println(math.MaxInt64, 2*time.Second) // 2, non typée, devient un time.Duration
+}
+```
+
+Sortie :
+
+```
+3.14159 1000 app_1.0
+int float64 int8
+4
+9223372036854775807 2s
+```
+
 ### `iota` : les énumérations du pauvre
 
 Go n'a pas d'`enum`. `iota` est un compteur remis à 0 à chaque bloc `const` et incrémenté
@@ -262,6 +572,67 @@ const (
 Limite importante : `Weekday(42)` est parfaitement valide pour le compilateur. Un type
 `iota` ne garantit **pas** que la valeur fait partie de l'énumération — il faudra valider
 soi-même. On y reviendra au niveau 2.
+
+Deux détails : `iota` compte les **lignes de spécification** du bloc (les lignes vides et les
+commentaires ne comptent pas), et sa valeur est la même pour toutes les constantes d'une même ligne.
+
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+type Weekday int
+
+const (
+	Sunday Weekday = iota
+	Monday
+	Tuesday
+)
+
+const (
+	_  = iota             // 0, ignoré
+	KB = 1 << (10 * iota) // iota vaut 1
+	MB
+	GB
+)
+
+// Nouveau bloc : iota repart de 0. Deux constantes par ligne partagent la même valeur d'iota.
+const (
+	A, B = iota, iota * 10 // 0, 0
+	C, D                   // 1, 10
+	E, F                   // 2, 20
+)
+
+func isValid(d Weekday) bool { return d >= Sunday && d <= Tuesday }
+
+func main() {
+	fmt.Println(Sunday, Monday, Tuesday)
+	fmt.Println(KB, MB, GB)
+	fmt.Println(A, B, C, D, E, F)
+
+	// iota ne valide rien
+	d := Weekday(42)
+	fmt.Println(d, isValid(Monday), isValid(d))
+
+	// Mais le type distinct protège des mélanges
+	n := 1
+	// d = n // ERREUR : cannot use n (variable of type int) as Weekday value in assignment
+	d = Weekday(n)
+	fmt.Println(d == Monday)
+}
+```
+
+Sortie :
+
+```
+0 1 2
+1024 1048576 1073741824
+0 0 1 10 2 20
+42 true false
+true
+```
 
 ## Exemple
 
@@ -345,6 +716,52 @@ il signale `%d` sur une `string`. Un programme peut compiler, s'exécuter, ne pa
 paniquer — et être faux à chaque ligne. **`go vet` fait partie du cycle de
 développement, pas des finitions.**
 
+`go vet` refuserait les lignes fautives de ce programme : c'est justement son rôle. On passe donc ici
+par une variable de format, que `vet` ne peut pas analyser, pour voir ce que `fmt` écrit.
+
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+func main() {
+	quoted := "%q" // dans une variable : go vet ne peut plus vérifier le format
+	fmt.Printf(quoted+"\n", "texte")
+	fmt.Printf(quoted+"\n", 65)
+	fmt.Printf(quoted+"\n", [3]int{})
+	fmt.Printf(quoted+"\n", []string{"a", "b c"})
+	fmt.Printf(quoted+"\n", []byte("texte"))
+
+	// Aucune règle : fmt écrit le diagnostic dans la sortie, sans paniquer.
+	fmt.Printf(quoted+"\n", 1.5)
+	fmt.Printf(quoted+"\n", true)
+	number := "%d"
+	fmt.Printf(number+"\n", "texte")
+
+	// Mauvais nombre d'arguments
+	fmt.Printf(number+" "+number+"\n", 1)
+	fmt.Printf(number+"\n", 1, 2)
+}
+```
+
+Sortie :
+
+```
+"texte"
+'A'
+['\x00' '\x00' '\x00']
+["a" "b c"]
+"texte"
+%!q(float64=1.5)
+%!q(bool=true)
+%!d(string=texte)
+1 %!d(MISSING)
+1
+%!(EXTRA int=2)
+```
+
 ## Erreurs fréquentes
 
 1. **`:=` hors d'une fonction** → `syntax error: non-declaration statement outside function body`. Au niveau du package, `var` est obligatoire.
@@ -356,7 +773,7 @@ développement, pas des finitions.**
        _ = err
    }
    ```
-   C'est le *shadowing*. `go vet` ne le voit pas toujours ; `golangci-lint` avec `shadow` si.
+   C'est le *shadowing*. `go vet` seul ne le voit pas ; l'analyseur `shadow` de `golangci-lint` (sous `govet`, à activer), si.
 3. **Division entière involontaire** : `1/2` vaut `0`. Convertir *avant* de diviser.
 4. **Comparer des flottants avec `==`** : avec des variables, `a+b == 0.3` est faux pour `a = 0.1` et `b = 0.2`. Comparer à une tolérance près. (Écrit en constantes, `0.1+0.2 == 0.3` est vrai : le compilateur calcule exactement.)
 5. **Dépassement silencieux** : pour une variable `n` valant 200, `int8(n)` vaut `-56`, sans aucune alerte.
@@ -364,6 +781,75 @@ développement, pas des finitions.**
 7. **Utiliser `uint` pour « un nombre positif ».** Source de boucles infinies. `int` avec une validation est préférable.
 8. **Écrire dans une map nil** → `panic: assignment to entry in nil map`. La lire est pourtant licite. Toute map doit passer par `make` (ou un littéral) avant la première écriture — y compris quand elle est un champ de struct.
 9. **Croire qu'une slice n'est pas nil parce que `%v` affiche `[]`.** L'affichage montre le contenu, pas l'identité de la valeur. Tester avec `== nil`.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"math"
+)
+
+func load() (int, error) { return 1, nil }
+
+func fail() error { return fmt.Errorf("échec") }
+
+func main() {
+	// 2. Le masquage : err du bloc n'est pas err de l'extérieur
+	_, err := load()
+	if true {
+		err := fail() // := crée une NOUVELLE variable
+		fmt.Println("dans le bloc :", err)
+	}
+	fmt.Println("après        :", err) // inchangée
+	if true {
+		err = fail() // = réaffecte celle de l'extérieur
+	}
+	fmt.Println("corrigé      :", err)
+
+	// 3. Convertir avant de diviser
+	done, total := 1, 2
+	fmt.Println(done/total, float64(done)/float64(total))
+
+	// 4. Comparer des flottants à une tolérance près
+	a, b := 0.1, 0.2
+	fmt.Println(a+b == 0.3, math.Abs(a+b-0.3) < 1e-9)
+
+	// 5. Dépassement silencieux
+	n := 200
+	fmt.Println(int8(n))
+
+	// 6. Une chaîne n'est jamais nil
+	var s string
+	fmt.Println(s == "")
+	// fmt.Println(s == nil) // ERREUR : invalid operation: s == nil (mismatched types string and untyped nil)
+
+	// 8. Écrire dans une map : make d'abord
+	m := make(map[string]int)
+	m["x"] = 1
+	fmt.Println(m)
+
+	// 9. L'affichage ne dit pas si une slice est nil
+	var empty []int
+	fmt.Println(empty, empty == nil)
+}
+```
+
+Sortie :
+
+```
+dans le bloc : échec
+après        : <nil>
+corrigé      : échec
+0 0.5
+false true
+-56
+true
+map[x:1]
+[] true
+```
 
 ## Bonnes pratiques Go
 
@@ -376,6 +862,73 @@ développement, pas des finitions.**
 - Un type d'énumération mérite une représentation textuelle ; au niveau 2, ce sera une
   méthode `String()`, que l'outil `stringer` sait générer.
 - `_` (le « trou noir ») pour ignorer explicitement une valeur : `_, err := f()`.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strconv"
+)
+
+// Un bloc const unique pour des valeurs liées ; un type pour l'énumération.
+type Level int
+
+const (
+	Low Level = iota
+	Medium
+	High
+)
+
+// Non typées : utilisables avec n'importe quel type numérique.
+const (
+	maxRetries = 3
+	threshold  = 0.5
+)
+
+// Counter est utilisable dès sa déclaration : sa zéro-valeur est « rien de compté ».
+type Counter struct {
+	hits, misses int
+}
+
+// levelName donne une représentation textuelle à l'énumération, valeurs inconnues comprises.
+func levelName(l Level) string {
+	switch l {
+	case Low:
+		return "bas"
+	case Medium:
+		return "moyen"
+	case High:
+		return "haut"
+	default:
+		return fmt.Sprintf("Level(%d)", int(l))
+	}
+}
+
+func main() {
+	var c Counter // aucun constructeur
+	c.hits++
+	fmt.Printf("%+v\n", c)
+
+	fmt.Println(levelName(High), levelName(Level(9)))
+	fmt.Println(maxRetries*2, maxRetries*threshold)
+
+	// _ ignore explicitement la valeur : seule l'erreur nous intéresse.
+	_, err := strconv.Atoi("12a")
+	fmt.Println(err)
+}
+```
+
+Sortie :
+
+```
+{hits:1 misses:0}
+haut Level(9)
+6 1.5
+strconv.Atoi: parsing "12a": invalid syntax
+```
 
 ## Ce que je dois retenir
 
