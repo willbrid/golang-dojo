@@ -54,9 +54,16 @@ channel global oublié reste un problème… que seuls `NumGoroutine` et le prof
 
 ## E5 — Livelock
 
-Sans attente, sur plusieurs cœurs, les deux goroutines peuvent échouer en cadence des centaines, voire
-des milliers de fois par succès, en consommant du CPU. Avec une attente aléatoire, elles se
-désynchronisent : le nombre de tentatives par succès tombe à un ou deux. C'est le même principe que le
+Tout dépend du temps passé entre la prise du premier verrou et le `TryLock` du second. Mesuré :
+
+| Travail entre les deux prises | Sans attente | Avec attente aléatoire |
+|---|---|---|
+| aucun | 1,05 à 5,6 essais par succès | 1,00 |
+| 20 µs | **1 160 à 1 900** essais par succès | 1,02 |
+
+Sans travail intermédiaire, les deux goroutines se croisent rarement, et le défaut passe inaperçu. Avec
+20 µs, chacune tient presque toujours le verrou que l'autre demande : 400 succès prennent 5 à 8 secondes
+de CPU, contre 10 ms avec l'attente aléatoire, qui les désynchronise. C'est le même principe que le
 *backoff* avec *jitter* des clients réseau (niveau 10) : l'aléa casse la symétrie.
 
 ## Exercice intermédiaire — Chasse aux bugs
@@ -82,9 +89,9 @@ func (n *Notifier) Broadcast(msg string) (dropped int) {
 
 	for _, ch := range targets {
 		select {
-		case ch <- msg:            // channels créés avec une capacité (par ex. 16) dans Subscribe
+		case ch <- msg: // channels créés avec une capacité (par ex. 16) dans Subscribe
 		default:
-			dropped++              // abonné trop lent : on ne bloque personne
+			dropped++ // abonné trop lent : on ne bloque personne
 		}
 	}
 	n.sentCount.Add(1)
@@ -121,6 +128,9 @@ le plus instructif des cinq : il ne se voit qu'en corrigeant les autres.
    }
    ```
 
+   L'ordre compte : c'est `WriteTo` qui lance la recherche des fuites. Appelé avant, `p.Count()` rend le
+   résultat de la recherche précédente (0 au premier appel, même avec une fuite : mesuré).
+
    Avantages : aucun faux positif (seules les fuites prouvées sont signalées), et la pile exacte de
    chaque fuite. Limite : il ne voit pas une goroutine bloquée sur un objet encore atteignable (E4).
 3. **`synctest`** est préférable quand le code utilise le temps (il le virtualise) et qu'on peut
@@ -132,8 +142,9 @@ le plus instructif des cinq : il ne se voit qu'en corrigeant les autres.
 
 1. Deux accès concurrents à la même variable, dont au moins une écriture, non ordonnés par une
    synchronisation.
-2. Le modèle mémoire ne garantit rien en présence de race : compilateur et processeur peuvent
-   réordonner les accès, le résultat n'est pas défini.
+2. Rien n'ordonne les accès : on ne sait pas quelle écriture une lecture verra. Le modèle mémoire de Go
+   garantit seulement qu'un mot machine lu a réellement été écrit ; pour une valeur de plusieurs mots
+   (interface, slice, string, map), le mélange peut corrompre la mémoire.
 3. Il ne trouve que les races exécutées pendant l'observation, ralentit et alourdit le programme, et
    ignore les erreurs de logique.
 4. Quand toutes les goroutines sont bloquées ; pas quand d'autres goroutines vivent encore.

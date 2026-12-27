@@ -41,7 +41,7 @@ func WithContext(ctx context.Context) (*SafeGroup, context.Context) {
 }
 
 func (s *SafeGroup) Go(f func() error) {
-	s.g.Go(func() error { return safe(f) })   // la panique devient l'erreur de la tâche
+	s.g.Go(func() error { return safe(f) }) // la panique devient l'erreur de la tâche
 }
 
 func (s *SafeGroup) Wait() error { return s.g.Wait() }
@@ -60,7 +60,8 @@ surtout quand la profondeur dépend d'une entrée externe (un JSON imbriqué mal
 
 ## E5 — Le superviseur emballé
 
-Sans plafond ni attente : des **centaines de milliers** de redémarrages par seconde, un cœur à 100 %,
+Sans plafond ni attente : mesuré, environ **170 000** redémarrages par seconde si le worker panique (la
+capture de la pile domine), et une quinzaine de **millions** s'il rend simplement une erreur ; un cœur à 100 %,
 et si le worker journalise son erreur, des gigaoctets de journaux en quelques minutes. Avec l'attente
 doublée mais sans plafond : 1 ms, 2 ms, 4 ms… au bout de 30 essais, l'attente dépasse **12 jours** —
 le worker est en pratique abandonné sans que personne le sache. Il faut donc **plafonner l'attente**
@@ -70,10 +71,10 @@ le worker est en pratique abandonné sans que personne le sache. Il faut donc **
 
 ```go
 type Pool struct {
-	panics  atomic.Int64
-	window  []bool        // les 100 dernières tâches : a-t-elle paniqué ? (accès sous mu)
-	mu      sync.Mutex
-	cancel  context.CancelCauseFunc
+	panics atomic.Int64
+	window []bool // les 100 dernières tâches : a-t-elle paniqué ? (accès sous mu)
+	mu     sync.Mutex
+	cancel context.CancelCauseFunc
 }
 
 var ErrTooManyPanics = errors.New("trop de paniques : bug probable")
@@ -99,7 +100,7 @@ func (p *Pool) runTask(t Task) Result {
 	full := len(p.window) == 100
 	p.mu.Unlock()
 	if full && n > 5 {
-		p.cancel(ErrTooManyPanics)    // les workers voient ctx.Done() et s'arrêtent
+		p.cancel(ErrTooManyPanics) // les workers voient ctx.Done() et s'arrêtent
 	}
 	return Result{ID: t.ID, Err: err}
 }

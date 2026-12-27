@@ -8,9 +8,9 @@
 
 | File | Refusées | Latence médiane | Latence max |
 |---|---|---|---|
-| 0 (non bufferisée) | 88 | 3 ms | 3 ms |
+| 0 (non bufferisée) | 86–89 | 3 ms | 3 ms |
 | 1 | 66 | 4 ms | 5 ms |
-| 4 | 63 | 8 ms | 9 ms |
+| 4 | 62–63 | 8 ms | 9 ms |
 | 10 | 57 | 17 ms | 18 ms |
 | 50 | 16–17 | 48–49 ms | 78 ms |
 | 100 | 0 | 53 ms | 102 ms |
@@ -42,7 +42,8 @@ Mesuré avec la file de 4 et des arrivées **régulières** :
 
 Avec des arrivées parfaitement régulières, 3 workers suffisent : chaque tâche trouve un worker libre
 à son arrivée. Avec des arrivées **irrégulières** (intervalle uniforme dans [0, 2 ms], même moyenne),
-3 workers, file de 4 :
+3 workers, file de 4 (une graine donnée ; d'autres graines donnent 3 à 4 refus sur 200, 62 à 70 sur
+2 000) :
 
 | Tâches | Refusées | Médiane | Max |
 |---|---|---|---|
@@ -56,9 +57,16 @@ En pratique, on dimensionne pour une occupation de 60 à 80 %, pas 100 %.
 
 ## E4 — Attente bornée
 
-Avec `SubmitWait` et 5 ms d'attente : moins de refus qu'avec `Submit` (une place se libère souvent
-dans les 5 ms), latence des acceptées un peu plus élevée, et surtout **le producteur ralentit** — il
-reste bloqué jusqu'à 5 ms par soumission, donc les arrivées suivantes sont **retardées**. C'est la
+Mesuré avec la file de 4, 200 arrivées :
+
+| | Refusées | Médiane | Max | Temps total |
+|---|---|---|---|---|
+| `Submit` | 63 | 8 ms | 9 ms | 207 ms |
+| `SubmitWait`, 5 ms | **0** | 9 ms | 10 ms | 301 ms |
+
+Aucun refus : avec 2 workers et des tâches de 3 ms, une place se libère en moins de 5 ms à coup sûr. La
+latence des acceptées bouge à peine, mais **le producteur ralentit** : il attend sa place, donc les
+arrivées suivantes sont **retardées**, et l'ensemble dure moitié plus longtemps. C'est la
 contre-pression au sens propre : la surcharge remonte vers l'amont sous forme de lenteur, au lieu de
 s'accumuler dans la file. Si l'amont est un client HTTP, c'est sa latence qui augmente, ce qui est
 souvent préférable à une erreur — jusqu'à son propre délai.
@@ -76,9 +84,12 @@ for t := range q.tasks {
 }
 ```
 
-Avec la file de 1 000 et un abandon client à 10 ms, toutes les tâches qui attendent plus de 10 ms
-sont sautées : dans la simulation du cours, cela concerne la grande majorité des tâches (médiane
-53 ms). Le service retrouve presque immédiatement sa capacité pour les clients **encore présents**.
+Mesuré avec la file de 1 000 et un abandon client à 10 ms : **60 tâches sautées sur 200**, 140 traitées
+(660 sur 2 000 à plus long terme, soit un tiers : exactement l'excédent, puisque la capacité est de deux
+tiers du débit d'arrivée). On pourrait en attendre bien plus, la médiane d'attente étant de 53 ms sans
+cette règle. Mais sauter une tâche ne coûte rien : la file se vide aussitôt de ses tâches périmées, et
+l'attente reste autour de 10 ms. On évite 60 × 3 ms = 180 ms de travail inutile, et chaque tâche
+commencée l'est pour un client **encore présent**.
 C'est la mesure la plus rentable contre l'effondrement : ne jamais faire un travail dont personne
 n'attend le résultat.
 
@@ -88,13 +99,13 @@ Le cœur du worker :
 
 ```go
 for {
-	select {                        // 1. priorité : une tâche high si elle est là
+	select { // 1. priorité : une tâche high si elle est là
 	case t := <-q.high:
 		q.run(t)
 		continue
 	default:
 	}
-	select {                        // 2. sinon, la première disponible
+	select { // 2. sinon, la première disponible
 	case t := <-q.high:
 		q.run(t)
 	case t := <-q.low:
@@ -119,10 +130,10 @@ for {
 ## Défi — Limiter la concurrence plutôt que la file
 
 1. Avec `SetLimit(2)` et `TryGo`, il n'y a **plus de file** : une tâche est lancée immédiatement si
-   moins de 2 tournent, refusée sinon. C'est le cas « file de 0 » du tableau d'E1 : 88 refus, latence
+   moins de 2 tournent, refusée sinon. C'est le cas « file de 0 » du tableau d'E1 : 86 à 89 refus, latence
    minimale (3 ms). La « file » est réduite aux tâches en cours.
-2. Concurrence limitée : meilleure latence, plus de refus. File courte : quelques refus de moins,
-   latence un peu plus haute. Les deux bornent la latence ; la file absorbe en plus de petites rafales.
+2. Concurrence limitée : meilleure latence (3 ms), plus de refus (près de 90). File de 4 : environ 25
+   refus de moins, latence jusqu'à 9 ms. Les deux bornent la latence ; la file absorbe en plus de petites rafales.
 3. Pour un serveur HTTP aux durées très variables (1 ms à 2 s), limiter la **concurrence** est souvent
    plus robuste : une file de taille fixe peut contenir 4 requêtes de 2 s (8 s d'attente) ou 4 de 1 ms
    — la taille ne dit rien de la latence. En pratique : limite de concurrence + petite file + rejet des

@@ -8,8 +8,10 @@
 the cancel function returned by context.WithTimeout should be called, not discarded, to avoid a context leak
 ```
 
-Si la fonction rend le contexte sans rendre `cancel`, l'analyseur le signale aussi : la fonction
-`cancel` n'est appelée sur aucun chemin. Quand un contexte doit vivre plus longtemps que la fonction
+Si la fonction rend le contexte en ignorant `cancel` par `_`, le message est le même. Si `cancel` a un
+nom mais ne sert jamais, le programme ne compile pas (`declared and not used: cancel`). S'il ne sert que
+sur certains chemins (`if b { cancel() }`), `vet` le voit aussi : `the cancel function is not used on all
+paths (possible context leak)`. Mais `_ = cancel` suffit à le faire taire, sans rien réparer. Quand un contexte doit vivre plus longtemps que la fonction
 qui le crée, elle rend **le contexte et `cancel`** (comme les fonctions `With…` elles-mêmes), et
 c'est l'**appelant** qui devient responsable du `defer cancel()`.
 
@@ -22,15 +24,16 @@ func fetch(ctx context.Context, d time.Duration, v string) <-chan string {
 		select {
 		case <-time.After(d):
 			ch <- v
-		case <-ctx.Done():          // annulé : on s'arrête sans rien envoyer
+		case <-ctx.Done(): // annulé : on s'arrête sans rien envoyer
 		}
 	}()
 	return ch
 }
 
-func withTimeout(ctx context.Context, res <-chan string, limit time.Duration) (string, error) {
+func withTimeout(ctx context.Context, limit time.Duration, start func(context.Context) <-chan string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, limit)
-	defer cancel()                   // ← annule fetch dès qu'on cesse d'attendre
+	defer cancel()    // ← annule fetch dès qu'on cesse d'attendre
+	res := start(ctx) // fetch reçoit le contexte dérivé, celui qu'on annule
 	select {
 	case v := <-res:
 		return v, nil
@@ -40,9 +43,17 @@ func withTimeout(ctx context.Context, res <-chan string, limit time.Duration) (s
 }
 ```
 
-Pour que l'annulation atteigne `fetch`, les deux doivent partager le contexte : l'appelant crée
-`ctx`, le passe à `fetch` **et** à `withTimeout`… ou, plus simplement, `withTimeout` ne reçoit pas un
-channel mais la fonction à exécuter, et lui passe son propre contexte dérivé. Une fois `fetch`
+L'appel devient :
+
+```go
+v, err := withTimeout(ctx, 100*time.Millisecond, func(ctx context.Context) <-chan string {
+	return fetch(ctx, time.Hour, "x")
+})
+```
+
+La signature a changé pour une raison : si `withTimeout` recevait encore un channel déjà créé, `fetch`
+tournerait avec le contexte de l'**appelant**, et le `cancel` de `withTimeout`, qui n'annule que son
+propre contexte dérivé, ne l'atteindrait jamais. Une fois `fetch`
 annulée au `return` de `withTimeout`, le `time.Sleep(time.Hour)` du test `synctest` devient
 **inutile** : plus aucune goroutine ne reste bloquée. Le test qui exigeait une rustine passe
 désormais sans elle — c'était le signe que le code avait un défaut.
@@ -66,10 +77,12 @@ func countPrimes(ctx context.Context, lo, hi int) (int, error) {
 }
 ```
 
-Le délai de réaction est le temps de traiter 10 000 nombres — de l'ordre de la milliseconde. Tester
-à **chaque** nombre fonctionne aussi, mais `ctx.Err()` prend un verrou interne : sur une boucle très
-courte, le surcoût devient mesurable (à vérifier par benchmark). Le bon intervalle équilibre réactivité
-et coût — quelques millisecondes de réaction suffisent presque toujours.
+Le délai de réaction est au plus le temps de traiter 10 000 nombres : mesuré, 8 à 10 ms autour de
+1 000 000 avec une division successive jusqu'à la racine. Tester à **chaque** nombre fonctionne aussi, et
+le surcoût ne se voit pas ici : `ctx.Err()` sur un `WithCancel` coûte environ 3 ns (une lecture atomique),
+contre presque 1 µs par nombre testé. Il ne deviendrait sensible que dans une boucle dont le corps dure
+lui-même quelques nanosecondes. Le bon intervalle équilibre réactivité et coût : quelques millisecondes
+de réaction suffisent presque toujours.
 
 ## E4 — La chaîne coupée
 
@@ -79,7 +92,7 @@ s'est déconnecté ou si le délai global est dépassé. Correction : `loadUser(
 ```go
 func TestHandleRespectsCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()                                   // déjà annulé
+	cancel() // déjà annulé
 	err := Handle(ctx, "42")
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Handle(ctx annulé) = %v, attendu context.Canceled", err)
@@ -130,13 +143,13 @@ func Search(ctx context.Context, query string) ([]Result, error) {
 		wg.Go(func() {
 			r, err := src(ctx, query)
 			if err != nil {
-				cancelCause(err)        // annule les autres, la première erreur devient la cause
+				cancelCause(err) // annule les autres, la première erreur devient la cause
 				return
 			}
 			results[i] = r
 		})
 	}
-	wg.Wait()                           // AUCUNE goroutine ne survit au retour
+	wg.Wait() // AUCUNE goroutine ne survit au retour
 
 	if err := context.Cause(ctx); err != nil {
 		return nil, fmt.Errorf("recherche %q : %w", query, err)
@@ -166,10 +179,10 @@ type timeoutCtx struct {
 	done   chan struct{}
 	once   sync.Once
 	mu     sync.Mutex
-	err    error           // protégé par mu
+	err    error // protégé par mu
 	dl     time.Time
 	timer  *time.Timer
-	stop   func() bool     // désinscription d'AfterFunc
+	stop   func() bool // désinscription d'AfterFunc
 }
 
 func MyWithTimeout(parent context.Context, d time.Duration) (context.Context, context.CancelFunc) {

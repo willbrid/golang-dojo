@@ -7,8 +7,8 @@
 | Version | Total | `-race` | Ordre de grandeur |
 |---|---|---|---|
 | sans protection | faux, variable | race signalée | le plus rapide… et faux |
-| `Mutex` | 100 000 | silencieux | ~20–80 ns par incrément selon la contention |
-| goroutine + channel | 100 000 | silencieux | ~100–300 ns par incrément (un rendez-vous chacun) |
+| `Mutex` | 100 000 | silencieux | ~50 ns par incrément sous contention |
+| goroutine + channel | 100 000 | silencieux | ~230 ns par incrément (un rendez-vous chacun) |
 
 Pour un simple compteur, le `Mutex` est **plus simple et plus rapide** que le channel ; `atomic`
 (leçon 7) le sera encore plus. La goroutine propriétaire se justifie quand l'état et ses règles sont
@@ -26,10 +26,10 @@ func (a *Account) Deposit(n int) {
 // depositLocked suppose a.mu déjà pris.
 func (a *Account) depositLocked(n int) { a.balance += n }
 
-func (a *Account) Refund(n int) {      // une méthode qui réutilise Deposit sous verrou
+func (a *Account) Refund(n int) { // une méthode qui réutilise Deposit sous verrou
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.depositLocked(n)                  // et non a.Deposit(n) : interblocage
+	a.depositLocked(n) // et non a.Deposit(n) : interblocage
 }
 ```
 
@@ -77,11 +77,18 @@ Exactement 50 succès. Règle : une décision et l'action qui en dépend vivent 
 
 ## E5 — Mesurer `RWMutex`
 
-Le gain de `RWMutex` fond très vite avec les écritures : chaque `Lock` attend que **tous** les
-lecteurs sortent et bloque tous les nouveaux. Ordre de grandeur courant : net avantage à 100 % de
-lectures, gain faible ou nul vers 90/10, `Mutex` égal ou meilleur à 50/50. Les chiffres dépendent de
-la machine et de la durée des sections critiques — le but est d'avoir **mesuré** la tienne avant de
-choisir.
+Tout dépend de la **durée de la section critique**. Mesuré sur la machine de rédaction, avec
+`b.RunParallel` (médiane de 4 mesures, par opération) :
+
+| Écritures | Section courte (1 clé) : `Mutex` / `RWMutex` | Section longue (50 clés) : `Mutex` / `RWMutex` |
+|---|---|---|
+| 0 % | 73 ns / **31 ns** | 566 ns / **131 ns** |
+| 10 % | 113 ns / **85 ns** | **531 ns** / 571 ns |
+| 50 % | 72 ns / **49 ns** | **570 ns** / 655 ns |
+
+Avec une section longue, le gain est net sans écriture, nul dès 10 %, négatif à 50 % : chaque `Lock` attend
+que **tous** les lecteurs sortent et bloque les nouveaux. Avec une section minuscule, le résultat est
+différent, et propre à cette machine. C'est la leçon de l'exercice : ne pas deviner, **mesurer** son propre cas.
 
 ## Exercice intermédiaire — Un cache avec expiration
 
@@ -106,7 +113,7 @@ func (c *TTLCache[K, V]) Get(k K) (V, bool) {
 	c.mu.RLock()
 	e, ok := c.data[k]
 	c.mu.RUnlock()
-	if !ok || !c.now().Before(e.expires) {   // expirée = absente, même avant Purge
+	if !ok || !c.now().Before(e.expires) { // expirée = absente, même avant Purge
 		var zero V
 		return zero, false
 	}
@@ -117,6 +124,13 @@ func (c *TTLCache[K, V]) Set(k K, v V) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.data[k] = entry[V]{v: v, expires: c.now().Add(c.ttl)}
+}
+
+// Len compte les entrées présentes, expirées mais pas encore purgées comprises.
+func (c *TTLCache[K, V]) Len() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.data)
 }
 
 // Purge en deux temps : repérer sous RLock (les lecteurs continuent),
@@ -136,7 +150,7 @@ func (c *TTLCache[K, V]) Purge() int {
 	defer c.mu.Unlock()
 	n := 0
 	for _, k := range expired {
-		if e, ok := c.data[k]; ok && !now.Before(e.expires) {   // revérification
+		if e, ok := c.data[k]; ok && !now.Before(e.expires) { // revérification
 			delete(c.data, k)
 			n++
 		}

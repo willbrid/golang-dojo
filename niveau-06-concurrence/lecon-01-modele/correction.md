@@ -91,7 +91,7 @@ type result struct {
 	err   error
 }
 
-results := make([]result, len(files))     // une case par fichier
+results := make([]result, len(files)) // une case par fichier
 var wg sync.WaitGroup
 for i, path := range files {
 	wg.Go(func() {
@@ -102,7 +102,7 @@ wg.Wait()
 
 var total Stats
 code := 0
-for i, r := range results {               // ordre des arguments, pas d'arrivée
+for i, r := range results { // ordre des arguments, pas d'arrivée
 	if r.err != nil {
 		fmt.Fprintf(stderr, "%s : %v\n", files[i], r.err)
 		code = 1
@@ -117,7 +117,8 @@ for i, r := range results {               // ordre des arguments, pas d'arrivée
 - **Calcul ou disque ?** Lancer deux fois de suite : la seconde fois, les fichiers sont dans le
   cache du système, et si le gain augmente nettement, c'est que la première exécution était limitée
   par le disque. `time` (commande shell) aide aussi : si `user` est bien supérieur à `real`, plusieurs
-  cœurs calculaient ; s'il est proche, le programme attendait.
+  cœurs calculaient ; s'ils sont proches, un seul cœur calculait ; si `user` est bien inférieur à `real`,
+  le programme attendait.
 - **10 000 fichiers** : 10 000 fichiers ouverts en même temps dépassent souvent la limite de
   descripteurs (`too many open files`, `ulimit -n` vaut souvent 1 024). Il faut **borner** le nombre
   de goroutines actives : un *worker pool* ou un sémaphore (leçon 9).
@@ -128,10 +129,20 @@ for i, r := range results {               // ordre des arguments, pas d'arrivée
    nombre `x` coûte jusqu'à √x divisions, et ses nombres sont les plus grands. Les premières
    tranches finissent bien avant, et leurs cœurs restent **inactifs** pendant que la dernière
    termine.
-2. Découpage **entrelacé** : la goroutine `k` traite tous les `x` tels que `x % parts == k` (ou des
-   blocs de 1 000 nombres distribués en tourniquet). Chaque goroutine reçoit alors un mélange de
-   petits et de grands nombres.
-3. On approche du ×5,5 avec 8 goroutines seulement.
+2. Découpage **entrelacé par blocs** : des blocs de 1 000 nombres distribués en tourniquet ; la goroutine
+   `k` traite les blocs `k`, `k+8`, `k+16`… Chaque goroutine reçoit alors un mélange de petits et de grands
+   nombres. **Attention au faux ami** : donner à la goroutine `k` tous les `x` tels que `x % 8 == k` est pire
+   que le découpage d'origine. Avec 8 parts, les goroutines d'indice pair ne reçoivent que des nombres pairs,
+   éliminés dès la première division ; tout le travail retombe sur les quatre autres.
+3. Mesuré avec 8 goroutines (durée totale, puis de la goroutine la plus rapide à la plus lente) :
+
+   | Découpage | Total | Goroutines |
+   |---|---|---|
+   | contigu | 605 ms | 229 à 605 ms |
+   | `x % 8 == k` | 663 ms | **3** à 663 ms |
+   | blocs de 1 000 | **490 ms** | 446 à 489 ms |
+
+   Le découpage par blocs fait au moins aussi bien que les 64 goroutines du cours.
 4. Beaucoup de petites tâches laissent l'**ordonnanceur** équilibrer (vol de travail) sans
    connaître la forme du coût ; un découpage savant suppose de connaître cette forme, et casse dès
    qu'elle change. Le coût d'une goroutine étant minuscule, la solution simple est généralement la

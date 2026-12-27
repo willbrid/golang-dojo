@@ -13,7 +13,9 @@ les architectures 32 bits.
 
 ## E2 — Le plafond
 
-Avec `Load` puis `Add`, on obtient **plus de 100** succès (101, 104…). `-race` ne dit **rien** :
+Avec `Load` puis `Add`, certains essais donnent **plus de 100** succès (101, 102) : 39 essais sur 300,
+mesuré sur 8 cœurs logiques. Les autres donnent exactement 100, d'où la consigne de répéter : un seul
+essai réussi ne prouve rien. `-race` ne dit **rien** :
 chaque accès est atomique, il n'y a pas de data race au sens du détecteur. C'est une erreur de
 logique, comme le « vérifier puis agir » de la leçon 6.
 
@@ -63,7 +65,7 @@ func (l *lazyConfig) Get() (*Config, error) {
 	}
 	cfg, err := loadFile("config.toml")
 	if err != nil {
-		return nil, err          // rien n'est mémorisé : le prochain appel réessaiera
+		return nil, err // rien n'est mémorisé : le prochain appel réessaiera
 	}
 	l.cfg, l.loaded = cfg, true
 	return cfg, nil
@@ -76,7 +78,9 @@ Le chargement se fait **sous** verrou, donc jamais deux à la fois — une excep
 ## E5 — Le pool qui fuit
 
 Sans `Reset`, le second appel rend `"Bonjour, Awa !Bonjour, Awa !"` : le buffer réutilisé contenait
-encore la première sortie. Dans un serveur, la réponse d'un utilisateur pourrait contenir une partie
+encore la première sortie. Sous `-race`, le test peut pourtant passer : le détecteur fait jeter à `Put`
+un objet sur quatre, au hasard, et un `Pool` ne garantit jamais de rendre l'objet déposé. Le lancer
+aussi sans `-race`, ou avec `-count=20`. Dans un serveur, la réponse d'un utilisateur pourrait contenir une partie
 de la réponse d'un **autre** — une fuite de données personnelles, causée par une ligne oubliée. C'est
 exactement le type de bug qu'un test de deux appels consécutifs détecte immédiatement.
 
@@ -84,10 +88,10 @@ exactement le type de bug qu'un test de deux appels consécutifs détecte imméd
 
 ```go
 type Stats struct {
-	requests  atomic.Int64
-	errors    atomic.Int64
-	sumNanos  atomic.Int64
-	maxNanos  atomic.Int64
+	requests atomic.Int64
+	errors   atomic.Int64
+	sumNanos atomic.Int64
+	maxNanos atomic.Int64
 }
 
 func (s *Stats) Observe(status int, latency time.Duration) {
@@ -127,18 +131,30 @@ func (s *Stats) Snapshot() Snapshot {
   échoue, quelqu'un a changé le maximum, on relit.
 - L'incohérence du `Snapshot` est **documentée** : c'est ce qui distingue un choix conscient d'un bug.
   Si un instantané cohérent est requis, il faut un `Mutex` autour de toutes les mises à jour.
-- Benchmark typique : la version atomique est 2 à 4 fois plus rapide que la version `Mutex` sous
-  forte contention ; mais quatre opérations atomiques sur la même ligne de cache se disputent aussi
-  (niveau 11 : *false sharing*), et l'écart se réduit quand on ajoute des champs.
+- Benchmark mesuré (8 cœurs logiques) : environ **48 ns** par `Observe` avec les atomiques, **52 ns**
+  avec un `Mutex`. L'écart est presque nul, alors que le cours mesurait un facteur 3 pour un compteur
+  seul : ici, chaque `Observe` fait plusieurs opérations atomiques sur des champs voisins, et chacune
+  se dispute la même ligne de cache (niveau 11 : *false sharing*), quand le `Mutex` ne paie qu'une fois
+  pour tout. « Sans verrou » ne veut pas dire « plus rapide » : on mesure.
 - Sous `-race`, les totaux sont exacts : chaque `Add` est atomique.
 
 ## Défi — Quand le pool ne sert à rien
 
-1. Pour un `bytes.Buffer` vide utilisé localement et jamais renvoyé, le compilateur peut le placer
-   sur la **pile** : l'allocation directe ne coûte presque rien, et le pool ajoute l'assertion de
-   type, le `Get` et le `Put` — il devient **plus lent**.
-2. Pour des buffers de 64 Kio remplis à chaque requête, le pool évite l'allocation **et** la remise à
-   zéro de 64 Kio : gain net, souvent d'un facteur 2 ou plus, et `B/op` s'effondre.
+1. Il faut que l'allocation directe ne coûte rien, donc que **tout** tienne sur la pile, y compris le
+   contenu :
+
+   ```go
+   var a [64]byte
+   b := bytes.NewBuffer(a[:0])   // le tableau et le Buffer restent sur la pile : 0 allocation
+   b.WriteString("salut")
+   ```
+
+   Mesuré : **9 ns** en direct, **21 ns** avec le pool, qui ajoute le `Get`, l'assertion de type et le
+   `Put`. Avec un simple `var b bytes.Buffer`, en revanche, le premier `WriteString` alloue 64 octets
+   sur le tas, et le pool gagne (83 ns contre 36).
+2. Pour des buffers de 64 Kio remplis à chaque requête, le pool évite l'allocation, la remise à zéro
+   de la mémoire et les agrandissements successifs. Mesuré : **34 à 43 µs** en direct (5 allocations,
+   127 Ko), **24 µs** en direct avec `Grow(65536)` (1 allocation), **2 µs** avec le pool (0 allocation).
 3. Sans la règle de taille, le 1 % de requêtes à 10 Mio laisse des buffers géants dans le pool : la
    mémoire du processus reste haute et chaque requête ordinaire qui récupère un de ces buffers garde
    10 Mio occupés pour écrire 2 Kio. Avec `if b.Cap() <= 1<<20 { pool.Put(b) }`, les géants sont

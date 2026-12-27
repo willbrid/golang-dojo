@@ -53,7 +53,7 @@ func read(r io.Reader, out chan<- string, errc chan<- error) {
 	for sc.Scan() {
 		out <- sc.Text()
 	}
-	errc <- sc.Err()       // errc de capacité 1 : jamais bloquant
+	errc <- sc.Err() // errc de capacité 1 : jamais bloquant
 }
 
 func clean(in <-chan string, out chan<- string) {
@@ -111,7 +111,7 @@ func Merge[T any](ins ...<-chan T) <-chan T {
 
 func Split[T any](in <-chan T, n int) []<-chan T {
 	outs := make([]chan T, n)
-	ros := make([]<-chan T, n)     // vues en lecture seule pour l'appelant
+	ros := make([]<-chan T, n) // vues en lecture seule pour l'appelant
 	for i := range outs {
 		outs[i] = make(chan T)
 		ros[i] = outs[i]
@@ -156,10 +156,20 @@ func Split[T any](in <-chan T, n int) []<-chan T {
 
 ## Défi — La bonne capacité
 
-Résultats qualitatifs attendus :
+Mesuré sur 10 rafales, consommateur à 0,9 ms :
 
-- Capacité 0 ou 1 : l'émetteur attend pendant chaque rafale (jusqu'à ~45 ms), mais le temps total
-  reste dicté par le consommateur.
+| Capacité | Temps total | Attente maximale d'**un** envoi | Attente cumulée |
+|---|---|---|---|
+| 0 | 1 059 ms | 2,6 ms | 555 ms |
+| 10 | 948 ms | 1,5 ms | 441 ms |
+| 50 | 567 ms | 1,4 ms | 53 ms |
+| 1 000 | 567 ms | 0 | 0 |
+
+(Sur cette machine, `time.Sleep(900 * time.Microsecond)` dure en réalité 1,1 ms : une simulation à base de
+`Sleep` est toujours un peu plus lente que prévu. C'est pourquoi il reste 53 ms d'attente avec 50.)
+
+- Capacité 0 ou 1 : chaque envoi n'attend qu'une ou deux périodes du consommateur, mais ils attendent presque
+  **tous** ; la rafale de 50 envois dure donc une cinquantaine de millisecondes, et le silence s'y ajoute.
 - Capacité **50** (la taille d'une rafale) : l'émetteur n'attend presque plus ; le consommateur
   rattrape pendant les 50 ms de silence (50 × 0,9 = 45 ms < 50 ms).
 - Capacité 1 000 : **aucun** gain supplémentaire — le buffer n'est jamais plus rempli que par une
@@ -168,7 +178,8 @@ Résultats qualitatifs attendus :
 
 À 1,1 ms par valeur, le consommateur est **plus lent** en moyenne que le producteur (1 ms) : le
 buffer se remplit inexorablement, **quelle que soit** sa taille, puis l'émetteur bloque à chaque
-envoi. Un buffer ne compense que des variations ; si le débit moyen d'entrée dépasse le débit de
+envoi. (Avec 1 000 places, il faut environ 10 000 valeurs pour le voir : une simulation trop courte donne
+l'illusion que le grand buffer a résolu le problème.) Un buffer ne compense que des variations ; si le débit moyen d'entrée dépasse le débit de
 sortie, il faut ralentir l'entrée (*backpressure*), rejeter, ou ajouter des consommateurs. C'est le
 sujet de la leçon 11.
 

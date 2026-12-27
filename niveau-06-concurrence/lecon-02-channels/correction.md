@@ -7,18 +7,18 @@
 ```go
 // (a)
 ch := make(chan int)
-ch <- 1                          // goroutine 1 [chan send]
+ch <- 1 // goroutine 1 [chan send]
 
 // (b)
 a, b := make(chan int), make(chan int)
-go func() { <-a; b <- 1 }()      // attend a
-<-b                               // main attend b : chacun attend l'autre
-                                  // goroutine 1 [chan receive] / goroutine 6 [chan receive]
+go func() { <-a; b <- 1 }() // attend a
+<-b                         // main attend b : chacun attend l'autre
+// goroutine 1 [chan receive] / goroutine 6 [chan receive]
 
 // (c)
 var ch chan int
 go func() { ch <- 1 }()
-<-ch                              // goroutine 1 [chan receive (nil chan)]
+<-ch // goroutine 1 [chan receive (nil chan)]
 ```
 
 La trace indique pour **chaque** goroutine l'opération qui la bloque, et pour un channel nil, la
@@ -66,7 +66,7 @@ func pingPong(rounds int) []string {
 ## E3 — Direction
 
 ```
-invalid operation: cannot receive from send-only channel out (variable of type chan<- int)
+invalid operation: cannot receive from send-only channel chan<- int out (variable of type chan<- int)
 ```
 
 L'erreur arrive **avant** l'exécution, avec la ligne exacte. Le même bug sans direction typée
@@ -94,8 +94,8 @@ type op struct {
 }
 
 func counterServer(ops <-chan op) {
-	counts := map[string]int{}   // n'appartient qu'à cette goroutine
-	for o := range ops {         // range sur channel : leçon 3 ; un for { o := <-ops … } marche aussi
+	counts := map[string]int{} // n'appartient qu'à cette goroutine
+	for o := range ops {       // range sur channel : leçon 3 ; un for { o := <-ops … } marche aussi
 		if o.incr {
 			counts[o.key]++
 		}
@@ -123,14 +123,14 @@ func read(r io.Reader, out chan<- line) {
 	for sc.Scan() {
 		out <- line{text: sc.Text()}
 	}
-	out <- line{eof: true}                 // sentinelle de fin
+	out <- line{eof: true} // sentinelle de fin
 }
 
 func clean(in <-chan line, out chan<- line) {
 	for {
 		l := <-in
 		if l.eof {
-			out <- l                         // propager la fin
+			out <- l // propager la fin
 			return
 		}
 		out <- line{text: normalize(l.text)}
@@ -165,15 +165,16 @@ une à une — la leçon 9 y reviendra.
 
 ## Défi — Le coût d'un rendez-vous
 
-1. Un aller-retour ping-pong coûte typiquement **quelques centaines de nanosecondes** ; un appel de
-   fonction, une ou deux. L'ordre de grandeur compte plus que le chiffre exact : un échange sur un
-   channel est ~100 fois plus cher qu'un appel.
+1. Un aller-retour ping-pong coûte **quelques centaines de nanosecondes** (mesuré : ~500 ns, et ~200 ns pour
+   un envoi simple) ; un appel de fonction, une ou deux. L'ordre de grandeur compte plus que le chiffre
+   exact : un échange sur un channel est ~100 fois plus cher qu'un appel.
 2. Le channel bufferisé de taille 1 n'est pas forcément plus rapide pour un **aller-retour** : chaque
    côté attend quand même la réponse de l'autre ; le buffer aide quand l'émetteur peut prendre de
    l'avance.
-3. Avec `GOMAXPROCS=1`, l'échange est souvent **plus rapide** : l'ordonnanceur passe directement
-   d'une goroutine à l'autre sur le même P, sans réveiller un autre thread ni faire voyager la donnée
-   d'un cache de cœur à l'autre. Hypothèse attendue : le parallélisme a un coût de coordination.
+3. Avec `GOMAXPROCS=1`, l'échange n'est **pas plus lent** (mesuré : ~509 ns contre ~507 ns) : les deux
+   goroutines s'attendent à tour de rôle, plusieurs cœurs n'apportent donc rien. Selon la machine et la
+   charge, une seule file peut même gagner, puisqu'il n'y a ni autre thread à réveiller ni donnée à faire
+   passer d'un cœur à l'autre. Conclusion attendue : la coordination a un coût, que le parallélisme n'efface pas.
 4. Un pipeline à channels devient intéressant quand le travail **par message** est nettement
    supérieur au coût de l'échange — en pratique au-delà de quelques microsecondes (une ligne de
    fichier compressé, une requête réseau, un calcul). Sinon : lots, ou pas de pipeline.

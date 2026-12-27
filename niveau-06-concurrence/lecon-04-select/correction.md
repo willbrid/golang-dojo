@@ -16,7 +16,7 @@ un `default`, puis attendre tous les canaux).
 var ErrTimeout = errors.New("délai dépassé")
 
 func FirstOf(timeout time.Duration, srcs ...func() string) (string, error) {
-	res := make(chan string, len(srcs))   // capacité = nombre d'émetteurs : aucun ne bloquera
+	res := make(chan string, len(srcs)) // capacité = nombre d'émetteurs : aucun ne bloquera
 	for _, f := range srcs {
 		go func() { res <- f() }()
 	}
@@ -69,7 +69,7 @@ func NewLimiter(perSecond int) *Limiter {
 		quit:   make(chan struct{}),
 		done:   make(chan struct{}),
 	}
-	for range perSecond {            // seau plein au départ : rafale autorisée
+	for range perSecond { // seau plein au départ : rafale autorisée
 		l.tokens <- struct{}{}
 	}
 	go l.refill(time.Second / time.Duration(perSecond))
@@ -84,8 +84,8 @@ func (l *Limiter) refill(every time.Duration) {
 		select {
 		case <-t.C:
 			select {
-			case l.tokens <- struct{}{}:  // un jeton de plus…
-			default:                       // …sauf si le seau est plein : on ne bloque pas
+			case l.tokens <- struct{}{}: // un jeton de plus…
+			default: // …sauf si le seau est plein : on ne bloque pas
 			}
 		case <-l.quit:
 			return
@@ -184,8 +184,8 @@ func TestWithTimeout(t *testing.T) {
    panic: deadlock: main bubble goroutine has exited but blocked goroutines remain
    ```
 
-   La goroutine encore bloquée est celle du **premier** `fetch(time.Hour, …)` : elle dort encore
-   58 minutes virtuelles. `synctest` vient de révéler précisément ce que le cours affirmait —
+   La goroutine encore bloquée est celle du **premier** `fetch(time.Hour, …)` : trois secondes virtuelles
+   seulement se sont écoulées sur son heure de sommeil. `synctest` vient de révéler précisément ce que le cours affirmait —
    **abandonner l'attente n'arrête pas le travail**. Dans un vrai serveur, chaque délai dépassé
    laisserait une goroutine travailler pour rien.
 3. Ajouter `time.Sleep(time.Hour)` puis `synctest.Wait()` à la fin de la bulle laisse le temps

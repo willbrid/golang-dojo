@@ -18,8 +18,8 @@ func TestPipelineStopsOnCancel(t *testing.T) {
 		<-res
 		<-res
 		cancel()
-		synctest.Wait()      // attend que toutes les goroutines de la bulle soient bloquées ou finies
-	})                       // si une goroutine reste bloquée : « blocked goroutines remain »
+		synctest.Wait() // attend que toutes les goroutines de la bulle soient bloquées ou finies
+	}) // si une goroutine reste bloquée : « blocked goroutines remain »
 }
 ```
 
@@ -62,7 +62,7 @@ rend l'erreur rendue par la source annulée — qui doit donc envelopper `ctx.Er
 var active, peak atomic.Int32
 g.Go(func() error {
 	n := active.Add(1)
-	for {                                       // maximum par CAS (leçon 7)
+	for { // maximum par CAS (leçon 7)
 		p := peak.Load()
 		if n <= p || peak.CompareAndSwap(p, n) {
 			break
@@ -112,7 +112,7 @@ errs := make([]error, len(tasks))
 for i, task := range tasks {
 	g.Go(func() error {
 		errs[i] = task(ctx)
-		return errs[i]          // la première erreur annule quand même ctx
+		return errs[i] // la première erreur annule quand même ctx
 	})
 }
 g.Wait()
@@ -141,7 +141,8 @@ func walk(ctx context.Context, fsys fs.FS) (<-chan string, <-chan error) {
 		defer close(out)
 		errc <- fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
-				return nil                          // illisible : on continue
+				log.Printf("%s : %v", p, err)       // répertoire illisible : signalé, puis on continue
+				return nil
 			}
 			if !d.Type().IsRegular() {
 				return nil
@@ -162,22 +163,31 @@ func walk(ctx context.Context, fsys fs.FS) (<-chan string, <-chan error) {
   le mécanisme déjà en place, sans code spécifique au signal.
 - Rendre une erreur depuis la fonction de `WalkDir` **interrompt** le parcours : c'est ainsi qu'on
   annule un `WalkDir`.
-- Mesures typiques sur `$GOROOT/src` (fichiers dans le cache système) : gain net jusqu'à 4 workers,
-  plafond vers 8 (cœurs logiques), rien au-delà. Fichiers **hors** cache (premier passage, disque
+- Mesuré sur `$GOROOT/src` (12 042 fichiers, dans le cache système ; 4 cœurs physiques, 8 logiques) :
+  1,6 à 1,8 s avec 1 worker, 0,7 à 1,0 s avec 2, 0,4 à 0,5 s avec 4, et plus de gain net au-delà.
+  Le plafond est le nombre de cœurs **physiques** : lire en mémoire et hacher est du calcul. Fichiers **hors** cache (premier passage, disque
   lent) : le plafond arrive plus tôt — le disque, pas le processeur, limite.
 - Mémoire bornée : lecture en flux, et channels non bufferisés — au plus N fichiers en cours.
 
 ## Défi — Pipeline par lots
 
-Ordres de grandeur attendus (à mesurer chez soi) :
+Mesures sur 50 Mo de lignes d'une dizaine de mots (deux passages ; à refaire chez soi) :
 
-1. Ligne par ligne, le pipeline à 3 étages est **plus lent** que la boucle : des millions d'échanges
-   à ~100–200 ns chacun, pour un travail par ligne du même ordre.
-2. Par lots : le coût d'échange est divisé par la taille du lot. Gros gain entre 1 et 100, gain
-   faible au-delà de 1 000 (le coût d'échange est devenu négligeable).
+| Version | Durée |
+|---|---|
+| boucle séquentielle | 0,48 à 0,75 s |
+| pipeline, un envoi par ligne puis par mot | 3,7 à 3,8 s |
+| lots de 1 / 10 / 100 / 1 000 / 10 000 lignes, 1 worker | 0,72 / 0,49 / 0,42 / 0,40 / 0,36 s |
+| mêmes lots, 4 workers | 0,90 / 0,46 / 0,34 / 0,27 / 0,26 s |
+
+1. Le pipeline d'origine est **5 à 8 fois plus lent** que la boucle : un échange par ligne et surtout un
+   par **mot**, soit des millions, pour un travail minuscule à chaque fois.
+2. Par lots : le coût d'échange est divisé par la taille du lot. L'essentiel du gain est obtenu entre 1
+   et 100 ; il devient faible au-delà de 1 000.
 3. Avec 4 workers sur `words` et des maps partielles fusionnées à la fin : le travail coûteux (découpe
    et comptage) est enfin parallèle, sans contention sur une map partagée.
-4. Le pipeline bat alors la boucle séquentielle, typiquement d'un facteur 2 à 3 sur 4 cœurs physiques.
+4. Le pipeline bat alors la boucle séquentielle, d'un facteur 2 environ sur 4 cœurs physiques : la
+   lecture et le découpage en lignes, eux, restent faits par une seule goroutine.
    Les lots **amortissent** le coût de coordination ; les workers **parallélisent** le travail. Il faut
    les deux : des workers sans lots passent leur temps à se synchroniser, des lots sans workers ne
    gagnent rien.
