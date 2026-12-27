@@ -16,7 +16,7 @@ solution elle-même.
 Ordre recommandé pour chaque exercice :
 
 1. Essayer, même mal, même incomplet.
-2. Envoyer sa tentative au professeur et recevoir des indices.
+2. Relire l'énoncé et la section du cours concernée, exécuter `go vet`, chercher **pourquoi** ça échoue.
 3. Corriger soi-même.
 4. **Ensuite seulement**, ouvrir le corrigé — pour comparer, pas pour découvrir.
 
