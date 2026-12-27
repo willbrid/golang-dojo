@@ -21,7 +21,7 @@
 
 | Contrôle | Commande | Ce qu'il attrape |
 |---|---|---|
-| dépendances à jour | `go mod tidy`, puis aucune différence | un `go.mod` qui ne correspond pas au code |
+| dépendances à jour | `go mod tidy -diff` : code 1 et l'écart s'il y en a un, rien n'est modifié (Go 1.23) | un `go.mod` qui ne correspond pas au code |
 | formatage | `gofmt -l .` vide | du code non formaté (N1) |
 | analyse | `go vet ./...` **et** avec chaque étiquette de build | erreurs probables (N5 L8), y compris derrière `//go:build` (leçon 2) |
 | analyse approfondie | `staticcheck ./...` | code mort, API dépréciées, bugs subtils (N5 L8) |
@@ -44,12 +44,171 @@ Les outils sont lancés par `go run module@version` : leur version est **fixée*
 tous les postes et en CI. On évite ainsi le piège de N5 L8 : un outil compilé avec une ancienne version de Go
 qui échoue sur un module récent.
 
+Un module qui a un défaut par contrôle. Chaque commande en trouve un que les autres ne voient pas ; en particulier, `go test ./...` passe : il ne lance qu'une petite partie des analyses de `go vet`.
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple
+
+go 1.27
+
+require golang.org/x/sync v0.23.0
+```
+
+```go
+// Fichier : total.go
+package exemple
+
+import "sync"
+
+// Total additionne en parallèle… sans protéger total : une course de données.
+func Total(prices []int) int {
+	total := 0
+	var wg sync.WaitGroup
+	for _, p := range prices {
+		wg.Go(func() { total += p })
+	}
+	wg.Wait()
+	return total
+}
+
+type Ligne struct {
+	Prix int `json:prix` // guillemets oubliés : encoding/json ignore cette balise
+}
+```
+
+```go
+// Fichier : total_test.go
+package exemple
+
+import "testing"
+
+func TestTotal(t *testing.T) {
+	if got := Total([]int{1, 2}); got == 0 {
+		t.Fatal("total nul")
+	}
+}
+```
+
+```go
+// Fichier : interne/base.go
+package interne
+
+func Ping() error { return nil }
+```
+
+```go
+// Fichier : interne/base_integration_test.go
+//go:build integration
+
+package interne
+
+import "testing"
+
+func TestPing(t *testing.T) {
+	if err := Ping("base"); err != nil { // Ping n'a plus de paramètre : personne ne l'a vu
+		t.Fatal(err)
+	}
+}
+```
+
+Sortie :
+
+```
+$ go test -count=1 ./... && echo 'tests : ok'
+ok  	exemple	0.005s
+?   	exemple/interne	[no test files]
+tests : ok
+$ go mod tidy -diff | grep '^[-+][a-z]'
+-require golang.org/x/sync v0.23.0
+$ go vet .
+total.go:17:2: struct field tag `json:prix` not compatible with reflect.StructTag.Get: bad syntax for struct tag value
+$ go vet -tags integration ./interne
+# exemple/interne
+# [exemple/interne]
+vet: interne/base_integration_test.go:8:17: too many arguments in call to Ping
+	have (string)
+	want ()
+$ go test -race -count=1 . 2>&1 | grep -m1 'DATA RACE'
+WARNING: DATA RACE
+```
+
 ### Le même script partout
 
 Un workflow qui contient vingt lignes de commandes devient vite une boîte noire. Quand il échoue, il faut
 pousser des commits « fix ci » pour le déboguer. On met donc les contrôles dans un **script du dépôt**
 (`ci.sh`), que le développeur lance avant de pousser, et que le workflow appelle **tel quel**. La CI n'a
 plus que trois rôles : fournir la machine, la bonne version de Go et les services (une base de données).
+
+Le script de CI peut aussi être un programme Go (`go run ./cmd/ci`) : portable sur Windows, et testable. La structure est la même : des étapes nommées, l'arrêt à la première qui échoue, la sortie montrée seulement en cas d'échec.
+
+#### Programme complet
+
+```go
+// Commande ci : les contrôles, identiques sur un poste et en CI.
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"time"
+)
+
+type step struct {
+	name string
+	run  func(ctx context.Context) ([]byte, error)
+}
+
+func command(args ...string) func(context.Context) ([]byte, error) {
+	return func(ctx context.Context) ([]byte, error) {
+		return exec.CommandContext(ctx, args[0], args[1:]...).CombinedOutput()
+	}
+}
+
+// gofmt -l réussit même s'il liste des fichiers : c'est sa SORTIE qui dit s'il y a un problème.
+func gofmt(ctx context.Context) ([]byte, error) {
+	out, err := exec.CommandContext(ctx, "gofmt", "-l", ".").CombinedOutput()
+	if err == nil && len(bytes.TrimSpace(out)) > 0 {
+		err = errors.New("fichiers à formater")
+	}
+	return out, err
+}
+
+func main() {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute) // comme timeout-minutes
+	defer cancel()
+	for _, s := range []step{ // du plus rapide au plus lent
+		{"gofmt", gofmt},
+		{"go vet", command("go", "vet", "./...")},
+		{"go build", command("go", "build", "-o", os.DevNull, "./cmd/ci")},
+	} {
+		out, err := s.run(ctx)
+		if err != nil {
+			fmt.Printf("== %-10s ÉCHEC : %v\n%s", s.name, err, out)
+			os.Exit(1)
+		}
+		fmt.Printf("== %-10s ok\n", s.name)
+	}
+}
+```
+
+Sortie :
+
+```
+$ go run ./cmd/ci
+== gofmt      ok
+== go vet     ok
+== go build   ok
+$ printf 'package main\nfunc  main() {}\n' > mal.go && go run ./cmd/ci
+== gofmt      ÉCHEC : fichiers à formater
+mal.go
+```
 
 ### GitHub Actions en bref
 
@@ -72,6 +231,67 @@ Les actions dont on a besoin :
 Des **services** (`services:`) lancent des conteneurs à côté du job, par exemple un PostgreSQL pour les tests
 d'intégration. Le job attend qu'ils soient en bonne santé.
 
+Un programme lancé par une étape `run:` lit son contexte dans des variables d'environnement (`GITHUB_REF_NAME`, `GITHUB_SHA`…). Il répond de deux façons : une ligne `::error …::message` sur sa sortie, que GitHub affiche en annotation sur le fichier, et une ligne `nom=valeur` ajoutée au fichier `$GITHUB_OUTPUT`, que les étapes suivantes lisent. Hors de GitHub, ces variables sont absentes : le programme doit rester utilisable.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"cmp"
+	"fmt"
+	"log"
+	"os"
+	"strings"
+)
+
+// report signale un problème : une annotation en CI, une ligne ordinaire sinon.
+func report(file string, line int, msg string) {
+	if os.Getenv("GITHUB_ACTIONS") == "true" {
+		fmt.Printf("::error file=%s,line=%d::%s\n", file, line, msg)
+		return
+	}
+	fmt.Printf("%s:%d: %s\n", file, line, msg)
+}
+
+// output transmet une valeur aux étapes suivantes (steps.<id>.outputs.<nom>).
+func output(name, value string) error {
+	path := os.Getenv("GITHUB_OUTPUT")
+	if path == "" {
+		return nil // sur un poste : rien à transmettre
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(f, "%s=%s\n", name, value)
+	return f.Close()
+}
+
+func main() {
+	ref := cmp.Or(os.Getenv("GITHUB_REF_NAME"), "poste-local")
+	sha := cmp.Or(os.Getenv("GITHUB_SHA"), "inconnu")
+	fmt.Printf("référence %s, commit %.12s\n", ref, sha)
+	report("prix.go", 12, "arrondi non testé")
+	if err := output("prerelease", fmt.Sprint(strings.Contains(ref, "-"))); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+Sortie :
+
+```
+$ go run .
+référence poste-local, commit inconnu
+prix.go:12: arrondi non testé
+$ GITHUB_ACTIONS=true GITHUB_REF_NAME=v1.3.0-rc.1 GITHUB_SHA=296a52ba0b8b4c1d2e3f GITHUB_OUTPUT=sortie.txt go run . && cat sortie.txt
+référence v1.3.0-rc.1, commit 296a52ba0b8b
+::error file=prix.go,line=12::arrondi non testé
+prerelease=true
+```
+
 ### La publication (CD)
 
 Le workflow de publication se déclenche sur une étiquette `v*.*.*` (leçon 1) :
@@ -84,6 +304,63 @@ Le workflow de publication se déclenche sur une étiquette `v*.*.*` (leçon 1) 
 
 Le déploiement **sur les serveurs** est l'objet de la leçon 9. Ici, la CD s'arrête à des artefacts publiés,
 versionnés et vérifiables.
+
+Ce que le workflow déduit de l'étiquette. Pour une préversion, on ne pose **pas** l'étiquette d'image courte `1.3` : ceux qui la suivent recevraient une version non finale. C'est aussi ce que fait `docker/metadata-action` avec `{{major}}.{{minor}}`.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"regexp"
+)
+
+var tagRE = regexp.MustCompile(`^v(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?$`)
+
+type release struct {
+	prerelease bool
+	files      []string // joints à la publication
+	images     []string // étiquettes de l'image
+}
+
+func plan(tag string) (release, error) {
+	m := tagRE.FindStringSubmatch(tag)
+	if m == nil {
+		return release{}, errors.New("l'étiquette ne déclenche pas de publication : " + tag)
+	}
+	r := release{prerelease: m[4] != "", images: []string{tag[1:]}}
+	if !r.prerelease {
+		r.images = append(r.images, m[1]+"."+m[2]) // 1.3 suit la dernière version corrective
+	}
+	for _, t := range []string{"linux-amd64", "linux-arm64", "windows-amd64.exe"} {
+		r.files = append(r.files, "svc-"+tag+"-"+t)
+	}
+	r.files = append(r.files, "SHA256SUMS")
+	return r, nil
+}
+
+func main() {
+	for _, tag := range []string{"v1.3.0", "v1.3.1-rc.1", "essai"} {
+		r, err := plan(tag)
+		if err != nil {
+			fmt.Println(err)
+			continue
+		}
+		fmt.Printf("%-12s préversion=%-5v image %v, %d fichiers dont %s\n", tag, r.prerelease, r.images, len(r.files), r.files[0])
+	}
+}
+```
+
+Sortie :
+
+```
+v1.3.0       préversion=false image [1.3.0 1.3], 4 fichiers dont svc-v1.3.0-linux-amd64
+v1.3.1-rc.1  préversion=true  image [1.3.1-rc.1], 4 fichiers dont svc-v1.3.1-rc.1-linux-amd64
+l'étiquette ne déclenche pas de publication : essai
+```
 
 ### Sécuriser les workflows
 
@@ -104,6 +381,65 @@ Un workflow s'exécute avec des droits sur le dépôt, et parfois avec des secre
   `"$TITLE"` dans le script), qui n'est jamais interprétée comme du code.
 - **`actionlint`** vérifie la syntaxe des workflows, les expressions, et signale justement ces injections.
 
+Un contrôle de workflow qui cherche les trois premières fautes de la section : pas de `permissions`, des actions non épinglées, une donnée d'événement insérée dans un script. `actionlint` fait bien plus ; ceci montre ce qu'il faut voir en revue.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+)
+
+const workflow = `
+on: pull_request
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - run: echo "${{ github.event.pull_request.title }}"
+      - run: echo "$TITLE"
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+`
+
+var (
+	pinned = regexp.MustCompile(`@[0-9a-f]{40}\b`)
+	event  = regexp.MustCompile(`\$\{\{\s*github\.(event\.|head_ref)`)
+)
+
+func main() {
+	n, permissions := 0, false
+	for line := range strings.Lines(workflow) {
+		text := strings.TrimSpace(line)
+		permissions = permissions || strings.HasPrefix(text, "permissions:")
+		switch {
+		case strings.Contains(text, "uses:") && !pinned.MatchString(text):
+			fmt.Printf("ligne %d, action non épinglée : %s\n", n, text)
+		case strings.Contains(text, "run:") && event.MatchString(text):
+			fmt.Printf("ligne %d, donnée non fiable dans un script : %s\n", n, text)
+		}
+		n++
+	}
+	if !permissions {
+		fmt.Println("aucune ligne permissions: les droits du jeton dépendent des réglages du dépôt")
+	}
+}
+```
+
+Sortie :
+
+```
+ligne 6, action non épinglée : - uses: actions/checkout@v7
+ligne 8, donnée non fiable dans un script : - run: echo "${{ github.event.pull_request.title }}"
+aucune ligne permissions: les droits du jeton dépendent des réglages du dépôt
+```
+
 ### Rapide et fiable
 
 - **Une CI lente est contournée.** On vise moins de 10 minutes : les caches de `setup-go`, des jobs
@@ -114,6 +450,43 @@ Un workflow s'exécute avec des droits sur le dépôt, et parfois avec des secre
   relancer jusqu'à ce qu'il passe apprend à l'équipe à ignorer la CI.
 - **`timeout-minutes`** : un test bloqué (un interblocage, N6 L10) ne doit pas occuper une machine pendant six
   heures, la durée maximale par défaut.
+
+Pourquoi un test instable ne se « relance » pas. Un test qui échoue une fois sur vingt passe presque toujours en trois essais, et le bug qu'il signale arrive en production. Vingt tests de ce genre rendent la CI rouge deux fois sur trois.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"math"
+)
+
+func main() {
+	const p = 0.05 // le test échoue une fois sur vingt
+	for _, tries := range []int{1, 2, 3} {
+		fmt.Printf("%d essai(s) autorisé(s) : le bug passe inaperçu %.2f %% du temps\n", tries, 100*(1-math.Pow(p, float64(tries))))
+	}
+	for _, n := range []int{1, 5, 20} {
+		fmt.Printf("%2d tests instables : CI rouge sans raison %2.0f %% du temps\n", n, 100*(1-math.Pow(1-p, float64(n))))
+	}
+	// Combien de passages faut-il pour attraper l'instabilité avec une probabilité de 99 % (go test -count=N) ?
+	fmt.Println("go test -count :", math.Ceil(math.Log(0.01)/math.Log(1-p)))
+}
+```
+
+Sortie :
+
+```
+1 essai(s) autorisé(s) : le bug passe inaperçu 95.00 % du temps
+2 essai(s) autorisé(s) : le bug passe inaperçu 99.75 % du temps
+3 essai(s) autorisé(s) : le bug passe inaperçu 99.99 % du temps
+ 1 tests instables : CI rouge sans raison  5 % du temps
+ 5 tests instables : CI rouge sans raison 23 % du temps
+20 tests instables : CI rouge sans raison 64 % du temps
+go test -count : 90
+```
 
 ## Exemple
 
@@ -221,20 +594,30 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"net/http"
+	"os"
 
 	"example.com/svc/internal/stats"
 )
 
-var version = "dev"
+// Remplacées au build par -ldflags -X (leçon 2).
+var (
+	version = "dev"
+	date    = "inconnue"
+)
 
 func main() {
+	fmt.Printf("svc %s (construit le %s)\n", version, date)
+	if len(os.Args) < 2 || os.Args[1] != "serve" {
+		return // sans argument, la commande dit qui elle est et se termine : build.sh en a besoin
+	}
 	c := stats.New()
 	http.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		c.Inc(r.URL.Path)
 		fmt.Fprintf(w, "svc %s : %d visites\n", version, c.Get(r.URL.Path))
 	})
-	http.ListenAndServe(":8080", nil)
+	log.Fatal(http.ListenAndServe(":8080", nil))
 }
 ```
 
@@ -247,8 +630,7 @@ step() { printf '== %-28s' "$1"; }
 ok() { echo "ok"; }
 
 step "go mod tidy (inchangé)"
-go mod tidy
-git diff --quiet -- go.mod go.sum 2>/dev/null || { echo "go.mod/go.sum pas à jour : lancer go mod tidy"; exit 1; }
+go mod tidy -diff > /dev/null || { echo "go.mod/go.sum pas à jour : lancer go mod tidy"; exit 1; }
 ok
 
 step "gofmt"
@@ -278,7 +660,23 @@ CGO_ENABLED=0 go build -buildvcs=true -trimpath -ldflags "-s -w" -o bin/svc ./cm
 ok
 ```
 
-`build.sh` est celui de la leçon 2, la date étant désormais celle du commit (`git log -1 --format=%cs`). Le `Dockerfile` est celui du défi de la leçon 3 (`--platform=$BUILDPLATFORM`).
+`build.sh` est celui de la leçon 2, la date étant désormais celle du commit (`git log -1 --format=%cs`). Il se
+termine en exécutant le binaire Linux : si `main` ouvrait un serveur sans attendre l'argument `serve`, le job de
+publication resterait bloqué jusqu'à son `timeout-minutes`. Le `Dockerfile` est celui du défi de la leçon 3
+(`--platform=$BUILDPLATFORM`), avec `CMD ["serve"]` en plus.
+
+Le `.gitignore` compte autant que le reste : `ci.sh` et `build.sh` écrivent dans le dépôt, et un seul fichier non
+suivi suffit pour que les binaires publiés portent `+dirty` (leçon 2). `*.log` couvre les rapports de `ci.sh`.
+
+```
+# .gitignore
+/bin/
+/dist/
+*.test
+*.out
+*.log
+.env
+```
 
 ```yaml
 # .github/workflows/ci.yml
@@ -527,7 +925,7 @@ Sur un workflow de test qui insère le titre d'une *pull request* dans un script
 | Élément | Rôle |
 |---|---|
 | `set -euo pipefail` | Le script s'arrête à la première commande qui échoue, à la première variable non définie, et si une commande d'un tube échoue. Sans cela, un contrôle en échec pourrait être suivi d'un « ok ». |
-| `go mod tidy` puis `git diff --quiet` | Compare au **commit**. La CI part d'un dépôt propre : toute différence signifie un `go.mod` validé qui n'est pas à jour. |
+| `go mod tidy -diff` | N'écrit rien : le script contrôle, il ne corrige pas. La forme ancienne, `go mod tidy` puis `git diff --quiet`, modifie le dépôt du développeur et ne voit pas un `go.sum` encore non suivi. |
 | `go run …/staticcheck@v0.8.2` | La version de l'outil est fixée par le script, et compilée avec la version de Go du projet. |
 | `-coverprofile=cover.out` | Le rapport de couverture (N5 L4), conservé comme artefact par la CI. |
 | `//go:build integration` | Le test n'est compilé qu'avec `-tags integration` : `go test ./...` ne demande pas de base. `ci.sh` le vérifie tout de même avec `go vet -tags integration`. |
@@ -554,6 +952,58 @@ Sur un workflow de test qui insère le titre d'une *pull request* dans un script
 8. **Publier depuis un poste de développement** : un binaire `+dirty`, sans traçabilité.
 9. **Un test d'intégration qui se saute** quand la base manque, et passe pour un succès.
 
+L'erreur 9 : les deux façons de traiter une base absente. `go test` annonce `ok` dans le premier cas ; seul `-v` montre que rien n'a été testé.
+
+#### Programme complet
+
+```go
+// Fichier : saute/db_test.go
+package saute
+
+import (
+	"os"
+	"testing"
+)
+
+func TestBase(t *testing.T) {
+	if os.Getenv("DATABASE_URL_CI") == "" {
+		t.Skip("pas de base") // en CI, un oubli de configuration devient un succès
+	}
+}
+```
+
+```go
+// Fichier : exige/db_test.go
+package exige
+
+import (
+	"os"
+	"testing"
+)
+
+func TestBase(t *testing.T) {
+	if os.Getenv("DATABASE_URL_CI") == "" {
+		t.Fatal("DATABASE_URL_CI manquante : ce test exige une base")
+	}
+}
+```
+
+Sortie :
+
+```
+$ go test -count=1 ./saute
+ok  	exemple/saute	0.005s
+$ go test -count=1 -v ./saute | grep -v '^=== '
+    db_test.go:10: pas de base
+--- SKIP: TestBase (0.00s)
+PASS
+ok  	exemple/saute	0.005s
+$ go test -count=1 ./exige | grep -v '^FAIL$'
+--- FAIL: TestBase (0.00s)
+    db_test.go:10: DATABASE_URL_CI manquante : ce test exige une base
+FAIL	exemple/exige	0.003s
+```
+
 ## Bonnes pratiques Go
 
 - Un `ci.sh` (ou un `Makefile`) dans le dépôt, appelé tel quel par la CI.
@@ -565,6 +1015,100 @@ Sur un workflow de test qui insère le titre d'une *pull request* dans un script
 - Permissions minimales, actions épinglées par empreinte, `actionlint`, aucune donnée non fiable dans un
   script.
 - `timeout-minutes` sur chaque job, `concurrency` sur chaque workflow.
+
+Quelles étiquettes de build la CI doit-elle vérifier ? Ce programme les relève dans les sources, en écartant celles que l'outil `go` définit lui-même, et écrit les commandes à lancer.
+
+#### Programme complet
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"go/build/constraint"
+	"io/fs"
+	"log"
+	"os"
+	"strings"
+)
+
+var known = map[string]bool{"linux": true, "windows": true, "darwin": true, "unix": true, "amd64": true, "arm64": true, "cgo": true, "race": true}
+
+// tags ajoute à found les étiquettes personnelles citées par une expression.
+func tags(e constraint.Expr, found map[string]bool) {
+	switch e := e.(type) {
+	case *constraint.TagExpr:
+		if !known[e.Tag] && !strings.HasPrefix(e.Tag, "go1.") {
+			found[e.Tag] = true
+		}
+	case *constraint.NotExpr:
+		tags(e.X, found)
+	case *constraint.AndExpr:
+		tags(e.X, found)
+		tags(e.Y, found)
+	case *constraint.OrExpr:
+		tags(e.X, found)
+		tags(e.Y, found)
+	}
+}
+
+func main() {
+	found := map[string]bool{}
+	err := fs.WalkDir(os.DirFS("."), ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") {
+			return err
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		for sc := bufio.NewScanner(f); sc.Scan() && !strings.HasPrefix(sc.Text(), "package "); {
+			if constraint.IsGoBuild(sc.Text()) {
+				expr, err := constraint.Parse(sc.Text())
+				if err != nil {
+					return fmt.Errorf("%s : %w", path, err)
+				}
+				tags(expr, found)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("go vet ./...")
+	for _, t := range []string{"debug", "integration", "trace"} { // ordre fixe pour l'affichage
+		if found[t] {
+			fmt.Println("go vet -tags", t, "./...")
+		}
+	}
+}
+```
+
+```go
+// Fichier : base_test.go
+//go:build integration && !windows
+
+package main
+```
+
+```go
+// Fichier : journal.go
+//go:build (linux && debug) || go1.99
+
+package main
+```
+
+Sortie :
+
+```
+go vet ./...
+go vet -tags debug ./...
+go vet -tags integration ./...
+```
 
 ## Ce que je dois retenir
 

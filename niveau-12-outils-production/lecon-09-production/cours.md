@@ -31,6 +31,78 @@ Pendant tout le déploiement, **deux versions tournent en même temps**. D'où u
 code Go : la nouvelle version doit fonctionner avec le schéma de base de l'ancienne, et inversement. C'est la
 migration en deux temps « étendre, puis contracter » de N8 L6.
 
+La capacité disponible à chaque étape, pour trois instances. Démarrer avant d'arrêter garde toujours trois instances prêtes, au prix d'une instance de plus ; l'ordre inverse en perd une pendant tout le déploiement.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+func rolling(n int, startFirst bool) (minReady int) {
+	fleet := strings.Split(strings.Repeat("v1 ", n), " ")[:n]
+	minReady = n
+	step := func(what string) {
+		ready := 0
+		for _, v := range fleet {
+			if v == "v1" || v == "v2" {
+				ready++
+			}
+		}
+		minReady = min(minReady, ready)
+		fmt.Printf("  %-9s %-14s prêtes : %d\n", what, strings.Join(fleet, " "), ready)
+	}
+	for range n {
+		if startFirst {
+			fleet = append(fleet, "…") // elle démarre : pas encore de trafic
+			step("démarrer")
+			fleet[len(fleet)-1] = "v2"
+			fleet = fleet[1:]
+			step("arrêter")
+		} else {
+			fleet = fleet[1:]
+			step("arrêter")
+			fleet = append(fleet, "v2")
+			step("démarrer")
+		}
+	}
+	return minReady
+}
+
+func main() {
+	for _, first := range []bool{true, false} {
+		fmt.Println("démarrer d'abord :", first)
+		fmt.Println("  minimum :", rolling(3, first))
+	}
+	// Entre la première et la dernière étape, v1 et v2 répondent toutes les deux aux clients.
+}
+```
+
+Sortie :
+
+```
+démarrer d'abord : true
+  démarrer  v1 v1 v1 …     prêtes : 3
+  arrêter   v1 v1 v2       prêtes : 3
+  démarrer  v1 v1 v2 …     prêtes : 3
+  arrêter   v1 v2 v2       prêtes : 3
+  démarrer  v1 v2 v2 …     prêtes : 3
+  arrêter   v2 v2 v2       prêtes : 3
+  minimum : 3
+démarrer d'abord : false
+  arrêter   v1 v1          prêtes : 2
+  démarrer  v1 v1 v2       prêtes : 3
+  arrêter   v1 v2          prêtes : 2
+  démarrer  v1 v2 v2       prêtes : 3
+  arrêter   v2 v2          prêtes : 2
+  démarrer  v2 v2 v2       prêtes : 3
+  minimum : 2
+```
+
 ### Trois sondes
 
 L'orchestrateur interroge chaque instance pour décider quoi en faire.
@@ -52,6 +124,84 @@ Deux erreurs classiques :
   clients reçoivent « aucune instance » au lieu d'un message d'erreur utile. La disponibilité exprime
   l'état **local** de l'instance. Une dépendance en panne se traite par des erreurs claires et un disjoncteur
   (N10 L9).
+
+Un orchestrateur simulé, une seconde par ligne de temps, pendant une panne de la base entre les secondes 5 et 35. Trois échecs de suite de la sonde de vie provoquent un redémarrage. L'exercice E4 écrit les vraies sondes HTTP.
+
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+type instance struct {
+	start    int // seconde de départ
+	fails    int
+	restarts int
+}
+
+const boot = 5 // secondes de démarrage : la sonde « startup » suspend les autres pendant ce temps
+
+func simulate(livenessChecksDB, readinessChecksDB bool) (restarts, noInstance int) {
+	fleet := make([]instance, 3)
+	for i := range fleet {
+		fleet[i].start = -boot // déjà démarrées
+	}
+	for t := range 60 {
+		dbUp := t < 5 || t >= 35
+		ready := 0
+		for i := range fleet {
+			in := &fleet[i]
+			if t-in.start < boot {
+				continue // démarrage en cours : ni vie ni disponibilité
+			}
+			if livenessChecksDB && !dbUp {
+				in.fails++
+			} else {
+				in.fails = 0
+			}
+			if in.fails == 3 {
+				*in = instance{start: t, restarts: in.restarts + 1}
+				continue
+			}
+			if dbUp || !readinessChecksDB {
+				ready++
+			}
+		}
+		if ready == 0 {
+			noInstance++
+		}
+	}
+	for _, in := range fleet {
+		restarts += in.restarts
+	}
+	return restarts, noInstance
+}
+
+func main() {
+	fmt.Println("panne de la base : 30 s")
+	for _, c := range []struct {
+		name        string
+		live, ready bool
+	}{
+		{"la vie vérifie la base", true, false},
+		{"la disponibilité vérifie la base", false, true},
+		{"aucune ne vérifie la base", false, false},
+	} {
+		r, n := simulate(c.live, c.ready)
+		fmt.Printf("%-34s redémarrages %2d, secondes sans aucune instance prête %2d\n", c.name, r, n)
+	}
+}
+```
+
+Sortie :
+
+```
+panne de la base : 30 s
+la vie vérifie la base             redémarrages 12, secondes sans aucune instance prête 20
+la disponibilité vérifie la base   redémarrages  0, secondes sans aucune instance prête 30
+aucune ne vérifie la base          redémarrages  0, secondes sans aucune instance prête  0
+```
 
 ### L'ordre de l'arrêt
 
@@ -85,10 +235,90 @@ attente de propagation + plus longue requête légitime + fermeture  <  délai d
 Le délai de l'orchestrateur est de 30 s par défaut dans Kubernetes (`terminationGracePeriodSeconds`), et de
 10 s pour `docker stop`. La leçon 3 (E4) a montré ce qui arrive au-delà : `SIGKILL`.
 
-Un détail mesuré dans l'exemple : `Shutdown` attend **jusqu'à 5 secondes** une connexion ouverte sur
-laquelle aucune requête n'est encore arrivée (état `StateNew`), avant de l'abandonner. Sans une telle
-connexion, l'arrêt est immédiat ; avec, il prend 5,33 s. Un répartiteur ou un client qui ouvre des connexions
-à l'avance peut donc allonger chaque arrêt de 5 s. Il faut le compter dans le budget.
+Un détail mesuré dans l'exemple : `Shutdown` attend **5 à 6 secondes** une connexion ouverte sur laquelle
+aucune requête n'est encore arrivée (état `StateNew`), avant de l'abandonner. Le code de `net/http` compare des
+secondes entières et ne regarde les connexions que de temps en temps (toutes les 500 ms au plus), d'où cette
+imprécision. Sans une telle connexion, l'arrêt est immédiat ; avec, il a pris 5,33 s. Un répartiteur ou un
+client qui ouvre des connexions à l'avance peut donc allonger chaque arrêt d'autant. Il faut le compter dans le
+budget.
+
+Ce que fait `Shutdown` seul : la requête en cours se termine, mais une nouvelle connexion est refusée aussitôt. C'est pourquoi il faut avoir prévenu le répartiteur avant. Puis un délai trop court : `Shutdown` rend la main avec une erreur, sans couper la requête.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"syscall"
+	"time"
+)
+
+func try(limit time.Duration) {
+	started := make(chan struct{})
+	srv := &http.Server{ReadHeaderTimeout: time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			time.Sleep(200 * time.Millisecond)
+			io.WriteString(w, "terminée")
+		})}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	go srv.Serve(ln)
+
+	result := make(chan string)
+	go func() {
+		resp, err := http.Get("http://" + ln.Addr().String())
+		if err != nil {
+			result <- err.Error()
+			return
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		result <- string(b)
+	}()
+	<-started // une requête est en cours
+
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	stopped := make(chan error)
+	go func() { stopped <- srv.Shutdown(ctx) }()
+	time.Sleep(20 * time.Millisecond)
+	_, err = net.Dial("tcp", ln.Addr().String())
+	fmt.Println("  nouvelle connexion refusée :", errors.Is(err, syscall.ECONNREFUSED))
+	fmt.Println("  Shutdown :", <-stopped)
+	fmt.Println("  requête en cours :", <-result)
+}
+
+func main() {
+	fmt.Println("délai suffisant (2 s)")
+	try(2 * time.Second)
+	fmt.Println("délai trop court (50 ms)")
+	try(50 * time.Millisecond) // un programme qui quitterait maintenant perdrait la requête
+}
+```
+
+Sortie :
+
+```
+délai suffisant (2 s)
+  nouvelle connexion refusée : true
+  Shutdown : <nil>
+  requête en cours : terminée
+délai trop court (50 ms)
+  nouvelle connexion refusée : true
+  Shutdown : context deadline exceeded
+  requête en cours : terminée
+```
 
 ### Revenir en arrière
 
@@ -106,6 +336,67 @@ Une version qui se comporte mal en production doit pouvoir être **retirée en m
 
 En incident, on **rétablit d'abord** (retour arrière, drapeau), et on **comprend ensuite**. Diagnostiquer
 pendant que les utilisateurs subissent la panne est une perte de temps pour eux.
+
+Quand le retour arrière est-il possible ? Chaque version déclare les colonnes qu'elle utilise, chaque migration change le schéma. On renomme `name` en `title` en une seule fois, puis en « étendre, puis contracter ».
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"slices"
+)
+
+type release struct {
+	name    string
+	schema  []string // après la migration de cette version
+	columns []string // ce que son code utilise
+}
+
+func works(r release, schema []string) bool {
+	for _, c := range r.columns {
+		if !slices.Contains(schema, c) {
+			return false
+		}
+	}
+	return true
+}
+
+func check(plan []release) {
+	for i := 1; i < len(plan); i++ {
+		// Pendant le déploiement de plan[i], et après un retour arrière, l'ancien code voit le NOUVEAU schéma.
+		fmt.Printf("  %s → %s : retour arrière possible = %v\n", plan[i-1].name, plan[i].name, works(plan[i-1], plan[i].schema))
+	}
+}
+
+func main() {
+	fmt.Println("renommage en une fois")
+	check([]release{
+		{"1.0", []string{"id", "name"}, []string{"id", "name"}},
+		{"1.1", []string{"id", "title"}, []string{"id", "title"}},
+	})
+	fmt.Println("étendre, puis contracter")
+	check([]release{
+		{"1.0", []string{"id", "name"}, []string{"id", "name"}},
+		{"1.1", []string{"id", "name", "title"}, []string{"id", "name", "title"}}, // écrit dans les deux
+		{"1.2", []string{"id", "name", "title"}, []string{"id", "title"}},         // n'utilise plus name
+		{"1.3", []string{"id", "title"}, []string{"id", "title"}},                 // name supprimée
+	})
+}
+```
+
+Sortie :
+
+```
+renommage en une fois
+  1.0 → 1.1 : retour arrière possible = false
+étendre, puis contracter
+  1.0 → 1.1 : retour arrière possible = true
+  1.1 → 1.2 : retour arrière possible = true
+  1.2 → 1.3 : retour arrière possible = true
+```
 
 ### Diagnostiquer un service en marche
 
@@ -134,12 +425,137 @@ Quelques règles :
   réglage »). La correction passe par le dépôt, la CI et le déploiement. Sinon, l'instance ne correspond plus
   à aucune version, et le prochain déploiement efface la correction.
 
+La forme **groupée** du profil de goroutines (`debug=1`) : une entrée par pile identique, avec un nombre. C'est la plus lisible quand il y en a des milliers. Le programme répond aussi à « quelle version tourne ? », et continue ensuite : rien n'a été arrêté.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"regexp"
+	"runtime"
+	"runtime/debug"
+	"runtime/pprof"
+	"strings"
+	"time"
+)
+
+func waitForever(ch chan int) { <-ch } // une fuite : personne n'écrira jamais
+
+func ticker() {
+	for {
+		time.Sleep(time.Hour)
+	}
+}
+
+var header = regexp.MustCompile(`^(\d+) @`)
+
+func main() {
+	ch := make(chan int)
+	for range 50 {
+		go waitForever(ch)
+	}
+	go ticker()
+	time.Sleep(20 * time.Millisecond)
+
+	var buf bytes.Buffer
+	pprof.Lookup("goroutine").WriteTo(&buf, 1) // ce que sert /debug/pprof/goroutine?debug=1
+	count := ""
+	for line := range strings.Lines(buf.String()) {
+		if m := header.FindStringSubmatch(line); m != nil {
+			count = m[1]
+		}
+		if i := strings.Index(line, "main."); i >= 0 && count != "" && !strings.Contains(line, "main.main+") {
+			name, _, _ := strings.Cut(line[i:], "+")
+			fmt.Printf("%s goroutine(s) dans %s\n", count, name)
+			count = ""
+		}
+	}
+	if info, ok := debug.ReadBuildInfo(); ok {
+		fmt.Println("module :", info.Main.Path, info.Main.Version)
+	}
+	fmt.Println("toujours vivant,", runtime.NumGoroutine(), "goroutines")
+}
+```
+
+Sortie :
+
+```
+50 goroutine(s) dans main.waitForever
+1 goroutine(s) dans main.ticker
+module : exemple (devel)
+toujours vivant, 52 goroutines
+```
+
 ### Après l'incident
 
 Un incident se termine par une **analyse sans recherche de coupable** (*postmortem*) : la chronologie,
 l'impact mesuré (métriques), la cause, et surtout ce qui l'a rendu possible et ce qui a ralenti sa détection.
 Chaque action qui en sort est un ticket. Un nouveau test, une nouvelle alerte ou un point ajouté à la liste
 de durcissement (leçon 8) empêchent la même panne de revenir.
+
+La chronologie d'un incident réduite à des nombres : le temps de détection, le temps de rétablissement et l'impact. Les données sont inventées pour l'exemple ; dans une vraie analyse, elles viennent des métriques.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+type event struct {
+	at   string
+	what string
+}
+
+func main() {
+	timeline := []event{
+		{"14:02", "déploiement de 1.4.0"},
+		{"14:03", "le taux d'erreurs passe de 0,1 % à 8 %"},
+		{"14:15", "alerte reçue"},
+		{"14:19", "retour à 1.3.2"},
+		{"14:21", "taux d'erreurs normal"},
+	}
+	at := func(i int) time.Time {
+		t, err := time.Parse("15:04", timeline[i].at)
+		if err != nil {
+			panic(err)
+		}
+		return t
+	}
+	for i, e := range timeline {
+		fmt.Printf("%s +%-6v %s\n", e.at, at(i).Sub(at(0)), e.what)
+	}
+	detect, restore := at(2).Sub(at(1)), at(4).Sub(at(2))
+	fmt.Println("détection :", detect, "; rétablissement après l'alerte :", restore)
+
+	const perMinute, before, during = 12_000, 0.001, 0.08
+	outage := at(4).Sub(at(1))
+	fmt.Printf("impact : %.0f requêtes en erreur de plus que d'habitude\n", outage.Minutes()*perMinute*(during-before))
+	if detect > restore {
+		fmt.Println("à améliorer d'abord : l'alerte") // un ticket, avec un responsable et une date
+	}
+}
+```
+
+Sortie :
+
+```
+14:02 +0s     déploiement de 1.4.0
+14:03 +1m0s   le taux d'erreurs passe de 0,1 % à 8 %
+14:15 +13m0s  alerte reçue
+14:19 +17m0s  retour à 1.3.2
+14:21 +19m0s  taux d'erreurs normal
+détection : 12m0s ; rétablissement après l'alerte : 6m0s
+impact : 17064 requêtes en erreur de plus que d'habitude
+à améliorer d'abord : l'alerte
+```
 
 ## Exemple
 
@@ -257,7 +673,7 @@ type target struct {
 func NewBalancer(period time.Duration) *Balancer {
 	lb := &Balancer{backends: map[string]*target{}, client: &http.Client{Timeout: period}}
 	lb.ready.Store(&[]*target{})
-	go func() {
+	go func() { // simplification : cette goroutine ne s'arrête qu'avec le programme
 		for range time.Tick(period) {
 			lb.probe()
 		}
@@ -267,9 +683,11 @@ func NewBalancer(period time.Duration) *Balancer {
 
 func (lb *Balancer) Add(rawURL string) {
 	u, _ := url.Parse(rawURL)
-	p := httputil.NewSingleHostReverseProxy(u)
-	p.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-		http.Error(w, "instance injoignable", http.StatusBadGateway)
+	p := &httputil.ReverseProxy{
+		Rewrite: func(r *httputil.ProxyRequest) { r.SetURL(u) },
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			http.Error(w, "instance injoignable", http.StatusBadGateway)
+		},
 	}
 	lb.mu.Lock()
 	lb.backends[rawURL] = &target{rawURL, p}
@@ -556,10 +974,12 @@ ok  	example.com/svc/internal/deploy	11.849s
 
 - **Seul l'arrêt propre ne perd aucune requête**, aux trois exécutions. Les deux autres méthodes perdent les
   requêtes envoyées pendant les 100 à 300 ms où le répartiteur croit encore l'instance prête.
-- **Les arrêts fautifs traitent aussi moins de requêtes** (environ 1 300 contre 1 500 en 4 s). Une hypothèse,
-  non vérifiée : des clients restent bloqués sur des connexions coupées avant de recevoir leur erreur.
+- **L'arrêt propre compte plus de requêtes réussies** (environ 1 500 contre 1 300), mais il n'est pas plus rapide.
+  Son scénario dure simplement plus longtemps : deux attentes de 300 ms de plus, soit environ 4,2 s contre 3,6 s.
+  Rapporté à la durée, le débit est le même, environ 365 requêtes par seconde. On compare donc les **erreurs**,
+  pas les totaux.
 - **`TestGracefulStop` prend 5,43 s**, et non 0,3 s. Le client du test a ouvert une connexion qu'il n'a pas
-  encore utilisée, et `Shutdown` l'attend 5 s : c'est le détail `StateNew` du cours, isolé par
+  encore utilisée, et `Shutdown` l'attend plus de 5 s : c'est le détail `StateNew` du cours, isolé par
   `TestShutdownWithNewConn`.
 
 Le `SIGQUIT`, sur un petit programme qui a trois goroutines bloquées :
@@ -588,6 +1008,7 @@ Le vidage est complet (12 goroutines, celles du *runtime* comprises), mais le pr
 | `Stop(ctx, propagation)` | Les trois temps de l'arrêt. `propagation` doit couvrir au moins une période de sonde du répartiteur. |
 | `Kill` | `srv.Close()` : ferme écoute **et** connexions en cours. Les requêtes en cours sont perdues (`TestKillLosesInFlight`). |
 | `Balancer.probe` | Toutes les `period`, interroge `/readyz` de chaque instance et publie la liste des prêtes (`atomic.Pointer`, N6 L7). |
+| `ReverseProxy.Rewrite` et `SetURL` | Dirige la requête vers l'instance. `NewSingleHostReverseProxy` ferait la même chose, mais elle s'appuie sur le champ `Director`, déprécié. |
 | `ReverseProxy.ErrorHandler` | Une instance injoignable donne 502 au client : c'est ce que comptent les « erreurs ». |
 | `lb.Add(next)` puis `time.Sleep(3 * period)` | La nouvelle version reçoit du trafic **avant** qu'on arrête l'ancienne : la capacité ne baisse jamais. |
 | `TestShutdownWithNewConn` | Ouvre une connexion TCP sans y envoyer de requête, et mesure la durée de `Shutdown`. |
@@ -607,6 +1028,63 @@ Le vidage est complet (12 goroutines, celles du *runtime* comprises), mais le pr
 8. **Corriger une instance à la main** pendant un incident.
 9. **Diagnostiquer avant de rétablir.**
 
+Les erreurs 4 et 6 se détectent avant de déployer : des délais qui ne s'emboîtent pas, et une image dont l'étiquette ne désigne pas une version fixe.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+)
+
+type Deployment struct {
+	Image                             string
+	Propagation, Request, Close, Kill time.Duration
+}
+
+var version = regexp.MustCompile(`:v?\d+\.\d+\.\d+$`)
+
+func (d Deployment) Validate() error {
+	var errs []error
+	if !strings.Contains(d.Image, "@sha256:") && !version.MatchString(d.Image) {
+		errs = append(errs, fmt.Errorf("image %q : étiquette X.Y.Z ou empreinte attendue", d.Image))
+	}
+	if need := d.Propagation + d.Request + d.Close; need >= d.Kill {
+		errs = append(errs, fmt.Errorf("arrêt : %v nécessaires, SIGKILL après %v", need, d.Kill))
+	}
+	return errors.Join(errs...)
+}
+
+func main() {
+	const s = time.Second
+	for _, d := range []Deployment{
+		{"registre.example/svc:1.3.0", 5 * s, 10 * s, 5 * s, 30 * s},
+		{"registre.example/svc:latest", 5 * s, 30 * s, 5 * s, 30 * s},
+		{"registre.example/svc", 1 * s, 5 * s, 1 * s, 10 * s}, // sans étiquette : latest
+	} {
+		fmt.Printf("%s\n  %v\n", d.Image, d.Validate())
+	}
+}
+```
+
+Sortie :
+
+```
+registre.example/svc:1.3.0
+  <nil>
+registre.example/svc:latest
+  image "registre.example/svc:latest" : étiquette X.Y.Z ou empreinte attendue
+arrêt : 40s nécessaires, SIGKILL après 30s
+registre.example/svc
+  image "registre.example/svc" : étiquette X.Y.Z ou empreinte attendue
+```
+
 ## Bonnes pratiques Go
 
 - `/livez` trivial, `/readyz` qui reflète l'état local (démarrage, arrêt en cours), sur l'adresse publique
@@ -621,12 +1099,79 @@ Le vidage est complet (12 goroutines, celles du *runtime* comprises), mais le pr
   jamais par une modification à la main.
 - Une analyse après chaque incident, dont les actions deviennent des tests et des alertes.
 
+Recevoir `SIGTERM` avec `signal.NotifyContext`, et savoir **pourquoi** on s'arrête (`context.Cause`). Les ressources se ferment dans l'ordre inverse de leur ouverture, chacune même si la précédente a échoué, sous un délai commun. Le programme s'envoie le signal à lui-même ; l'exercice intermédiaire assemble le service complet.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/signal"
+	"slices"
+	"syscall"
+	"time"
+)
+
+type closer struct {
+	name  string
+	close func(context.Context) error
+}
+
+func closeAll(ctx context.Context, opened []closer) error {
+	var errs []error
+	for _, c := range slices.Backward(opened) {
+		err := c.close(ctx)
+		fmt.Printf("fermeture : %-10s %v\n", c.name, err)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s : %w", c.name, err)) // et on continue
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	quick := func(context.Context) error { return nil }
+	opened := []closer{
+		{"base", quick},
+		{"traces", func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }}, // collecteur injoignable
+		{"HTTP", quick},
+	}
+
+	syscall.Kill(os.Getpid(), syscall.SIGTERM) // ce que fait l'orchestrateur
+	<-ctx.Done()
+	fmt.Println("arrêt demandé :", context.Cause(ctx))
+	stop() // un second signal retrouve son effet normal : il arrête tout de suite
+
+	// Un contexte NEUF : ctx est déjà annulé, il ferait échouer toutes les fermetures.
+	shutdown, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	fmt.Println("bilan :", closeAll(shutdown, opened))
+}
+```
+
+Sortie :
+
+```
+arrêt demandé : terminated signal received
+fermeture : HTTP       <nil>
+fermeture : traces     context deadline exceeded
+fermeture : base       <nil>
+bilan : traces : context deadline exceeded
+```
+
 ## Ce que je dois retenir
 
 - Un déploiement progressif fait tourner deux versions en même temps : code et schéma doivent le supporter.
 - Vie : « redémarre-moi » ; disponibilité : « ne m'envoie plus de trafic ». Jamais une dépendance dans la vie.
 - Arrêt : ne plus être prêt, attendre, `Shutdown`, fermer. Mesuré : 0 erreur, contre 6 à 41 sinon.
-- `Shutdown` peut attendre 5 s une connexion neuve inutilisée : à compter dans le budget d'arrêt.
+- `Shutdown` peut attendre 5 à 6 s une connexion neuve inutilisée : à compter dans le budget d'arrêt.
 - En incident : rétablir d'abord (retour arrière, drapeau), comprendre ensuite, sans toucher aux instances.
 
 ---

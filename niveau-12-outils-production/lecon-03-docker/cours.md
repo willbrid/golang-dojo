@@ -29,6 +29,71 @@
 
 Docker a déjà servi au niveau 8 pour lancer PostgreSQL (`docker run`, `docker exec`).
 
+Un modèle réduit de l'empilement. Chaque couche ajoute, remplace ou **masque** des fichiers. Supprimer un fichier dans une couche ne le retire pas de la précédente : l'image garde son poids, et le contenu reste lisible par qui ouvre la couche.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+)
+
+// layer : ce qu'une instruction ajoute (contenu), ou supprime (nil).
+type layer struct {
+	instr string
+	files map[string][]byte
+}
+
+// view empile les couches : c'est le système de fichiers que voit le conteneur.
+func view(layers []layer) map[string][]byte {
+	fs := map[string][]byte{}
+	for _, l := range layers {
+		for name, data := range l.files {
+			if data == nil {
+				delete(fs, name) // masqué, pas effacé
+			} else {
+				fs[name] = data
+			}
+		}
+	}
+	return fs
+}
+
+func main() {
+	image := []layer{
+		{"COPY jeton.txt /", map[string][]byte{"/jeton.txt": []byte("s3cr3t")}},
+		{"COPY svc /", map[string][]byte{"/svc": make([]byte, 5_000)}},
+		{"RUN rm /jeton.txt", map[string][]byte{"/jeton.txt": nil}},
+	}
+	size := 0
+	for _, l := range image {
+		for _, data := range l.files {
+			size += len(data)
+		}
+	}
+	fmt.Println("visible :", slices.Sorted(maps.Keys(view(image))))
+	fmt.Println("taille de l'image :", size, "octets")
+	fmt.Printf("dans la première couche : %q\n", image[0].files["/jeton.txt"])
+
+	// Un conteneur ajoute SA couche inscriptible ; l'image ne change pas.
+	conteneur := append(slices.Clip(image), layer{"(conteneur)", map[string][]byte{"/tmp/x": []byte("1")}})
+	fmt.Println("conteneur :", len(view(conteneur)), "fichiers ; image :", len(view(image)), "fichier")
+}
+```
+
+Sortie :
+
+```
+visible : [/svc]
+taille de l'image : 5006 octets
+dans la première couche : "s3cr3t"
+conteneur : 2 fichiers ; image : 1 fichier
+```
+
 ### Le Dockerfile multi-étapes
 
 L'image officielle `golang:1.27.3` contient la chaîne de compilation, Git, gcc et une distribution Debian :
@@ -48,6 +113,79 @@ ENTRYPOINT ["/svc"]
 Seule la dernière étape devient l'image. Les précédentes ne servent qu'à fabriquer des fichiers qu'on y
 copie (`COPY --from=build`). Le binaire doit être **statique** (`CGO_ENABLED=0`, leçon 2) : l'image finale n'a
 pas de libc.
+
+Un lecteur de Dockerfile minimal : les étapes, celle qui sera livrée, et ce qu'elle reçoit des autres.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+const dockerfile = `
+FROM golang:1.27.3 AS build
+WORKDIR /src
+COPY . .
+RUN CGO_ENABLED=0 go build -o /out/svc ./cmd/svc
+
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /out/svc /svc
+ENTRYPOINT ["/svc"]
+`
+
+type stage struct {
+	base, name string
+	instrs     []string
+}
+
+func parse(src string) (stages []stage) {
+	for line := range strings.Lines(src) {
+		f := strings.Fields(line)
+		if len(f) == 0 || strings.HasPrefix(f[0], "#") {
+			continue
+		}
+		if f[0] == "FROM" {
+			s := stage{base: f[1]}
+			if len(f) == 4 && f[2] == "AS" {
+				s.name = f[3]
+			}
+			stages = append(stages, s)
+			continue
+		}
+		last := &stages[len(stages)-1]
+		last.instrs = append(last.instrs, strings.TrimSpace(line))
+	}
+	return stages
+}
+
+func main() {
+	stages := parse(dockerfile)
+	for i, s := range stages {
+		status := "jetée après le build"
+		if i == len(stages)-1 {
+			status = "LIVRÉE"
+		}
+		fmt.Printf("étape %d %-8q base %-46s %s\n", i+1, s.name, s.base, status)
+	}
+	for _, in := range stages[len(stages)-1].instrs {
+		if strings.HasPrefix(in, "COPY --from=") {
+			fmt.Println("vient d'une autre étape :", in)
+		}
+	}
+}
+```
+
+Sortie :
+
+```
+étape 1 "build"  base golang:1.27.3                                  jetée après le build
+étape 2 ""       base gcr.io/distroless/static-debian12:nonroot      LIVRÉE
+vient d'une autre étape : COPY --from=build /out/svc /svc
+```
 
 ### Quelle image de base ?
 
@@ -72,6 +210,65 @@ pour un binaire Go statique. Le suffixe `:nonroot` fixe aussi l'utilisateur par 
 L'absence de shell est une **qualité**. Un attaquant qui obtient l'exécution de code dans le conteneur n'y
 trouve ni `sh`, ni `curl`, ni gestionnaire de paquets. La contrepartie : on ne peut pas faire
 `docker exec -it … sh` pour déboguer. La leçon 9 montre comment faire autrement.
+
+Ce que contient la racine d'un système de fichiers, du point de vue d'un service Go. `os.DirFS("/")` examine la machine où l'on se trouve ; `fstest.MapFS` représente ici `scratch` et *distroless* (contenus d'après le tableau).
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"io/fs"
+	"os"
+	"testing/fstest"
+)
+
+// needs : ce qu'un service peut attendre de son image, et où Go le cherche sous Linux.
+var needs = []struct{ what, path string }{
+	{"certificats racine (HTTPS)", "etc/ssl/certs/ca-certificates.crt"},
+	{"fuseaux horaires", "usr/share/zoneinfo/Europe/Paris"},
+	{"noms d'utilisateurs", "etc/passwd"},
+	{"shell (à éviter)", "bin/sh"},
+}
+
+func main() {
+	file := &fstest.MapFile{}
+	roots := []struct {
+		name string
+		fsys fs.FS
+	}{
+		{"scratch", fstest.MapFS{"svc": file}},
+		{"distroless", fstest.MapFS{"svc": file, "etc/ssl/certs/ca-certificates.crt": file,
+			"usr/share/zoneinfo/Europe/Paris": file, "etc/passwd": file}},
+		{"ma machine", os.DirFS("/")},
+	}
+	fmt.Printf("%-28s", "")
+	for _, r := range roots {
+		fmt.Printf("%-12s", r.name)
+	}
+	fmt.Println()
+	for _, n := range needs {
+		fmt.Printf("%-28s", n.what)
+		for _, r := range roots {
+			_, err := fs.Stat(r.fsys, n.path)
+			fmt.Printf("%-12v", err == nil)
+		}
+		fmt.Println()
+	}
+}
+```
+
+Sortie :
+
+```
+                            scratch     distroless  ma machine  
+certificats racine (HTTPS)  false       true        true        
+fuseaux horaires            false       true        true        
+noms d'utilisateurs         false       true        true        
+shell (à éviter)            false       false       true
+```
 
 ### Le cache des couches
 
@@ -102,6 +299,76 @@ Mesuré sur l'exemple, après la modification d'un fichier `.go`, la reconstruct
 montés et 1,7 s avec (×10). La première ligne du Dockerfile, `# syntax=docker/dockerfile:1`, demande la
 syntaxe récente qui les permet.
 
+La règle de réutilisation, simulée : la clé d'une couche dépend de l'instruction, de ses entrées **et** de la clé de la couche précédente. On modifie `main.go`, puis `go.mod`, avec les deux ordres de `COPY`.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"crypto/sha256"
+	"fmt"
+)
+
+type step struct {
+	instr  string
+	inputs []string // les fichiers du contexte que l'instruction lit
+}
+
+// build renvoie les instructions réellement exécutées ; cache garde les clés déjà vues.
+func build(steps []step, files map[string]string, cache map[string]bool) (run []string) {
+	key := ""
+	for _, s := range steps {
+		in := key + s.instr
+		for _, f := range s.inputs {
+			in += files[f]
+		}
+		key = fmt.Sprintf("%x", sha256.Sum256([]byte(in)))
+		if !cache[key] {
+			run = append(run, s.instr)
+			cache[key] = true
+		}
+	}
+	return run
+}
+
+func main() {
+	modules, all := []string{"go.mod"}, []string{"go.mod", "main.go"}
+	orders := []struct {
+		name  string
+		steps []step
+	}{
+		{"go.mod d'abord", []step{{"COPY go.*", modules}, {"RUN go mod download", nil}, {"COPY . .", all}, {"RUN go build", nil}}},
+		{"COPY . . d'abord", []step{{"COPY . .", all}, {"RUN go mod download", nil}, {"RUN go build", nil}}},
+	}
+	for _, o := range orders {
+		cache := map[string]bool{}
+		files := map[string]string{"go.mod": "v1", "main.go": "v1"}
+		build(o.steps, files, cache) // le premier build exécute tout
+		fmt.Println("==", o.name)
+		files["main.go"] = "v2"
+		fmt.Printf("  main.go modifié : %q\n", build(o.steps, files, cache))
+		files["go.mod"] = "v2"
+		fmt.Printf("  go.mod modifié  : %q\n", build(o.steps, files, cache))
+		fmt.Printf("  rien de modifié : %q\n", build(o.steps, files, cache))
+	}
+}
+```
+
+Sortie :
+
+```
+== go.mod d'abord
+  main.go modifié : ["COPY . ." "RUN go build"]
+  go.mod modifié  : ["COPY go.*" "RUN go mod download" "COPY . ." "RUN go build"]
+  rien de modifié : []
+== COPY . . d'abord
+  main.go modifié : ["COPY . ." "RUN go mod download" "RUN go build"]
+  go.mod modifié  : ["COPY . ." "RUN go mod download" "RUN go build"]
+  rien de modifié : []
+```
+
 ### `.dockerignore`
 
 Le contexte envoyé au moteur doit être **petit** et **sans secrets**. `.dockerignore` exclut :
@@ -110,6 +377,11 @@ Le contexte envoyé au moteur doit être **petit** et **sans secrets**. `.docker
 - les binaires et les artefacts (`bin/`, `dist/`) ;
 - les fichiers `.env`, qui finiraient dans une couche de l'étape de build, lisible par quiconque a l'image de
   cette étape.
+
+**Les motifs partent de la racine du contexte**, contrairement à ceux de `.gitignore`. `.env` n'exclut que
+`./.env`, pas `cmd/svc/.env`, et `*.test` seulement les fichiers de la racine. Le préfixe `**/` les étend à tous
+les niveaux. Vérifié avec `COPY . /` : sous `.env` seul, `sub/.env` se retrouve dans l'image ; sous `**/.env`,
+non. Pour un secret, la différence compte.
 
 Exclure `.git` a une conséquence vue à la leçon 1 : `go build` n'a plus d'informations Git, et la version
 inscrite vaut `(devel)` avec un commit inconnu. On transmet donc la version par un argument de build :
@@ -121,6 +393,62 @@ RUN go build -ldflags "-X main.version=${VERSION}" …
 
 ```
 docker build --build-arg VERSION=$(git describe --tags --always) -t svc:v1.3.0 .
+```
+
+Ce qui entre dans le contexte avec des motifs relatifs à la racine, puis avec `**/`. La fonction `match` ne couvre que ces deux formes, pas toute la syntaxe de Docker.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"path"
+	"strings"
+)
+
+// match : pattern exclut-il name ? Un motif désigne un fichier, ou un répertoire avec son contenu.
+func match(pattern, name string) bool {
+	pattern, anywhere := strings.CutPrefix(strings.TrimSuffix(pattern, "/"), "**/")
+	parts := strings.Split(name, "/")
+	for i := range parts {
+		if anywhere { // l'élément i, à n'importe quel niveau
+			if ok, _ := path.Match(pattern, parts[i]); ok {
+				return true
+			}
+		} else if ok, _ := path.Match(pattern, strings.Join(parts[:i+1], "/")); ok { // depuis la racine
+			return true
+		}
+	}
+	return false
+}
+
+func context(files, ignore []string) (kept []string) {
+next:
+	for _, f := range files {
+		for _, p := range ignore {
+			if match(p, f) {
+				continue next
+			}
+		}
+		kept = append(kept, f)
+	}
+	return kept
+}
+
+func main() {
+	files := []string{".git/config", ".env", "cmd/svc/.env", "cmd/svc/main.go", "bin/svc", "go.mod", "internal/x.test"}
+	fmt.Println("motifs simples :", context(files, []string{".git", "bin/", ".env", "*.test"}))
+	fmt.Println("motifs avec ** :", context(files, []string{".git", "bin/", "**/.env", "**/*.test"}))
+}
+```
+
+Sortie :
+
+```
+motifs simples : [cmd/svc/.env cmd/svc/main.go go.mod internal/x.test]
+motifs avec ** : [cmd/svc/main.go go.mod]
 ```
 
 ### L'utilisateur
@@ -139,6 +467,48 @@ On peut aller plus loin au lancement :
 - `--read-only` : système de fichiers en lecture seule ;
 - `--cap-drop=ALL` : aucune capacité spéciale ;
 - `--security-opt=no-new-privileges` : pas d'élévation de privilèges.
+
+L'identité du processus, le seuil des ports privilégiés, et l'erreur obtenue sous ce seuil. Ici sur une machine ; dans un conteneur Docker récent, le seuil lu vaut 0 et l'écoute sur `:80` réussit (exercice E5).
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"strings"
+	"syscall"
+)
+
+func main() {
+	fmt.Println("root ?", os.Getuid() == 0) // le noyau ne connaît que des numéros (65532 : nonroot)
+	if b, err := os.ReadFile("/proc/sys/net/ipv4/ip_unprivileged_port_start"); err == nil {
+		fmt.Println("ports libres d'accès à partir de", strings.TrimSpace(string(b)))
+	}
+	for _, addr := range []string{"127.0.0.1:81", "127.0.0.1:0"} { // 0 : un port libre, au-dessus du seuil
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			fmt.Println(addr, "refusé, permission :", errors.Is(err, syscall.EACCES))
+			continue
+		}
+		fmt.Println(addr, "accepté")
+		ln.Close()
+	}
+}
+```
+
+Sortie :
+
+```
+root ? false
+ports libres d'accès à partir de 1024
+127.0.0.1:81 refusé, permission : true
+127.0.0.1:0 accepté
+```
 
 ### Les signaux et `docker stop`
 
@@ -161,6 +531,84 @@ D'où deux règles :
 - un service qui gère `SIGTERM` (arrêt propre) et termine avant le délai de `docker stop` (ou celui de
   l'orchestrateur, leçon 9).
 
+Ce que fait `docker stop`, reproduit sans Docker : `SIGTERM`, un délai (1 s ici), puis `SIGKILL`. Le programme se relance lui-même dans les trois situations du tableau. Dans le dernier cas, le signal atteint le shell mais pas son enfant ; un shell ordinaire meurt alors aussitôt. Pour reproduire le processus 1, que le noyau protège des signaux qu'il ne gère pas, le script ignore explicitement `TERM` (`trap '' TERM`), et l'enfant hérite de ce réglage.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"os/signal"
+	"syscall"
+	"time"
+)
+
+func child(mode string) {
+	if mode == "propre" {
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+		defer stop()
+		<-ctx.Done()
+		time.Sleep(50 * time.Millisecond) // finir les requêtes en cours
+		os.Exit(0)
+	}
+	time.Sleep(time.Minute) // ne prévoit rien
+}
+
+// stop imite docker stop : SIGTERM, attente, SIGKILL.
+func stop(cmd *exec.Cmd, grace time.Duration) (code int, forced bool) {
+	cmd.Process.Signal(syscall.SIGTERM)
+	t := time.AfterFunc(grace, func() { forced = true; cmd.Process.Kill() })
+	err := cmd.Wait()
+	t.Stop()
+	if ee, ok := errors.AsType[*exec.ExitError](err); ok {
+		if ws := ee.Sys().(syscall.WaitStatus); ws.Signaled() {
+			return 128 + int(ws.Signal()), forced // la convention des shells et de Docker
+		}
+		return ee.ExitCode(), forced
+	}
+	return 0, forced
+}
+
+func main() {
+	if len(os.Args) > 1 {
+		child(os.Args[1])
+		return
+	}
+	self, _ := os.Executable()
+	for _, c := range []struct {
+		name string
+		args []string
+	}{
+		{"gère SIGTERM", []string{self, "propre"}},
+		{"ne prévoit rien", []string{self, "rien"}},
+		{"derrière un shell", []string{"sh", "-c", "trap '' TERM; sleep 3; echo fin"}},
+	} {
+		cmd := exec.Command(c.args[0], c.args[1:]...)
+		if err := cmd.Start(); err != nil {
+			fmt.Println(err)
+			return
+		}
+		time.Sleep(200 * time.Millisecond) // laisser le processus s'installer
+		code, forced := stop(cmd, time.Second)
+		fmt.Printf("%-18s code %3d, SIGKILL nécessaire : %v\n", c.name, code, forced)
+	}
+}
+```
+
+Sortie :
+
+```
+gère SIGTERM       code   0, SIGKILL nécessaire : false
+ne prévoit rien    code 143, SIGKILL nécessaire : false
+derrière un shell  code 137, SIGKILL nécessaire : true
+```
+
 ### La sonde de santé
 
 `HEALTHCHECK` fait exécuter périodiquement une commande **dans** le conteneur. Docker marque le conteneur
@@ -170,6 +618,62 @@ D'où deux règles :
 
 Les orchestrateurs (Kubernetes, leçon 9) ont leurs propres sondes et ignorent `HEALTHCHECK`. Celui-ci reste
 utile avec `docker run` et Docker Compose.
+
+La sous-commande `healthcheck` réduite à sa fonction, essayée contre un serveur sain, un serveur en erreur, un serveur trop lent et un serveur absent : 0 ou 1, jamais d'attente sans fin.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"time"
+)
+
+// healthcheck renvoie le code de sortie attendu par HEALTHCHECK : 0 sain, 1 malade.
+func healthcheck(url string) int {
+	c := http.Client{Timeout: 200 * time.Millisecond} // plus court que --timeout du Dockerfile
+	resp, err := c.Get(url)
+	if err != nil {
+		return 1
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 1
+	}
+	return 0
+}
+
+func main() {
+	for _, tc := range []struct {
+		name string
+		h    http.HandlerFunc
+	}{
+		{"sain", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, "ok") }},
+		{"en erreur", func(w http.ResponseWriter, r *http.Request) { http.Error(w, "non", http.StatusServiceUnavailable) }},
+		{"trop lent", func(w http.ResponseWriter, r *http.Request) { time.Sleep(400 * time.Millisecond) }},
+	} {
+		srv := httptest.NewServer(tc.h)
+		fmt.Printf("%-10s code %d\n", tc.name, healthcheck(srv.URL+"/healthz"))
+		srv.Close()
+		if tc.name == "trop lent" {
+			fmt.Printf("%-10s code %d\n", "absent", healthcheck(srv.URL+"/healthz")) // serveur fermé
+		}
+	}
+}
+```
+
+Sortie :
+
+```
+sain       code 0
+en erreur  code 1
+trop lent  code 1
+absent     code 1
+```
 
 ## Exemple
 
@@ -257,7 +761,10 @@ func report() {
 	if pool, err := x509.SystemCertPool(); err != nil {
 		log.Printf("certificats : %v", err)
 	} else {
-		_, err := http.Get("https://proxy.golang.org/")
+		resp, err := http.Get("https://proxy.golang.org/")
+		if err == nil {
+			resp.Body.Close()
+		}
 		log.Printf("certificats : pool chargé, HTTPS : %v", errOrOK(err))
 		_ = pool
 	}
@@ -320,9 +827,9 @@ Le `.dockerignore` :
 .git
 bin/
 dist/
-*.test
-*.out
-.env
+**/*.test
+**/*.out
+**/.env
 Dockerfile*
 ```
 
@@ -419,6 +926,79 @@ code de sortie 0
 8. **Un secret passé en `ARG` ou copié dans l'image** : il reste lisible dans l'historique des couches
    (`docker history`). Les secrets arrivent à l'exécution (leçons 5 et 8).
 
+Un contrôle de Dockerfile qui repère les erreurs 1, 4, 6, 7 et 8. Les contrôles sont volontairement simples ; `docker build --check` en propose d'autres.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+const bad = `
+FROM golang:1.27.3
+ARG DB_PASSWORD
+COPY . .
+RUN go mod download
+RUN go build -o /svc ./cmd/svc
+CMD /svc --port 8080
+`
+
+func lint(src string) (out []string) {
+	copied, user, final := false, false, ""
+	for line := range strings.Lines(src) {
+		instr, rest, _ := strings.Cut(strings.TrimSpace(line), " ")
+		up := strings.ToUpper(rest)
+		switch instr {
+		case "FROM":
+			final, copied, user = rest, false, strings.Contains(rest, "nonroot")
+		case "COPY":
+			copied = copied || rest == ". ."
+		case "RUN":
+			if copied && strings.Contains(rest, "go mod download") {
+				out = append(out, "COPY . . avant go mod download : dépendances retéléchargées à chaque modification")
+			}
+		case "USER":
+			user = rest != "root" && rest != "0"
+		case "ARG", "ENV":
+			if strings.Contains(up, "PASSWORD") || strings.Contains(up, "TOKEN") || strings.Contains(up, "SECRET") {
+				out = append(out, instr+" "+rest+" : un secret dans l'historique de l'image")
+			}
+		case "CMD", "ENTRYPOINT":
+			if !strings.HasPrefix(rest, "[") {
+				out = append(out, instr+" sans crochets : un shell devient le processus 1")
+			}
+		}
+	}
+	if strings.HasPrefix(final, "golang:") {
+		out = append(out, "image finale "+final+" : compilateur et shell livrés")
+	}
+	if !user {
+		out = append(out, "pas d'utilisateur non privilégié")
+	}
+	return out
+}
+
+func main() {
+	for _, m := range lint(bad) {
+		fmt.Println("-", m)
+	}
+}
+```
+
+Sortie :
+
+```
+- ARG DB_PASSWORD : un secret dans l'historique de l'image
+- COPY . . avant go mod download : dépendances retéléchargées à chaque modification
+- CMD sans crochets : un shell devient le processus 1
+- image finale golang:1.27.3 : compilateur et shell livrés
+- pas d'utilisateur non privilégié
+```
+
 ## Bonnes pratiques Go
 
 - Multi-étapes : `golang:<version exacte>` pour construire, `distroless/static:nonroot` pour livrer.
@@ -429,6 +1009,91 @@ code de sortie 0
 - Le binaire comme sonde de santé ; `USER` non privilégié ; port au-dessus de 1024, qui fonctionne partout.
 - La même version de Go dans l'image de build et dans `go.mod` (`toolchain`) : sinon la version de Go,
   et donc le binaire, dépendent de l'image (leçon 2, défi).
+
+Le squelette d'un programme fait pour un conteneur : une sous-commande de sonde, un port au-dessus de 1024, un arrêt borné. Pour l'essayer ici, il s'envoie lui-même le `SIGTERM` que Docker lui enverrait.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+)
+
+const addr = "127.0.0.1:18089" // dans un conteneur : ":8080"
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
+		os.Exit(healthcheck())
+	}
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, "ok") })
+	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	errc := make(chan error, 1)
+	go func() { errc <- srv.ListenAndServe() }()
+
+	go func() { // la démonstration : une sonde, puis « docker stop »
+		time.Sleep(100 * time.Millisecond)
+		fmt.Println("sonde :", healthcheck())
+		syscall.Kill(os.Getpid(), syscall.SIGTERM)
+	}()
+
+	select {
+	case err := <-errc:
+		return err // port pris, par exemple
+	case <-ctx.Done():
+		fmt.Println("arrêt demandé")
+	}
+	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second) // < les 10 s de docker stop
+	defer cancel()
+	if err := srv.Shutdown(sctx); err != nil {
+		return err
+	}
+	if err := <-errc; !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	fmt.Println("arrêt terminé")
+	return nil
+}
+
+func healthcheck() int {
+	c := http.Client{Timeout: 2 * time.Second}
+	resp, err := c.Get("http://" + addr + "/healthz")
+	if err != nil {
+		return 1
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 1
+	}
+	return 0
+}
+```
+
+Sortie :
+
+```
+sonde : 0
+arrêt demandé
+arrêt terminé
+```
 
 ## Ce que je dois retenir
 

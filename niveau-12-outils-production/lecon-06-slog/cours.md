@@ -43,6 +43,51 @@ time=2026-11-03T13:12:01.123+01:00 level=INFO msg=requête method=GET route="GET
 - **`log.With("module", "prêts")`** renvoie un logger qui ajoute ces attributs à chaque ligne. C'est le logger
   qu'on passe à un composant (N10 L3).
 
+Paires, attributs typés, groupe, logger avec attributs communs, dans les deux formats, puis la paire incomplète. `ReplaceAttr` retire ici l'heure pour que la sortie soit la même à chaque exécution.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"log/slog"
+	"os"
+	"time"
+)
+
+func noTime(groups []string, a slog.Attr) slog.Attr {
+	if a.Key == slog.TimeKey && len(groups) == 0 {
+		return slog.Attr{} // un attribut vide n'est pas écrit
+	}
+	return a
+}
+
+func main() {
+	opts := &slog.HandlerOptions{ReplaceAttr: noTime}
+	for _, h := range []slog.Handler{slog.NewTextHandler(os.Stdout, opts), slog.NewJSONHandler(os.Stdout, opts)} {
+		log := slog.New(h).With("module", "prêts") // sur chaque ligne de ce composant
+		log.Info("requête", "method", "GET", "status", 200)
+		log.Info("requête", slog.Int("status", 200), slog.Duration("attente", 12*time.Millisecond))
+		log.Info("connexion", slog.Group("db", "host", "db1", "port", 5432))
+		log.Info("incomplet", "status") // la valeur manque : go vet le signale
+	}
+}
+```
+
+Sortie :
+
+```
+level=INFO msg=requête module=prêts method=GET status=200
+level=INFO msg=requête module=prêts status=200 attente=12ms
+level=INFO msg=connexion module=prêts db.host=db1 db.port=5432
+level=INFO msg=incomplet module=prêts !BADKEY=status
+{"level":"INFO","msg":"requête","module":"prêts","method":"GET","status":200}
+{"level":"INFO","msg":"requête","module":"prêts","status":200,"attente":12000000}
+{"level":"INFO","msg":"connexion","module":"prêts","db":{"host":"db1","port":5432}}
+{"level":"INFO","msg":"incomplet","module":"prêts","!BADKEY":"status"}
+```
+
 ### Les niveaux
 
 `slog` a quatre niveaux, `DEBUG`, `INFO`, `WARN` et `ERROR`. Une ligne sous le niveau configuré n'est pas
@@ -61,6 +106,63 @@ pour une seule panne, et rend les journaux illisibles (N2 L6).
 
 Le niveau du gestionnaire peut être un `*slog.LevelVar`, modifiable à chaud sans course (leçon 5, défi).
 
+Un niveau est un entier : `DEBUG` -4, `INFO` 0, `WARN` 4, `ERROR` 8. Le gestionnaire écrit tout ce qui est au moins au niveau configuré. Avec un `LevelVar`, ce niveau change pendant l'exécution.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"os"
+)
+
+func main() {
+	var level slog.LevelVar // INFO par défaut
+	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: &level,
+		ReplaceAttr: func(g []string, a slog.Attr) slog.Attr {
+			if a.Key == slog.TimeKey {
+				return slog.Attr{}
+			}
+			return a
+		}}))
+	emit := func() {
+		log.Debug("étape interne", "n", 3)
+		log.Info("requête", "status", 200)
+		log.Warn("relance réussie", "attempt", 2)
+		log.Error("tâche abandonnée", "err", "délai dépassé")
+	}
+	for _, l := range []slog.Level{slog.LevelInfo, slog.LevelWarn, slog.LevelDebug} {
+		level.Set(l)
+		fmt.Printf("== niveau %v (%d)\n", l, int(l))
+		emit()
+	}
+	level.Set(slog.LevelError)
+	fmt.Println("INFO actif ?", log.Enabled(context.Background(), slog.LevelInfo))
+}
+```
+
+Sortie :
+
+```
+== niveau INFO (0)
+level=INFO msg=requête status=200
+level=WARN msg="relance réussie" attempt=2
+level=ERROR msg="tâche abandonnée" err="délai dépassé"
+== niveau WARN (4)
+level=WARN msg="relance réussie" attempt=2
+level=ERROR msg="tâche abandonnée" err="délai dépassé"
+== niveau DEBUG (-4)
+level=DEBUG msg="étape interne" n=3
+level=INFO msg=requête status=200
+level=WARN msg="relance réussie" attempt=2
+level=ERROR msg="tâche abandonnée" err="délai dépassé"
+INFO actif ? false
+```
+
 ### Les gestionnaires
 
 Un `*slog.Logger` construit des **enregistrements** (`slog.Record`) et les passe à un **gestionnaire**
@@ -76,6 +178,63 @@ choisit par la configuration (leçon 5) : texte en local, JSON en production.
 
 `slog.SetDefault(logger)` fait de ce logger celui des fonctions globales (`slog.Info`) **et** du vieux paquet
 `log` : les bibliothèques qui utilisent `log.Printf` écrivent alors aussi au bon format.
+
+Le format choisi par la configuration, `SetDefault` qui capture aussi le paquet `log`, et `slog.NewMultiHandler` (Go 1.26), qui envoie chaque ligne à plusieurs gestionnaires, chacun avec son propre niveau.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"log"
+	"log/slog"
+	"os"
+)
+
+func newHandler(w io.Writer, format string, level slog.Leveler) slog.Handler {
+	opts := &slog.HandlerOptions{Level: level, ReplaceAttr: func(g []string, a slog.Attr) slog.Attr {
+		if a.Key == slog.TimeKey {
+			return slog.Attr{}
+		}
+		return a
+	}}
+	if format == "json" {
+		return slog.NewJSONHandler(w, opts)
+	}
+	return slog.NewTextHandler(w, opts)
+}
+
+func main() {
+	var errorsOnly bytes.Buffer // un second destinataire, pour les erreurs seulement
+	slog.SetDefault(slog.New(slog.NewMultiHandler(
+		newHandler(os.Stdout, os.Getenv("LOG_FORMAT"), slog.LevelInfo), // la sortie standard
+		newHandler(&errorsOnly, "json", slog.LevelError),
+	)))
+	slog.Info("démarrage", "addr", ":8080")
+	log.Printf("ancienne bibliothèque : %d connexions", 3) // passe par slog, au niveau INFO
+	slog.Error("base injoignable")
+	fmt.Print("copie des erreurs : ", errorsOnly.String())
+}
+```
+
+Sortie :
+
+```
+$ go run .
+level=INFO msg=démarrage addr=:8080
+level=INFO msg="ancienne bibliothèque : 3 connexions"
+level=ERROR msg="base injoignable"
+copie des erreurs : {"level":"ERROR","msg":"base injoignable"}
+$ LOG_FORMAT=json go run .
+{"level":"INFO","msg":"démarrage","addr":":8080"}
+{"level":"INFO","msg":"ancienne bibliothèque : 3 connexions"}
+{"level":"ERROR","msg":"base injoignable"}
+copie des erreurs : {"level":"ERROR","msg":"base injoignable"}
+```
 
 ### Le contexte de la requête
 
@@ -99,6 +258,70 @@ Un `log.Info` sans contexte ne peut pas savoir à quelle requête il appartient.
 Un gestionnaire maison doit respecter le contrat de `slog.Handler` : groupes, `WithAttrs`, attributs vides,
 heure nulle… Le paquet `testing/slogtest` le vérifie par une batterie de tests prête à l'emploi.
 
+Pourquoi le gestionnaire enveloppant doit redéfinir `WithAttrs` : la version incomplète perd l'identifiant dès le premier `With`, sans aucune erreur.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"log/slog"
+	"os"
+)
+
+type key struct{}
+
+func addID(ctx context.Context, r slog.Record) slog.Record {
+	if id, ok := ctx.Value(key{}).(string); ok {
+		r.AddAttrs(slog.String("request_id", id))
+	}
+	return r
+}
+
+type incomplete struct{ slog.Handler } // WithAttrs et WithGroup viennent du gestionnaire enveloppé
+
+func (h incomplete) Handle(ctx context.Context, r slog.Record) error {
+	return h.Handler.Handle(ctx, addID(ctx, r))
+}
+
+type complete struct{ slog.Handler }
+
+func (h complete) Handle(ctx context.Context, r slog.Record) error {
+	return h.Handler.Handle(ctx, addID(ctx, r))
+}
+func (h complete) WithAttrs(a []slog.Attr) slog.Handler { return complete{h.Handler.WithAttrs(a)} }
+func (h complete) WithGroup(n string) slog.Handler      { return complete{h.Handler.WithGroup(n)} }
+
+func main() {
+	base := slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{ReplaceAttr: func(g []string, a slog.Attr) slog.Attr {
+		if a.Key == slog.TimeKey || a.Key == slog.LevelKey {
+			return slog.Attr{}
+		}
+		return a
+	}})
+	ctx := context.WithValue(context.Background(), key{}, "r-42")
+	for _, h := range []slog.Handler{incomplete{base}, complete{base}} {
+		log := slog.New(h)
+		log.InfoContext(ctx, "direct")
+		log.With("module", "prêts").InfoContext(ctx, "après With")
+		log.Info("sans contexte") // aucune requête connue
+	}
+}
+```
+
+Sortie :
+
+```
+msg=direct request_id=r-42
+msg="après With" module=prêts
+msg="sans contexte"
+msg=direct request_id=r-42
+msg="après With" module=prêts request_id=r-42
+msg="sans contexte"
+```
+
 ### Ce qu'on ne journalise jamais
 
 - **Les secrets** : mots de passe, jetons, clés, en-têtes `Authorization` et `Cookie`, chaînes de connexion.
@@ -121,6 +344,60 @@ Deux protections, complémentaires :
 
 Aucune des deux n'est parfaite : un secret journalisé sous la clé `"valeur"` passe à travers `ReplaceAttr`.
 La revue de code et les tests restent nécessaires.
+
+Les deux protections, chacune sur ce qu'elle sait faire : le type `Borrower` se décrit lui-même, `ReplaceAttr` masque par clé, y compris dans un groupe. Leurs trous sont l'objet de l'exercice E4.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"log/slog"
+	"net/http"
+	"os"
+	"strings"
+)
+
+type Borrower struct {
+	ID          int
+	Name, Email string
+}
+
+// LogValue : la seule forme sous laquelle un emprunteur entre dans un journal.
+func (b Borrower) LogValue() slog.Value { return slog.GroupValue(slog.Int("id", b.ID)) }
+
+func redact(groups []string, a slog.Attr) slog.Attr {
+	if a.Key == slog.TimeKey {
+		return slog.Attr{}
+	}
+	for _, s := range []string{"password", "token", "authorization", "cookie"} {
+		if strings.Contains(strings.ToLower(a.Key), s) {
+			return slog.String(a.Key, "[masqué]")
+		}
+	}
+	return a
+}
+
+func main() {
+	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{ReplaceAttr: redact}))
+	log.Info("prêt créé", "borrower", Borrower{7, "Ada", "ada@example.com"})
+
+	r, _ := http.NewRequest("GET", "/users/42?token=t0k3n", nil)
+	r.Header.Set("Authorization", "Bearer abc")
+	r.Pattern = "GET /users/{id}" // rempli par le ServeMux dans un vrai serveur
+	log.Info("requête",
+		"route", r.Pattern, // le motif, pas r.URL : elle contient un jeton
+		slog.Group("headers", "Authorization", r.Header.Get("Authorization"), "Accept", "*/*"))
+}
+```
+
+Sortie :
+
+```
+level=INFO msg="prêt créé" borrower.id=7
+level=INFO msg=requête route="GET /users/{id}" headers.Authorization=[masqué] headers.Accept=*/*
+```
 
 ### Le coût
 
@@ -148,6 +425,52 @@ Mesuré dans l'exemple (une ligne de trois attributs, écrite dans un écrivain 
 Un piège de mesure, trouvé en écrivant ce tableau : avec `log.New(io.Discard, …)`, `log.Printf` prend 8,8 ns.
 Le paquet `log` **reconnaît** `io.Discard` et ne formate plus rien. Les benchmarks utilisent donc un écrivain
 neutre (`sink`).
+
+Ce qui est payé quand la ligne n'est **pas** écrite : l'argument calculé avant l'appel l'est toujours, le `LogValuer` jamais. On compte les appels, plus parlants ici que des nanosecondes.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+)
+
+var calls int
+
+func dump() string { calls++; return "un résumé long à calculer" }
+
+type lazy struct{} // le même calcul, différé
+
+func (lazy) LogValue() slog.Value { return slog.StringValue(dump()) }
+
+func count(f func()) int { calls = 0; f(); return calls }
+
+func main() {
+	log := slog.New(slog.NewJSONHandler(io.Discard, nil)) // niveau INFO
+	fmt.Println("Debug, argument calculé :", count(func() { log.Debug("x", "dump", dump()) }))
+	fmt.Println("Debug, LogValuer        :", count(func() { log.Debug("x", "dump", lazy{}) }))
+	fmt.Println("Info,  LogValuer        :", count(func() { log.Info("x", "dump", lazy{}) }))
+	fmt.Println("Debug, après Enabled    :", count(func() {
+		if log.Enabled(context.Background(), slog.LevelDebug) {
+			log.Debug("x", "dump", dump())
+		}
+	}))
+}
+```
+
+Sortie :
+
+```
+Debug, argument calculé : 1
+Debug, LogValuer        : 0
+Info,  LogValuer        : 1
+Debug, après Enabled    : 0
+```
 
 ## Exemple
 
@@ -246,6 +569,9 @@ type statusWriter struct {
 }
 
 func (s *statusWriter) WriteHeader(code int) { s.status = code; s.ResponseWriter.WriteHeader(code) }
+
+// Unwrap laisse http.ResponseController atteindre le vrai ResponseWriter (Flush, délais ; N7 L3).
+func (s *statusWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }
 
 // Middleware : un identifiant de requête dans le contexte, et UNE ligne par requête (N10 L10).
 func Middleware(log *slog.Logger, next http.Handler) http.Handler {
@@ -485,6 +811,10 @@ Et en JSON (`LOG_FORMAT=json go run ./cmd/svc`) :
 {"time":"2026-11-03T18:42:00.577629737+01:00","level":"INFO","msg":"connexion","password":"[masqué]","db":{"api_token":"[masqué]"}}
 ```
 
+Une différence à connaître entre les deux formats : une `time.Duration` s'écrit `90.89µs` en texte, mais en JSON
+c'est un **nombre de nanosecondes** (`23074`), sans unité. Un attribut nommé `durée_ms`, écrit avec
+`slog.Float64`, évite de se tromper d'un facteur mille ou un million en lisant le journal.
+
 Les tests et les benchmarks :
 
 ```
@@ -537,6 +867,58 @@ BenchmarkLog/debug-désactivé-8           15.5 ns/op    0 B/op   0 allocs/op
 9. **`ERROR` pour tout ce qui sort de l'ordinaire** : les alertes fondées sur `ERROR` sonnent sans arrêt, et
    on cesse de les regarder.
 
+Les erreurs 1 et 2 : une panne journalisée par trois couches donne trois lignes, dont aucune ne porte tout le contexte ; et deux événements identiques, avec des valeurs dans le message, ne se regroupent pas.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+)
+
+var errDB = errors.New("connexion refusée")
+
+func noisy(log *slog.Logger) error { // chaque couche journalise PUIS renvoie
+	log.Error("dépôt", "err", errDB)
+	err := fmt.Errorf("lire le livre 42 : %w", errDB)
+	log.Error("service", "err", err)
+	return err
+}
+
+func quiet() error { return fmt.Errorf("lire le livre 42 : %w", errDB) } // chaque couche ajoute son contexte
+
+func main() {
+	var buf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&buf, nil))
+	log.Error("requête", "err", noisy(log))
+	fmt.Println("journalisée partout :", strings.Count(buf.String(), "\n"), "lignes pour une panne")
+	buf.Reset()
+	log.Error("requête", "err", quiet())
+	fmt.Println("journalisée une fois :", strings.Count(buf.String(), "\n"), "ligne, cause comprise :", strings.Contains(buf.String(), "connexion refusée"))
+
+	messages := map[string]int{} // ce que compterait un outil de collecte
+	for id := range 3 {
+		messages[fmt.Sprintf("utilisateur %d créé", id)]++
+		messages["utilisateur créé"]++
+	}
+	fmt.Println("événements distincts :", messages)
+}
+```
+
+Sortie :
+
+```
+journalisée partout : 3 lignes pour une panne
+journalisée une fois : 1 ligne, cause comprise : true
+événements distincts : map[utilisateur 0 créé:1 utilisateur 1 créé:1 utilisateur 2 créé:1 utilisateur créé:3]
+```
+
 ## Bonnes pratiques Go
 
 - `log/slog`, gestionnaire JSON en production, texte en local, sur la sortie standard.
@@ -547,6 +929,88 @@ BenchmarkLog/debug-désactivé-8           15.5 ns/op    0 B/op   0 allocs/op
 - `LogValuer` sur les types qui contiennent des données sensibles ; `ReplaceAttr` comme filet de sécurité.
 - Une ligne par requête au niveau `INFO`, une erreur journalisée une fois, `DEBUG` désactivé en production.
 - `testing/slogtest` pour tout gestionnaire maison.
+
+Un test qui relit les journaux comme des données : un objet JSON par ligne, le bon niveau, l'attribut attendu. C'est la façon de vérifier qu'une erreur est journalisée une fois et une seule. `t.Output()` et `slogtest` sont traités dans l'exemple et l'exercice E5.
+
+#### Programme complet
+
+```go
+// Fichier : loan.go
+package loan
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+)
+
+var ErrTaken = errors.New("livre déjà prêté")
+
+type Service struct{ Log *slog.Logger } // le logger est injecté, pas global
+
+func (s Service) Lend(ctx context.Context, book int, free bool) error {
+	if !free {
+		return ErrTaken // renvoyée, pas journalisée
+	}
+	s.Log.InfoContext(ctx, "livre prêté", slog.Int("book_id", book))
+	return nil
+}
+
+// Handle est la frontière : c'est ici que l'erreur est traitée, donc journalisée.
+func (s Service) Handle(ctx context.Context, book int, free bool) int {
+	if err := s.Lend(ctx, book, free); err != nil {
+		s.Log.WarnContext(ctx, "prêt refusé", slog.Int("book_id", book), slog.Any("err", err))
+		return 409
+	}
+	return 201
+}
+```
+
+```go
+// Fichier : loan_test.go
+package loan
+
+import (
+	"bytes"
+	"encoding/json"
+	"log/slog"
+	"testing"
+)
+
+func TestRefusedLoanLoggedOnce(t *testing.T) {
+	var buf bytes.Buffer
+	s := Service{slog.New(slog.NewJSONHandler(&buf, nil))}
+	if code := s.Handle(t.Context(), 42, false); code != 409 {
+		t.Fatalf("code %d", code)
+	}
+	type line struct {
+		Level, Msg, Err string
+		BookID          int `json:"book_id"`
+	}
+	var lines []line
+	for dec := json.NewDecoder(&buf); dec.More(); {
+		var l line
+		if err := dec.Decode(&l); err != nil {
+			t.Fatal(err)
+		}
+		lines = append(lines, l)
+	}
+	want := line{"WARN", "prêt refusé", ErrTaken.Error(), 42}
+	if len(lines) != 1 || lines[0] != want {
+		t.Fatalf("journal : %+v, attendu une ligne %+v", lines, want)
+	}
+}
+```
+
+Sortie :
+
+```
+$ go test -v .
+=== RUN   TestRefusedLoanLoggedOnce
+--- PASS: TestRefusedLoanLoggedOnce (0.00s)
+PASS
+ok  	exemple	(cached)
+```
 
 ## Ce que je dois retenir
 

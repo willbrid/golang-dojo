@@ -29,6 +29,38 @@ d'environnement, fichiers montés par l'orchestrateur), pas de fichiers intégr�
 construit une fois (leçon 3) et se déploie partout. Docker, Compose, Kubernetes et les plateformes
 d'hébergement savent tous fournir des variables d'environnement.
 
+Le même exécutable, deux déploiements. L'adresse et le niveau de détail changent de l'extérieur ; la règle métier (trois prêts au plus) est une constante du code, testée une fois.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"cmp"
+	"fmt"
+	"os"
+)
+
+const maxLoans = 3 // une règle métier : la changer est une décision, une revue et une version
+
+func main() {
+	addr := cmp.Or(os.Getenv("ADDR"), "127.0.0.1:8080") // dépend du déploiement
+	detail := cmp.Or(os.Getenv("DETAIL"), "1") == "1"
+	fmt.Println("écoute sur", addr, "; détail :", detail, "; prêts au plus :", maxLoans)
+}
+```
+
+Sortie :
+
+```
+$ go build -o svc .
+$ ./svc
+écoute sur 127.0.0.1:8080 ; détail : true ; prêts au plus : 3
+$ ADDR=:80 DETAIL=0 ./svc
+écoute sur :80 ; détail : false ; prêts au plus : 3
+```
+
 ### Les sources et leur précédence
 
 De la plus faible à la plus forte :
@@ -48,6 +80,76 @@ journal, URL) se fait au chargement, avec les fonctions de la bibliothèque stan
 `flag` déjà vu, avec un `FlagSet` (un jeu d'options indépendant, qu'on peut créer dans un test). `fs.TextVar` accepte toute valeur qui sait se lire depuis du texte,
 comme `slog.Level`.
 
+La précédence complète pour trois réglages, avec en plus l'**origine** de chaque valeur. `fs.Visit` ne parcourt que les options réellement données (`VisitAll` les parcourt toutes) : c'est la façon de savoir qu'une option vient de la ligne de commande.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"strconv"
+	"time"
+)
+
+func main() {
+	workers, timeout, level := 4, 5*time.Second, slog.LevelInfo // 1. les défauts
+	origin := map[string]string{}
+
+	// 2. L'environnement : des chaînes, à convertir.
+	fromEnv := func(name, opt string, set func(string) error) {
+		v := os.Getenv(name)
+		if v == "" {
+			return
+		}
+		if err := set(v); err != nil {
+			fmt.Printf("%s : %v\n", name, err)
+			os.Exit(2)
+		}
+		origin[opt] = "environnement"
+	}
+	fromEnv("WORKERS", "workers", func(s string) (err error) { workers, err = strconv.Atoi(s); return })
+	fromEnv("TIMEOUT", "timeout", func(s string) (err error) { timeout, err = time.ParseDuration(s); return })
+	fromEnv("LOG_LEVEL", "log-level", func(s string) error { return level.UnmarshalText([]byte(s)) })
+
+	// 3. Les options : leur valeur par défaut est celle déjà chargée.
+	fs := flag.NewFlagSet("svc", flag.ExitOnError)
+	fs.IntVar(&workers, "workers", workers, "nombre de workers")
+	fs.DurationVar(&timeout, "timeout", timeout, "délai")
+	fs.TextVar(&level, "log-level", level, "niveau de journal")
+	fs.Parse(os.Args[1:])
+	fs.Visit(func(f *flag.Flag) { origin[f.Name] = "option" })
+
+	fs.VisitAll(func(f *flag.Flag) {
+		o := origin[f.Name]
+		if o == "" {
+			o = "défaut"
+		}
+		fmt.Printf("%-10s %-6v (%s)\n", f.Name, f.Value, o)
+	})
+}
+```
+
+Sortie :
+
+```
+$ go build -o svc .
+$ ./svc
+log-level  INFO   (défaut)
+timeout    5s     (défaut)
+workers    4      (défaut)
+$ WORKERS=16 LOG_LEVEL=warn ./svc -workers 2
+log-level  WARN   (environnement)
+timeout    5s     (défaut)
+workers    2      (option)
+$ TIMEOUT=30 ./svc
+TIMEOUT : time: missing unit in duration "30"
+```
+
 ### Une struct, chargée une fois
 
 ```go
@@ -66,6 +168,66 @@ run(ctx, cfg)
 - **La configuration effective est journalisée au démarrage** (sans secrets). C'est la première chose qu'on
   regarde quand un service se comporte bizarrement : « avec quelle configuration tourne-t-il ? ».
 
+Une dépendance cachée contre une dépendance déclarée. La fonction qui lit l'environnement change de comportement au milieu du programme ; celle qui reçoit la configuration n'a qu'une valeur, visible dans sa signature.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+)
+
+type Config struct{ PageSize int }
+
+// Load est le seul endroit qui lit l'environnement ; getenv est injectée.
+func Load(getenv func(string) string) (Config, error) {
+	c := Config{PageSize: 20}
+	if v := getenv("PAGE_SIZE"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("PAGE_SIZE : %w", err)
+		}
+		c.PageSize = n
+	}
+	return c, nil
+}
+
+func pagesCachee(items int) int { // rien, dans la signature, ne dit qu'elle dépend de PAGE_SIZE
+	size, _ := strconv.Atoi(os.Getenv("PAGE_SIZE"))
+	if size == 0 {
+		size = 20
+	}
+	return (items + size - 1) / size
+}
+
+func pages(c Config, items int) int { return (items + c.PageSize - 1) / c.PageSize }
+
+func main() {
+	// Dans un test : une map, sans toucher à l'environnement du processus.
+	env := map[string]string{"PAGE_SIZE": "50"}
+	c, err := Load(func(k string) string { return env[k] })
+	fmt.Println("chargée :", c, err, "→", pages(c, 100), "pages")
+
+	fmt.Println("cachée, avant :", pagesCachee(100))
+	os.Setenv("PAGE_SIZE", "10") // un autre test, une bibliothèque…
+	fmt.Println("cachée, après :", pagesCachee(100))
+	fmt.Println("déclarée      :", pages(c, 100))
+}
+```
+
+Sortie :
+
+```
+chargée : {50} <nil> → 2 pages
+cachée, avant : 5
+cachée, après : 10
+déclarée      : 2
+```
+
 ### Valider au démarrage
 
 Un service mal configuré doit **refuser de démarrer**, immédiatement et clairement. Il ne doit pas démarrer
@@ -80,6 +242,72 @@ vérifie donc dans `Load` :
 Toutes les erreurs sont **rassemblées** (`errors.Join`, N2 L6) et rapportées ensemble. Corriger une erreur,
 relancer, découvrir la suivante, et ainsi de suite, est une perte de temps pendant un déploiement. Le
 programme sort avec un code **distinct** (2), qu'un script ou un orchestrateur distingue d'un plantage.
+
+Les quatre sortes de contrôles, toutes les erreurs ensemble, et le code de sortie 2. `errors.Join` garde chaque erreur accessible à `errors.Is`.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"time"
+)
+
+var ErrMissing = errors.New("obligatoire")
+
+type Config struct {
+	DatabaseURL     string
+	Workers         int
+	Request, Grace  time.Duration
+	Addr, AdminAddr string
+}
+
+func (c Config) Validate() error {
+	var errs []error
+	bad := func(name string, err error) { errs = append(errs, fmt.Errorf("%s : %w", name, err)) }
+	if c.DatabaseURL == "" { // présence
+		bad("DATABASE_URL", ErrMissing)
+	} else if u, err := url.Parse(c.DatabaseURL); err != nil || u.Scheme != "postgres" { // format
+		bad("DATABASE_URL", errors.New("adresse postgres:// attendue"))
+	}
+	if c.Workers < 1 || c.Workers > 256 { // plage
+		bad("WORKERS", fmt.Errorf("%d hors de [1, 256]", c.Workers))
+	}
+	if c.Grace <= c.Request { // cohérence entre deux valeurs, chacune correcte seule
+		bad("SHUTDOWN_GRACE", fmt.Errorf("%v doit dépasser la plus longue requête (%v)", c.Grace, c.Request))
+	}
+	if c.Addr == c.AdminAddr {
+		bad("ADMIN_ADDR", errors.New("doit différer de ADDR"))
+	}
+	return errors.Join(errs...)
+}
+
+func main() {
+	good := Config{"postgres://db/app", 4, 5 * time.Second, 10 * time.Second, ":8080", ":6060"}
+	fmt.Println("correcte :", good.Validate())
+	err := Config{Workers: 0, Request: 30 * time.Second, Grace: 10 * time.Second, Addr: ":8080", AdminAddr: ":8080"}.Validate()
+	fmt.Println("une valeur manque ?", errors.Is(err, ErrMissing))
+	fmt.Println(err)
+	os.Exit(2) // « mal configuré », distinct de 1
+}
+```
+
+Sortie :
+
+```
+$ go run .
+correcte : <nil>
+une valeur manque ? true
+DATABASE_URL : obligatoire
+WORKERS : 0 hors de [1, 256]
+SHUTDOWN_GRACE : 10s doit dépasser la plus longue requête (30s)
+ADMIN_ADDR : doit différer de ADDR
+```
 
 ### Les secrets
 
@@ -100,6 +328,56 @@ Un secret (mot de passe, jeton, clé) n'est pas une configuration comme les autr
 
 La leçon 6 ajoutera le masquage automatique dans `slog`, et la leçon 8 la gestion des secrets.
 
+Ce que d'autres peuvent lire d'un processus (Linux) : sa ligne de commande et son environnement, dans `/proc`. Le fichier, lui, n'y laisse que son chemin. Puis les deux façons dont un secret sort par un message.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"net/url"
+	"os"
+	"strings"
+)
+
+func main() {
+	cmdline, _ := os.ReadFile("/proc/self/cmdline") // lisible par tout utilisateur de la machine
+	environ, _ := os.ReadFile("/proc/self/environ") // par le même utilisateur, et par root
+	fmt.Println("option visible par ps          :", bytes.Contains(cmdline, []byte("s3cr3t-option")))
+	fmt.Println("variable visible dans environ  :", bytes.Contains(environ, []byte("s3cr3t-env")))
+
+	b, err := os.ReadFile(os.Getenv("API_TOKEN_FILE"))
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	token := strings.TrimSpace(string(b)) // le saut de ligne final n'en fait pas partie
+	fmt.Println("fichier lu, longueur", len(token), "; visible :", bytes.Contains(append(cmdline, environ...), []byte(token)))
+
+	u, _ := url.Parse("postgres://app:s3cr3t@db/app")
+	fmt.Println("String   :", u)
+	fmt.Println("Redacted :", u.Redacted())
+	_, err = url.Parse("postgres://app:s3cr%t@db/app")
+	fmt.Println("erreur   :", err) // le mot de passe est dans le message
+}
+```
+
+Sortie :
+
+```
+$ go build -o svc .
+$ printf 's3cr3t-fichier\n' > jeton.txt && API_TOKEN=s3cr3t-env API_TOKEN_FILE=jeton.txt ./svc -token=s3cr3t-option
+option visible par ps          : true
+variable visible dans environ  : true
+fichier lu, longueur 14 ; visible : false
+String   : postgres://app:s3cr3t@db/app
+Redacted : postgres://app:xxxxx@db/app
+erreur   : parse "postgres://app:s3cr%t@db/app": invalid URL escape "%t"
+```
+
 ### Les drapeaux de fonctionnalités
 
 Une fonctionnalité fusionnée mais pas encore ouverte à tous (leçon 1, développement sur le tronc) se
@@ -108,12 +386,136 @@ protège par un **drapeau**. Ici, c'est une simple liste : `FEATURES=export,beta
 les combinaisons s'accumulent. Les drapeaux par utilisateur ou par pourcentage relèvent d'un service dédié,
 hors du périmètre de cette leçon.
 
+Des drapeaux déclarés : un nom inconnu est signalé au lieu d'être ignoré, et chaque drapeau porte la date à laquelle il devrait avoir disparu du code.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strings"
+	"time"
+)
+
+// flags : les drapeaux existants, et la date prévue de leur retrait.
+var flags = map[string]time.Time{
+	"export": time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC),
+	"beta":   time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC),
+}
+
+func parse(list string) (on map[string]bool, unknown []string) {
+	on = map[string]bool{}
+	for f := range strings.SplitSeq(list, ",") {
+		f = strings.TrimSpace(f)
+		if _, ok := flags[f]; ok {
+			on[f] = true
+		} else if f != "" {
+			unknown = append(unknown, f)
+		}
+	}
+	return on, unknown
+}
+
+func main() {
+	on, unknown := parse("export, betta")
+	fmt.Println("activés :", on, " inconnus :", unknown)
+	if on["export"] {
+		fmt.Println("nouvel export")
+	} else {
+		fmt.Println("ancien export")
+	}
+	fmt.Println("beta :", on["beta"]) // une clé absente vaut false : désactivé par défaut
+
+	today := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	for _, name := range []string{"beta", "export"} {
+		if today.After(flags[name]) {
+			fmt.Println("à retirer du code :", name)
+		}
+	}
+}
+```
+
+Sortie :
+
+```
+activés : map[export:true]  inconnus : [betta]
+nouvel export
+beta : false
+à retirer du code : export
+```
+
 ### Changer la configuration à chaud ?
 
 Le plus simple, et le plus sûr, est de **redémarrer** le service : l'orchestrateur le fait sans interruption
 (leçon 9), et la validation au démarrage s'applique. Si un réglage doit vraiment changer sans redémarrage, par
 exemple un niveau de journal pendant un incident, on publie une nouvelle `Config` complète et validée par
 un `atomic.Pointer[Config]` (N6 L7). Les lecteurs ne voient jamais une configuration à moitié modifiée.
+
+Une configuration publiée d'un bloc. Les lecteurs vérifient un invariant (`Max` vaut toujours le double de `Min`) pendant qu'on la remplace 1 000 fois. Le programme est construit avec le détecteur de courses.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+)
+
+type Config struct{ Min, Max int } // Max == 2*Min, toujours
+
+func (c Config) Validate() error {
+	if c.Min < 1 || c.Max != 2*c.Min {
+		return errors.New("configuration incohérente")
+	}
+	return nil
+}
+
+type Store struct{ cur atomic.Pointer[Config] }
+
+// Update valide AVANT de publier : une configuration fausse ne remplace jamais une bonne.
+func (s *Store) Update(c Config) error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	s.cur.Store(&c) // c est une copie : plus personne ne la modifie
+	return nil
+}
+
+func main() {
+	var s Store
+	s.Update(Config{1, 2})
+	var torn atomic.Int64
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 10_000 {
+				if c := s.cur.Load(); c.Max != 2*c.Min { // UN Load, puis la même copie
+					torn.Add(1)
+				}
+			}
+		})
+	}
+	for i := 1; i <= 1000; i++ {
+		s.Update(Config{i, 2 * i})
+	}
+	wg.Wait()
+	fmt.Println("lectures incohérentes :", torn.Load())
+	fmt.Println("refusée :", s.Update(Config{5, 7}), "; en place :", *s.cur.Load())
+}
+```
+
+Sortie :
+
+```
+lectures incohérentes : 0
+refusée : configuration incohérente ; en place : {1000 2000}
+```
 
 ## Exemple
 
@@ -509,6 +911,51 @@ système de journaux, consultable par bien plus de monde que ceux qui ont accès
    une image par environnement, et ce qu'on teste n'est plus ce qu'on déploie.
 8. **`t.Setenv` partout dans les tests**, faute d'injection : des tests qui ne peuvent pas être parallèles.
 
+L'erreur 2 sous ses formes courantes : une conversion ratée laisse une valeur nulle plausible, et `os.Getenv` confond « absente » et « vide » (`os.LookupEnv` les distingue).
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"time"
+)
+
+func main() {
+	n, _ := strconv.Atoi(os.Getenv("WORKERS")) // l'erreur est jetée
+	d, _ := time.ParseDuration(os.Getenv("TIMEOUT"))
+	b, _ := strconv.ParseBool(os.Getenv("DEBUG"))
+	fmt.Println("en silence :", n, "worker, délai", d, ", débogage", b)
+
+	_, err := strconv.Atoi(os.Getenv("WORKERS"))
+	fmt.Println(err)
+	_, err = time.ParseDuration(os.Getenv("TIMEOUT"))
+	fmt.Println(err)
+	_, err = strconv.ParseBool(os.Getenv("DEBUG")) // accepte 1, t, true, 0, f, false…
+	fmt.Println(err)
+
+	for _, name := range []string{"PROXY", "JAMAIS_DEFINIE"} {
+		v, ok := os.LookupEnv(name)
+		fmt.Printf("%-15s Getenv %q, LookupEnv %q définie=%v\n", name, os.Getenv(name), v, ok)
+	}
+}
+```
+
+Sortie :
+
+```
+en silence : 0 worker, délai 0s , débogage false
+strconv.Atoi: parsing "8x": invalid syntax
+time: missing unit in duration "30"
+strconv.ParseBool: parsing "oui": invalid syntax
+PROXY           Getenv "", LookupEnv "" définie=true
+JAMAIS_DEFINIE  Getenv "", LookupEnv "" définie=false
+```
+
 ## Bonnes pratiques Go
 
 - Un paquet `config` : `Load(args, env, out) (Config, error)`, appelé une fois par `main`.
@@ -517,6 +964,100 @@ système de journaux, consultable par bien plus de monde que ceux qui ont accès
 - Secrets par fichier (`*_FILE`), jamais en option, jamais journalisés, jamais recopiés dans une erreur.
 - La configuration effective journalisée au démarrage, secrets masqués.
 - Une seule image pour tous les environnements ; seule la configuration change.
+
+Le tout en un seul fichier : `Load` injectable, précédence, erreurs rassemblées, secret par fichier, affichage sans secret, code de sortie 2.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type Config struct {
+	Workers int
+	Grace   time.Duration
+	Token   string
+}
+
+// String ne montre jamais le jeton. Attention à %#v, qui n'appelle pas String (exercice E4).
+func (c Config) String() string {
+	return fmt.Sprintf("workers=%d grace=%v token=[%d caractères]", c.Workers, c.Grace, len(c.Token))
+}
+
+type Env struct {
+	Getenv   func(string) string
+	ReadFile func(string) ([]byte, error)
+}
+
+func Load(args []string, env Env, out io.Writer) (Config, error) {
+	c := Config{Workers: 4, Grace: 10 * time.Second}
+	var errs []error
+	if v := env.Getenv("SVC_WORKERS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("SVC_WORKERS : %w", err))
+		} else {
+			c.Workers = n
+		}
+	}
+	if p := env.Getenv("SVC_TOKEN_FILE"); p == "" {
+		errs = append(errs, errors.New("SVC_TOKEN_FILE : obligatoire"))
+	} else if b, err := env.ReadFile(p); err != nil {
+		errs = append(errs, fmt.Errorf("SVC_TOKEN_FILE : %w", err))
+	} else {
+		c.Token = strings.TrimSpace(string(b))
+	}
+	fs := flag.NewFlagSet("svc", flag.ContinueOnError)
+	fs.SetOutput(out)
+	fs.IntVar(&c.Workers, "workers", c.Workers, "nombre de workers (SVC_WORKERS)")
+	fs.DurationVar(&c.Grace, "grace", c.Grace, "délai d'arrêt")
+	if err := fs.Parse(args); err != nil {
+		return Config{}, err
+	}
+	if c.Workers < 1 {
+		errs = append(errs, fmt.Errorf("workers : %d, au moins 1", c.Workers))
+	}
+	if c.Grace <= 0 {
+		errs = append(errs, fmt.Errorf("grace : %v, durée positive attendue", c.Grace))
+	}
+	return c, errors.Join(errs...)
+}
+
+func main() {
+	cfg, err := Load(os.Args[1:], Env{os.Getenv, os.ReadFile}, os.Stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		return
+	}
+	if err != nil {
+		fmt.Println(err)
+		os.Exit(2)
+	}
+	fmt.Println("configuration :", cfg)
+}
+```
+
+Sortie :
+
+```
+$ go build -o svc . && printf 'j3ton\n' > jeton.txt
+$ SVC_TOKEN_FILE=jeton.txt SVC_WORKERS=16 ./svc -workers 2
+configuration : workers=2 grace=10s token=[5 caractères]
+$ SVC_WORKERS=beaucoup ./svc -grace 0s; echo "code $?"
+SVC_WORKERS : strconv.Atoi: parsing "beaucoup": invalid syntax
+SVC_TOKEN_FILE : obligatoire
+grace : 0s, durée positive attendue
+code 2
+```
 
 ## Ce que je dois retenir
 
