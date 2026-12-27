@@ -43,10 +43,10 @@ func TestLoadConfig(t *testing.T) {
 
 	cfg, err := Load(path)
 	if err != nil {
-		t.Fatalf("Load(%q) : %v", path, err)     // Fatal : cfg est inutilisable
+		t.Fatalf("Load(%q) : %v", path, err) // Fatal : cfg est inutilisable
 	}
 	if cfg.Port != 8080 {
-		t.Errorf("Port = %d, attendu 8080", cfg.Port)  // Error : on veut voir les trois
+		t.Errorf("Port = %d, attendu 8080", cfg.Port) // Error : on veut voir les trois
 	}
 	if cfg.Debug {
 		t.Errorf("Debug = %v, attendu false", cfg.Debug)

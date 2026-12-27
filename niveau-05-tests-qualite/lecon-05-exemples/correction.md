@@ -28,10 +28,10 @@ manque dans la liste des `=== RUN`.
 ## E2 — Les noms
 
 ```go
-func Example()                {}  // paquet
-func ExampleMedian()          {}  // Median
-func ExampleMinMax_ints()     {}  // MinMax, suffixe « ints »
-func ExampleMinMax_strings()  {}  // MinMax, suffixe « strings »
+func Example()               {} // paquet
+func ExampleMedian()         {} // Median
+func ExampleMinMax_ints()    {} // MinMax, suffixe « ints »
+func ExampleMinMax_strings() {} // MinMax, suffixe « strings »
 ```
 
 `ExampleMedian_Pair` : `go vet` répond `ExampleMedian_Pair refers to unknown field or method:

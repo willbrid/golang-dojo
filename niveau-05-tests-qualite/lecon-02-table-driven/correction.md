@@ -30,7 +30,7 @@ func TestSlug(t *testing.T) {
 }
 ```
 
-Pour trois cas sur un nom de champ aussi évident, des littéraux **positionnels**
+Pour trois champs aussi évidents, des littéraux **positionnels**
 (`{"simple", "…", "…"}`) restent lisibles ; dès qu'il y a un champ facultatif (`wantErr`), on
 passe aux champs nommés. Avec le `Slug` de N4 L1, le cas « majuscules accentuées » fonctionne
 grâce au `ToLower` placé **avant** le `Replacer` — un bug classique si l'ordre est inversé.
@@ -129,6 +129,11 @@ var tests = []struct {
 	{name: "vide", a: "", b: "1.2.3", wantErr: ErrInvalid},
 	{name: "pré-version vide", a: "1.0.0-", b: "1.0.0", wantErr: ErrInvalid},
 	{name: "identifiant vide", a: "1.0.0-a..b", b: "1.0.0", wantErr: ErrInvalid},
+	{name: "pré-version à zéro en tête", a: "1.0.0-01", b: "1.0.0", wantErr: ErrInvalid},
+	{name: "caractère interdit", a: "1.0.0-bêta", b: "1.0.0", wantErr: ErrInvalid},
+	{name: "build vide", a: "1.0.0+", b: "1.0.0", wantErr: ErrInvalid},
+	{name: "« -1 » n'est pas un nombre", a: "1.0.0--1", b: "1.0.0-2", want: 1},
+	{name: "très grand nombre", a: "1.0.0-99999999999999999999", b: "1.0.0-100000000000000000000", want: -1},
 }
 
 func TestCompare(t *testing.T) {
@@ -159,7 +164,7 @@ func TestCompareAntisymmetric(t *testing.T) {
 }
 ```
 
-Sur l'implémentation `return 0, nil` : les **3** cas d'égalité passent, les **20** autres
+Sur l'implémentation `return 0, nil` : les **3** cas d'égalité passent, les **25** autres
 échouent. C'est rassurant — une table dont la majorité des cas passe sur une implémentation
 vide teste surtout le vide.
 
@@ -186,7 +191,10 @@ type version struct {
 func parse(s string) (version, error) {
 	var v version
 	s = strings.TrimPrefix(s, "v")
-	s, _, _ = strings.Cut(s, "+") // métadonnées de build : ignorées
+	s, build, hasBuild := strings.Cut(s, "+")
+	if hasBuild && !validIdents(build) { // vérifiées, puis ignorées
+		return v, fmt.Errorf("métadonnées %q : %w", build, ErrInvalid)
+	}
 	s, pre, hasPre := strings.Cut(s, "-")
 	parts := strings.Split(s, ".")
 	if len(parts) != 3 {
@@ -200,25 +208,44 @@ func parse(s string) (version, error) {
 		v.core[i] = n
 	}
 	if hasPre {
+		if !validIdents(pre) {
+			return v, fmt.Errorf("pré-version %q : %w", pre, ErrInvalid)
+		}
 		v.pre = strings.Split(pre, ".")
 		for _, id := range v.pre {
-			if id == "" {
-				return v, fmt.Errorf("pré-version %q : %w", pre, ErrInvalid)
+			if isNumeric(id) && len(id) > 1 && id[0] == '0' {
+				return v, fmt.Errorf("zéro en tête dans %q : %w", id, ErrInvalid)
 			}
 		}
 	}
 	return v, nil
 }
 
+// validIdents vérifie une suite d'identifiants [0-9A-Za-z-] non vides, séparés par des points.
+func validIdents(s string) bool {
+	for id := range strings.SplitSeq(s, ".") {
+		if id == "" || strings.ContainsFunc(id, func(r rune) bool {
+			return !(r == '-' || '0' <= r && r <= '9' || 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z')
+		}) {
+			return false
+		}
+	}
+	return true
+}
+
+// isNumeric : que des chiffres. Atoi ne convient pas : il accepte "-1" et refuse les très grands nombres.
+func isNumeric(id string) bool {
+	return !strings.ContainsFunc(id, func(r rune) bool { return r < '0' || r > '9' })
+}
+
 func compareIdent(a, b string) int {
-	na, errA := strconv.Atoi(a)
-	nb, errB := strconv.Atoi(b)
+	na, nb := isNumeric(a), isNumeric(b)
 	switch {
-	case errA == nil && errB == nil:
-		return cmp.Compare(na, nb)
-	case errA == nil:
+	case na && nb: // sans zéro en tête, le plus long est le plus grand
+		return cmp.Or(cmp.Compare(len(a), len(b)), cmp.Compare(a, b))
+	case na:
 		return -1 // numérique < alphanumérique
-	case errB == nil:
+	case nb:
 		return 1
 	}
 	return cmp.Compare(a, b)
@@ -262,7 +289,8 @@ Points de correction :
   spécification, qui donne l'ordre `1.0.0-alpha < 1.0.0-alpha.1 < 1.0.0-alpha.beta < 1.0.0-beta
   < 1.0.0-beta.2 < 1.0.0-beta.11 < 1.0.0-rc.1 < 1.0.0`. Recopier la spec dans la table est la
   meilleure façon de la couvrir.
-- Cas souvent manquants : **zéros en tête** interdits (`01.2.3`), identifiants numériques
+- Cas souvent manquants : **zéros en tête** interdits (`01.2.3`, et aussi `1.0.0-01`), caractères
+  hors de `[0-9A-Za-z-]` interdits, identifiants numériques
   comparés **numériquement** (`rc.2 < rc.10`), numérique **avant** alphanumérique, plus
   d'identifiants = plus grand **à égalité de préfixe**.
 - **`TestCompareAntisymmetric`** réutilise `tests`, déclarée au niveau du paquet. C'est un

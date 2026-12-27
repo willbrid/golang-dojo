@@ -17,21 +17,21 @@ génériques de 1.27.
 ```go
 type T struct {
 	mu sync.Mutex
-	N  int `json:"n" xml:"n,attr`          // structtag : tag mal formé
+	N  int `json:"n" xml:"n,attr` // structtag : tag mal formé
 }
 
-func byValue(t T) {}                       // copylocks : passe un Mutex par valeur
+func byValue(t T) {} // copylocks : passe un Mutex par valeur
 
 func f() {
 	return
-	fmt.Println("jamais")                  // unreachable
+	fmt.Println("jamais") // unreachable
 }
 
 func g() {
-	fmt.Printf("%s\n", 42)                 // printf : verbe/type
-	fmt.Sprintf("x")                        // unusedresult : résultat de Sprintf ignoré
+	fmt.Printf("%s\n", 42) // printf : verbe/type
+	fmt.Sprintf("x")       // unusedresult : résultat de Sprintf ignoré
 	var t T
-	byValue(t)                              // copylocks
+	byValue(t) // copylocks
 }
 ```
 
@@ -61,7 +61,8 @@ Sur un code écrit avant ce niveau, les modernisateurs les plus fréquents sont 
 (`for i := 0; i < n; i++`), `any`, `slicescontains`, `minmax` et `stringscut`. Le commit
 **séparé** compte : un relecteur peut le valider en sachant qu'il ne contient que des
 transformations mécaniques, et `git bisect` (niveau 12) reste utile. Les tests doivent passer à
-l'identique : les corrections de `go fix` ne changent pas le comportement.
+l'identique ; relire quand même le diff, car quelques corrections documentées changent le comportement
+(`omitzero` modifie le JSON produit).
 
 ## E4 — `//go:fix inline`
 
@@ -176,6 +177,20 @@ func run(pass *analysis.Pass) (any, error) {
 }
 ```
 
+L'exécutable attendu par `go vet -vettool` tient en un `main` :
+
+```go
+package main
+
+import (
+	"golang.org/x/tools/go/analysis/unitchecker"
+
+	"nowcall"
+)
+
+func main() { unitchecker.Main(nowcall.Analyzer) }
+```
+
 `typeutil.StaticCallee` résout la fonction **réellement** appelée grâce aux informations de type :
 un `time.Now` importé sous un alias (`t "time"`) est trouvé, une fonction locale nommée `Now` ne
 l'est pas — ce qu'une recherche textuelle (`grep`) ne saurait pas faire.
@@ -186,9 +201,10 @@ règle qui demande du jugement (« des noms clairs ») reste dans le guide et la
 
 ## Quiz
 
-1. `go vet` ne signale que des erreurs quasi certaines ; `golangci-lint` agrège de nombreux
+1. `go vet` vise surtout des erreurs réelles, avec peu de faux positifs ; `golangci-lint` agrège de nombreux
    linters, dont certains de style, avec plus de faux positifs et une configuration à choisir.
-2. Il applique des modernisateurs dont les corrections sont sûres ; `go fix -diff ./...`.
+2. Il applique des modernisateurs, conçus pour garder le comportement à quelques exceptions documentées
+   près ; `go fix -diff ./...`.
 3. Elle demande à `go fix` de remplacer les appels à la fonction annotée par son corps : la
    migration d'une API dépréciée devient automatique.
 4. L'usage d'un identifiant déprécié.

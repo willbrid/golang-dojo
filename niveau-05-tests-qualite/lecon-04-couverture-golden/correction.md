@@ -23,7 +23,7 @@ func Average(xs []float64) float64 {
 	for _, x := range xs {
 		s += x
 	}
-	return s / float64(len(xs))   // NaN pour une liste vide
+	return s / float64(len(xs)) // NaN pour une liste vide
 }
 
 func TestAverage(t *testing.T) {

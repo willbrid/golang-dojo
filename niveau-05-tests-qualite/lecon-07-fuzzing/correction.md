@@ -46,15 +46,14 @@ bug, seul un nouveau fuzzing (pas lancé en CI) le retrouverait.
 
 Une version qui ne considère comme espaces que `' '`, `'\t'`, `'\n'` diverge sur les autres
 espaces Unicode : `'\v'`, `'\f'`, `'\r'`, `'\u0085'` (NEL), `' '` (espace insécable), etc.
-`strings.Fields` utilise `unicode.IsSpace`. Le fuzzer trouve en général `\r` ou `\v` en quelques
-secondes. La cible d'équivalence est la meilleure protection d'une optimisation : on garde la
+`strings.Fields` utilise `unicode.IsSpace`. Le fuzzer trouve l'un d'eux presque aussitôt (`\f`, en 0,1 s,
+sur la machine de rédaction). La cible d'équivalence est la meilleure protection d'une optimisation : on garde la
 version simple comme **référence**.
 
 ## E5 — Non déterminisme
 
-Le fuzzer finit par signaler un échec, mais la commande de rejeu **passe** neuf cent quatre-vingt-
-dix-neuf fois sur mille : l'entrée enregistrée n'est pas la cause. Le moteur peut même se plaindre
-d'une entrée qui « ne reproduit pas » pendant la minimisation. Conclusion : une cible doit être une
+Le fuzzer signale un échec (en 0,2 s sur la machine de rédaction), mais la commande de rejeu **passe** neuf
+cent quatre-vingt-dix-neuf fois sur mille : l'entrée enregistrée n'est pas la cause. Conclusion : une cible doit être une
 **fonction de son entrée**, sans horloge, aléatoire ni état global — les mêmes règles que pour les
 golden files.
 

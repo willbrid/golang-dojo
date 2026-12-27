@@ -25,18 +25,25 @@ mesures, et un outil statistique pour dire si l'écart dépasse le bruit.
 
 ## E3 — `benchstat`
 
-Forme de la sortie — **valeurs illustratives**, construites à partir des mesures brutes du cours
-(`benchstat` n'a pas été exécuté lors de la rédaction ; tes chiffres et tes `±` feront foi) :
+Sortie réelle sur la machine de rédaction, volontairement **pas** au repos (tes chiffres seront
+différents) :
 
 ```
-                     │  avant.txt  │              apres.txt               │
-                     │   sec/op    │   sec/op     vs base                 │
-Join/builder/n=1000-8   6.0µ ± 4%    9.5µ ± 3%   +58.33% (p=0.000 n=10)
-                     │    B/op     │     B/op      vs base                │
-Join/builder/n=1000-8  6.750Ki ± 0%  24.24Ki ± 0%  +259.15% (p=0.000 n=10)
-                     │  allocs/op  │  allocs/op    vs base                │
+                      │  avant.txt   │              apres.txt               │
+                      │    sec/op    │    sec/op     vs base                │
+Join/builder/n=1000-8   10.05µ ± 25%   14.66µ ± 24%  +45.87% (p=0.001 n=10)
+
+                      │  avant.txt   │               apres.txt                │
+                      │     B/op     │     B/op       vs base                 │
+Join/builder/n=1000-8   6.750Ki ± 0%   24.242Ki ± 0%  +259.14% (p=0.000 n=10)
+
+                      │ avant.txt  │               apres.txt               │
+                      │ allocs/op  │  allocs/op   vs base                  │
 Join/builder/n=1000-8   1.000 ± 0%   14.000 ± 0%  +1300.00% (p=0.000 n=10)
 ```
+
+Le temps varie de ± 25 % d'une mesure à l'autre : il faut les dix mesures pour que l'écart reste
+démontré (`p=0.001`), et le « +45,87 % » lui-même est à lire avec prudence.
 
 `B/op` et `allocs/op` ont une variation de **± 0 %** : ils sont **déterministes** — le même code
 sur les mêmes données alloue exactement la même chose à chaque fois. Le temps, lui, dépend de la
@@ -59,8 +66,8 @@ func BenchmarkSort(b *testing.B) {
 	src := randomInts(10_000)
 	s := make([]int, len(src))
 	for b.Loop() {
-		copy(s, src)        // ~1,4 µs, mesuré séparément
-		slices.Sort(s)      // ~549 µs
+		copy(s, src)   // ~1,4 µs, mesuré séparément
+		slices.Sort(s) // ~549 µs
 	}
 }
 ```
@@ -124,7 +131,7 @@ Commentaire de revue :
    mesures, alors que le temps, bruité, demande des répétitions et des statistiques.
 4. Dans le source de la stdlib, les benchmarks récents utilisent `b.Loop` ; les anciens écrivent
    `for i := 0; i < b.N; i++` précédé de la préparation et d'un `b.ResetTimer()`, avec parfois une
-   variable globale « puits » (`var sink string`) pour empêcher l'élimination du résultat. `b.Loop`
+   variable globale « puits » (`var stringSink string` dans `strings_test.go`) pour empêcher l'élimination du résultat. `b.Loop`
    supprime le `ResetTimer` **et** le puits.
 
 ## Quiz

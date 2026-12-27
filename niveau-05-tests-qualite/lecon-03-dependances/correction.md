@@ -18,11 +18,11 @@ Cinq dépendances cachées : `os.Getenv` (environnement), `time.Now` (horloge), 
 
 ```go
 type Backup struct {
-	Dir   string                 // lu une fois dans main, depuis l'environnement
-	Now   func() time.Time
-	Open  func(name string) (io.WriteCloser, error)
-	Log   io.Writer
-	Data  archiveSource          // interface côté consommateur
+	Dir  string // lu une fois dans main, depuis l'environnement
+	Now  func() time.Time
+	Open func(name string) (io.WriteCloser, error)
+	Log  io.Writer
+	Data archiveSource // interface côté consommateur
 }
 
 func (b *Backup) Run() error {
@@ -36,12 +36,13 @@ func (b *Backup) Run() error {
 		f.Close()
 		return err
 	}
-	return f.Close()   // erreur de Close vérifiée en écriture (N4 L7)
+	return f.Close() // erreur de Close vérifiée en écriture (N4 L7)
 }
 ```
 
-En test : `Now` figée, `Open` qui rend un `nopCloser` autour d'un `bytes.Buffer`, `Log` vers un
-autre buffer. On pourrait aussi garder le vrai disque avec `Dir: t.TempDir()` et
+En test : `Now` figée, `Open` qui rend un petit type à soi entourant un `bytes.Buffer` d'une méthode
+`Close` vide (`io.NopCloser` ne convient pas : il ne concerne que les `Reader`), `Log` vers un autre
+buffer. On pourrait aussi garder le vrai disque avec `Dir: t.TempDir()` et
 `Open: func(n string) (io.WriteCloser, error) { return os.Create(n) }` — c'est souvent
 **préférable** : le disque temporaire est rapide et réel. Le correctif caché : l'erreur de
 `Close` était ignorée par le `defer` d'origine.
@@ -62,8 +63,10 @@ le test peut voir** : un fake trop gentil rend les tests aveugles.
 ## E5 — Pas de `Sleep`
 
 Deux raisons : le test dure au moins 150 ms (multiplié par des centaines de tests, la suite
-devient lente) ; et il est **instable** sur une machine chargée (CI) où 50 ms de marge peuvent ne
-pas suffire selon l'implémentation.
+devient lente) ; et il dépend de l'horloge **réelle**. Tel quel, il est sûr si `Get` compare des dates
+(`Sleep` dure *au moins* le temps demandé), mais il devient **instable** sur une machine chargée dès que
+le cache se vide en arrière-plan, ou dès qu'on ajoute la vérification symétrique : « après 50 ms, la clé
+est encore là ».
 
 ```go
 type Cache struct {
@@ -76,7 +79,7 @@ func TestCacheExpires(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	c := NewCache(100*time.Millisecond, func() time.Time { return now })
 	c.Set("k", "v")
-	now = now.Add(150 * time.Millisecond)   // la closure voit la nouvelle valeur
+	now = now.Add(150 * time.Millisecond) // la closure voit la nouvelle valeur
 	if _, ok := c.Get("k"); ok {
 		t.Error("la clé aurait dû expirer")
 	}
@@ -169,10 +172,11 @@ import (
 )
 
 type fakeGateway struct {
-	decline  bool
-	charges  map[string]string // clé d'idempotence → chargeID
-	debited  map[string]int64  // chargeID → montant (débits effectifs)
-	refunded map[string]bool
+	decline   bool
+	refundErr error
+	charges   map[string]string // clé d'idempotence → chargeID
+	debited   map[string]int64  // chargeID → montant (débits effectifs)
+	refunded  map[string]bool
 }
 
 func newFakeGateway() *fakeGateway {
@@ -192,7 +196,13 @@ func (g *fakeGateway) Charge(key string, _ Card, amount int64) (string, error) {
 	return id, nil
 }
 
-func (g *fakeGateway) Refund(id string) error { g.refunded[id] = true; return nil }
+func (g *fakeGateway) Refund(id string) error {
+	if g.refundErr != nil {
+		return g.refundErr
+	}
+	g.refunded[id] = true
+	return nil
+}
 
 type fakeOrders struct {
 	fail error
@@ -223,7 +233,10 @@ func (m *fakeMail) SendReceipt(_ string, r Receipt) error {
 	return nil
 }
 
-var errDB = errors.New("base indisponible")
+var (
+	errDB     = errors.New("base indisponible")
+	errRefund = errors.New("remboursement impossible")
+)
 
 func TestPay(t *testing.T) {
 	order := Order{ID: "o1", Amount: 4990, Email: "awa@x.fr"}
@@ -231,6 +244,7 @@ func TestPay(t *testing.T) {
 		name         string
 		decline      bool
 		dbErr        error
+		refundErr    error
 		mailErr      error
 		payTwice     bool
 		wantErr      error
@@ -242,13 +256,14 @@ func TestPay(t *testing.T) {
 		{name: "succès", wantDebited: 1, wantSaved: true, wantMails: 1},
 		{name: "refusé", decline: true, wantErr: ErrDeclined},
 		{name: "base KO → remboursé", dbErr: errDB, wantErr: errDB, wantDebited: 1, wantRefunded: true},
+		{name: "base KO, remboursement KO", dbErr: errDB, refundErr: errRefund, wantErr: errRefund, wantDebited: 1},
 		{name: "reçu KO → payé quand même", mailErr: errors.New("smtp"), wantDebited: 1, wantSaved: true},
 		{name: "double paiement", payTwice: true, wantDebited: 1, wantSaved: true, wantMails: 2},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			gw := newFakeGateway()
-			gw.decline = tt.decline
+			gw.decline, gw.refundErr = tt.decline, tt.refundErr
 			st := &fakeOrders{fail: tt.dbErr}
 			ml := &fakeMail{fail: tt.mailErr}
 			c := New(gw, st, ml, io.Discard)
@@ -279,7 +294,7 @@ func TestPay(t *testing.T) {
 
 Points de correction :
 
-- **Trois interfaces, trois méthodes au plus.** `gateway` a `Charge` **et** `Refund` parce que
+- **Trois interfaces, deux méthodes au plus.** `gateway` a `Charge` **et** `Refund` parce que
   `Checkout` utilise les deux ; il n'a pas `Capture`, `ListCharges`… même si la vraie passerelle
   les offre. Chaque méthode d'interface doit être **utilisée** par le consommateur.
 - **Le cas le plus grave** — débité, enregistrement raté, remboursement raté — est remonté avec
@@ -296,13 +311,20 @@ Points de correction :
   bien on testerait que `Checkout` appelle `Charge` une seule fois — ce qui serait un test de
   mock, sur l'implémentation. Le fake reproduit le comportement réel ; le test vérifie qu'en fin
   de compte la carte n'est débitée qu'une fois.
+- **Limite de la règle 4, à connaître.** Si la base échoue, le débit est remboursé ; si le client
+  réessaie, la passerelle reçoit la **même** clé et rend le **même** débit… déjà remboursé. La commande est
+  alors enregistrée comme payée sans l'être. Vérifié avec le fake ci-dessus (un second `Pay` après avoir
+  remis `st.fail` à nil). Une clé propre à chaque **tentative** d'encaissement (`o.ID` suivi d'un numéro
+  enregistré avec la commande), ou une passerelle qui refuse une clé remboursée, évite ce cas.
 - `log/slog` (N12 L6) serait le choix idiomatique pour l'avertissement ; un `io.Writer` suffit ici
   et se teste avec un `bytes.Buffer`.
 
 ## Défi — Le mock qui casse au refactoring
 
 1. Le test avec `mockgen` : `m.EXPECT().Send("awa@x.fr", gomock.Any(), gomock.Any()).Return(nil).Times(1)`, etc.
-2. Après le passage à un courriel récapitulatif par destinataire : le test **à mock casse** (il
+2. Avec les données de l'exemple, aucun des deux tests ne casse sur le nombre d'envois : chaque personne n'a
+   qu'une tâche en retard. Avec deux tâches en retard pour `awa@x.fr`, et après le passage à un courriel
+   récapitulatif par destinataire : le test **à mock casse** (il
    attendait un appel par tâche), le test **à fake** casse aussi s'il vérifiait le nombre de
    messages, mais pas s'il vérifiait « chaque destinataire en retard a été prévenu ». Le
    comportement observable voulu (« chaque propriétaire est prévenu de ses retards ») n'a pas
