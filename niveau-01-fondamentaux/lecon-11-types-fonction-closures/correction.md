@@ -347,10 +347,10 @@ func NewServer(opts ...Option) (*Server, error) {
 **La bonne réponse combine les deux dernières** : `Option` retourne une `error` pour la
 validation **locale** (un port valide est un port valide, indépendamment du reste), et le
 constructeur effectue en plus les validations **croisées** qu'aucune option ne peut faire
-seule. C'est exactement ce que fait `grpc.NewServer`… à une nuance près : gRPC a choisi
-`func(*serverOptions)` sans erreur et valide tout à la fin, ce qui rend ses messages d'erreur
-moins précis mais son API plus légère. Les deux choix sont défendables ; savoir dire lequel on
-prend et pourquoi est ce qui compte.
+seule. `grpc.NewServer` a fait un autre choix : `ServerOption` y est une interface dont la méthode
+`apply` ne retourne rien, et `NewServer` ne retourne qu'un `*Server`, sans erreur. L'API est plus
+légère, mais une option ne peut pas signaler une valeur invalide par une erreur. Les deux choix
+sont défendables ; savoir dire lequel on prend et pourquoi est ce qui compte.
 
 ## Réponses du quiz
 
@@ -373,6 +373,7 @@ prend et pourquoi est ce qui compte.
 9. Parce que Go n'a **ni arguments par défaut, ni arguments nommés**. Les options
    fonctionnelles offrent les deux, tout en restant extensibles sans casser les appels
    existants.
-10. **Oui**, une closure alloue : elle porte un pointeur vers son environnement capturé. Ce
+10. **Pas toujours.** Si elle s'échappe (retournée, stockée), elle et les variables qu'elle capture
+    vont sur le tas. Appelée sur place, elle n'alloue généralement rien. Ce
     n'est **pas** une raison de l'éviter — sauf dans une boucle exécutée des millions de fois,
     et seulement après l'avoir mesuré (niveau 11).

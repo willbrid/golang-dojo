@@ -1,4 +1,4 @@
-# Leçon 3 — Corrigé
+# Leçon 8 — Corrigé
 
 > ⚠️ À ne lire qu'après avoir essayé.
 
@@ -42,14 +42,14 @@ func CountVowels(s string) int {
 ```
 
 `range` donne des runes, `ContainsRune` compare des runes : le code est correct sur tout
-texte latin. Une comparaison d'octets (`s[i] == 'é'`) ne compile même pas — `'é'` est une
-rune valant 233, qui ne tient pas dans un `byte`… ce qui est une chance.
+texte latin. Une comparaison d'octets (`s[i] == 'é'`), elle, **compile** : la constante `'é'` vaut
+233, qui tient dans un `byte`. Mais elle n'est jamais vraie sur du texte UTF-8 français, où `é`
+s'écrit avec les octets 195 et 169. Un bug silencieux.
 
 ## E4 — `string(42)`
 
 ```
-./main.go:6:14: conversion from int to string yields a string of one rune,
-   not a string of digits (did you mean fmt.Sprint(x)?)
+main.go:6:14: conversion from untyped int to string yields a string of one rune, not a string of digits
 ```
 
 `string(42)` produit `"*"` (la rune U+002A). Pour obtenir `"42"` : `strconv.Itoa(42)` ou
@@ -78,6 +78,7 @@ rien signaler.
 package main
 
 import (
+	"fmt"
 	"strings"
 	"unicode"
 )
@@ -115,12 +116,22 @@ func Slugify(s string) string {
 			pendingDash = false
 			b.WriteRune(r)
 		case unicode.IsLetter(r) || unicode.IsDigit(r):
-			// lettre non latine : ignorée, sans produire de tiret
+			// lettre absente de la table (idéogramme, cyrillique…) : ignorée, sans tiret
 		default:
 			pendingDash = true // marque une coupure, écrite seulement si un mot suit
 		}
 	}
 	return b.String()
+}
+
+func main() {
+	titles := []string{
+		"Bonjour le Monde !", "  Élégant   & Rapide  ", "Go 1.27 : c'est sorti",
+		"---", "", "日本語 test", "déjà vu", "ÇA & là", "a--b",
+	}
+	for _, t := range titles {
+		fmt.Printf("%-26q → %q\n", t, Slugify(t))
+	}
 }
 ```
 

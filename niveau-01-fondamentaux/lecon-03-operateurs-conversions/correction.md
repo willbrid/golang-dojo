@@ -18,8 +18,8 @@
 | `5 ^ 3` | `6` | XOR : `0b101 ^ 0b011 = 0b110` |
 | `float64(7/2)` | `3` | la division entière a **déjà eu lieu** |
 | `float64(7)/2` | `3.5` | `2` est une constante non typée, adoptée en `float64` |
-| `int(-3.7)` | `-3` | troncature vers zéro |
-| `int(3.7)` | `3` | idem |
+| `int(-3.7)` | ne compile pas ; `-3` avec une variable | une constante doit se convertir **exactement** ; une variable est tronquée vers zéro |
+| `int(3.7)` | ne compile pas ; `3` avec une variable | idem |
 
 Le couple `-7 / 2` et `-7 % 3` mérite d'être retenu : Go suit la convention du C
 (troncature vers zéro), Python celle du plancher. Le même code donne des résultats
@@ -70,15 +70,15 @@ choix possible tant qu'on n'a pas vu les pointeurs.
 |---|---|---|---|
 | `"42"` | ✔ 42 | ✔ 42 | |
 | `"3.14"` | ✘ | ✔ | `Atoi` refuse le point |
-| `"0x1f"` | ✘ | ✔ **31** | `ParseFloat` accepte l'hexadécimal flottant ; `Atoi` non. Surprenant. |
+| `"0x1f"` | ✘ | ✘ | `Atoi` lit en base 10 ; `ParseFloat` n'accepte l'hexadécimal qu'avec un exposant `p` (`"0x1fp0"` donne 31). `strconv.ParseInt(s, 0, 64)`, lui, donne 31. Surprenant. |
 | `"1e5"` | ✘ | ✔ 100000 | notation scientifique |
 | `" 7"` | ✘ | ✘ | **aucune des deux ne coupe les espaces** |
 | `"7 "` | ✘ | ✘ | idem |
 | `""` | ✘ | ✘ | |
 | `"abc"` | ✘ | ✘ | |
 
-Les deux surprises : `ParseFloat("0x1f")` réussit, et **ni l'un ni l'autre n'accepte les
-espaces**. Toujours `strings.TrimSpace` avant d'analyser une saisie — c'est la source
+Les deux surprises : `"0x1f"` est refusé par les deux fonctions, et **ni l'une ni l'autre n'accepte
+les espaces**. Toujours `strings.TrimSpace` avant d'analyser une saisie — c'est la source
 d'erreur numéro un sur les fichiers de configuration.
 
 ## E5 — Les verbes
@@ -94,12 +94,12 @@ fmt.Printf("%f %.3f %e %g %10.2f|\n", f, f, f, f, f)
 
 s := "bon\tjour é"
 fmt.Printf("%s | %q | %x | %+q\n", s, s, s, s)
-// bon	jour é | "bon\tjour é" | 626f6e096a6f757220c3a9 | "bon\tjour é"
+// bon	jour é | "bon\tjour é" | 626f6e096a6f757220c3a9 | "bon\tjour \u00e9"
 ```
 
 `%c` sur 200 donne `È` : l'entier est interprété comme un point de code Unicode — même
 mécanisme que le piège `string(42)`. `%q` révèle la tabulation, invisible avec `%s` : c'est
-pour cela qu'on débogue une chaîne avec `%q`.
+pour cela qu'on débogue une chaîne avec `%q`. `%+q` échappe en plus tout ce qui n'est pas ASCII.
 
 ## Exercice intermédiaire — `numfmt`
 
@@ -151,7 +151,7 @@ func describe(n int64, base int) string {
 	out := fmt.Sprintf("décimal     : %s\n", groupDigits(strconv.FormatInt(n, 10), " "))
 	out += fmt.Sprintf("hexadécimal : %#x\n", n)
 	out += fmt.Sprintf("binaire     : %#b\n", n)
-	out += fmt.Sprintf("octal       : %#o\n", n)
+	out += fmt.Sprintf("octal       : %O\n", n) // %O écrit 0o… ; %#o écrirait 0…
 	out += fmt.Sprintf("bits        : %d bits significatifs\n", bits)
 	out += fmt.Sprintf("signe       : %s\n", sign)
 	if base >= 2 && base <= 36 {
@@ -161,7 +161,7 @@ func describe(n int64, base int) string {
 }
 
 func main() {
-	// … analyse des drapeaux …
+	// … analyse des drapeaux (« -base N ») à compléter …
 	n, err := strconv.ParseInt(os.Args[len(os.Args)-1], 0, 64) // base 0 : contrainte 1
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "valeur invalide : %v\n", err)
@@ -204,7 +204,7 @@ efface donc exactement un bit par tour : la boucle tourne autant de fois qu'il y
 1, jamais 64 fois.
 
 `math/bits.OnesCount64` est encore plus rapide : sur les processeurs modernes, il compile
-vers l'instruction machine `POPCNT`, en un cycle. La leçon : **avant d'écrire un algorithme
+vers l'instruction machine dédiée (`POPCNT` sur amd64). La leçon : **avant d'écrire un algorithme
 astucieux, vérifier que la bibliothèque standard ne le fait pas déjà, en mieux.**
 
 **b) Conversions sûres**
@@ -223,7 +223,7 @@ faudrait plus de cent fonctions — toutes identiques à un type près. C'est ex
 problème que résolvent les **génériques** (niveau 3) :
 
 ```go
-func To[T constraints.Integer](n int) (T, error)   // une seule fonction
+func To[T constraints.Integer](n int) (T, error)   // une seule fonction (paquet golang.org/x/exp/constraints)
 ```
 
 Cet exercice n'a pas d'autre but que de faire ressentir le besoin avant de présenter la
@@ -245,7 +245,7 @@ précédence de `*` et à `|` celle de `+`.
 
 `gofmt` réécrit l'expression en `v&bit == bit` : il **resserre les espaces autour de
 l'opérateur le plus prioritaire**. C'est un indicateur visuel de précédence, appliqué
-uniformément. Deux autres exemples parlants :
+uniformément. D'autres exemples parlants :
 
 ```go
 x*2 + y        // * plus prioritaire que +
@@ -268,8 +268,9 @@ Savoir lire cet espacement dispense de mémoriser la table de précédence.
 6. Une **valeur surprenante** : `byte(300)` vaut `44`. Aucune erreur, aucune panique — seules
    les constantes sont vérifiées à la compilation.
 7. `string(65)` donne `"A"` (point de code) ; `strconv.Itoa(65)` donne `"65"`.
-8. `%v` = format par défaut, `%+v` ajoute les noms de champs, `%#v` donne la syntaxe Go
-   complète. (Sur les structs, niveau 2.)
+8. `%s` écrit la chaîne telle quelle ; `%q` l'écrit entre guillemets, caractères spéciaux
+   échappés. `%q` est indispensable pour **voir** une chaîne vide, une espace en trop, une
+   tabulation ou un retour à la ligne.
 9. `fmt.Fprintf(w io.Writer, …)`.
 10. Entre entiers : **panique** (`integer divide by zero`). Entre flottants : `+Inf`, `-Inf`
     ou `NaN` selon les opérandes, conformément à IEEE 754, sans panique.

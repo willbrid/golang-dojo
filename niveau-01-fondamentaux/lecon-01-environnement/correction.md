@@ -74,15 +74,16 @@ cette insertion automatique explique la moitié des erreurs de syntaxe en Go.
 
 ## E5 — Le binaire
 
-Environ **1,2 à 2 Mo** pour un « hello world ». Le binaire embarque :
+Environ **2 à 2,5 Mo** pour un « hello world » (2,3 Mo mesurés avec Go 1.27 sous linux/amd64). Le binaire embarque :
 le runtime Go (ordonnanceur de goroutines, ramasse-miettes, allocateur), les parties de la
 bibliothèque standard utilisées, et les tables de types nécessaires à la réflexion et aux
 traces de pile.
 
 C'est le prix du déploiement sans dépendance. À comparer : un `.class` Java fait quelques
 kilo-octets mais exige une JVM de 200 Mo. `go build -ldflags="-s -w"` retire les tables de
-symboles et de debug et fait tomber la taille d'environ 30 % — utile en conteneur, au prix
-de traces de pile moins lisibles.
+symboles et de debug et fait tomber la taille d'environ un tiers (1,5 Mo mesuré) — utile en
+conteneur. Les traces de pile d'une panique restent lisibles ; ce qu'on perd, c'est le débogage
+avec `delve` ou `gdb`.
 
 ## Exercice intermédiaire — `tempconv`
 
@@ -133,7 +134,7 @@ func main() {
 message d'erreur. Et `tempconv … && suite` ne doit enchaîner que sur un succès. C'est le
 contrat Unix, et le respecter est un critère « prêt pour la production ».
 
-**Pourquoi `CToF` séparée ?** Parce qu'au niveau 3 on écrira `TestCToF` sans avoir à
+**Pourquoi `CToF` séparée ?** Parce qu'au niveau 5 on écrira `TestCToF` sans avoir à
 simuler une ligne de commande ni capturer une sortie. Une fonction pure se teste en une ligne.
 
 ## Défi
@@ -203,7 +204,17 @@ func process(r io.Reader, w, errw io.Writer) int {
 func main() {
 	var input io.Reader = os.Stdin
 	if args := os.Args[1:]; len(args) > 0 {
-		input = strings.NewReader(strings.Join(args, " "))
+		// Deux arguments par conversion : « 100 C 32 F » devient deux lignes.
+		text := ""
+		for i, arg := range args {
+			text += arg
+			if i%2 == 0 {
+				text += " "
+			} else {
+				text += "\n"
+			}
+		}
+		input = strings.NewReader(text)
 	}
 	if process(input, os.Stdout, os.Stderr) > 0 {
 		os.Exit(1)
@@ -228,8 +239,8 @@ terminal. Ce choix de signature est le vrai enseignement de la leçon — il ann
 
 1. **Faux.** Tous les fichiers d'un répertoire doivent déclarer le même package. Le package
    *est* le répertoire. (Seule exception : `package foo_test` pour les tests externes,
-   niveau 3.)
-2. `go run .` compile dans un répertoire temporaire et exécute sans laisser de binaire ;
+   niveau 5.)
+2. `go run .` compile hors du répertoire courant et exécute, sans y laisser de binaire ;
    `go build` produit un exécutable persistant.
 3. Parce qu'en Go la **casse de la première lettre** définit la visibilité : majuscule =
    exporté hors du package, minuscule = interne. Pas de mot-clé `public`/`private`.
@@ -238,10 +249,11 @@ terminal. Ce choix de signature est le vrai enseignement de la leçon — il ann
    avertissement qu'on ignore.
 5. Elle déclare la **version du langage** demandée par le module : elle active les
    fonctionnalités correspondantes et fixe la sémantique (ex. la variable de boucle de
-   Go 1.22). Ce n'est **pas** la version du compilateur utilisé, ni une version minimale
-   d'installation.
+   Go 1.22). Ce n'est **pas** la version du compilateur utilisé. Depuis Go 1.21, c'est en
+   revanche la version **minimale** requise : une chaîne d'outils plus ancienne refuse de
+   compiler le module, ou télécharge une version suffisante.
 6. `Printf` **écrit** sur la sortie standard ; `Sprintf` **retourne** la chaîne formatée.
 7. Oui. Exemple : `fmt.Printf("%d", "texte")` compile mais est absurde ; `go vet` le
-   signale. Autres cas : `append` dont le résultat est jeté, mutex copié, balises de struct
+   signale. Autres cas : `fmt.Sprintf` dont le résultat est jeté, mutex copié, balises de struct
    malformées.
 8. Le chemin du programme tel qu'invoqué. Les vrais arguments commencent à `os.Args[1]`.

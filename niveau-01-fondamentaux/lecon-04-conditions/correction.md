@@ -19,7 +19,7 @@ func check(name string, age int, active bool) string {
 }
 ```
 
-Quatre niveaux d'imbrication deviennent zéro. Les conditions d'échec se lisent en séquence et
+Trois niveaux d'imbrication deviennent un seul. Les conditions d'échec se lisent en séquence et
 le cas normal est la dernière ligne. Noter aussi que l'ordre des tests **change les messages**
 sur une entrée doublement invalide : `check("", 10, false)` retourne « nom manquant », pas
 « mineur ». Cet ordre est un choix, à assumer.
@@ -81,9 +81,8 @@ func isLeap(y int) bool {
 | 2024 | oui | divisible par 4, pas par 100 |
 | 2100 | **non** | même cas que 1900 |
 
-La règle « divisible par 4 » seule se trompe une fois par siècle. Elle a produit de vrais
-incidents en production : plusieurs systèmes ont eu des bugs de date le 29 février 2000 et
-2100 fera de même. `time.Date` de la bibliothèque standard gère cela correctement — à
+La règle « divisible par 4 » seule se trompe trois fois en 400 ans (1900, 2100, 2200…). C'est rare,
+donc rarement testé. `time.Date` de la bibliothèque standard gère cela correctement — à
 préférer en production (niveau 4).
 
 ## E4 — `fallthrough`
@@ -113,7 +112,7 @@ accorde tous les droits des niveaux inférieurs, par exemple. Il doit alors êtr
 Le code **ne compile pas** :
 
 ```
-./main.go:8:14: undefined: v
+undefined: v
 ```
 
 `v` déclarée dans l'instruction d'initialisation du `if` n'existe que dans le `if` et ses
@@ -217,9 +216,9 @@ du grand public : **gagner un euro de plus ne peut jamais faire baisser le reven
 
 **Le piège caché — le seuil exact.** À 11 000 € pile, faut-il taxer ? Ici la condition est
 `q > seuil1`, donc non : la borne est incluse dans la tranche inférieure. Ce qui compte n'est
-pas le choix, mais qu'il soit **le même aux quatre seuils**. Une solution qui utilise `>` à un
-seuil et `>=` à un autre crée une discontinuité d'un euro, invisible en test et fausse en
-production.
+pas le choix, mais qu'il soit **le même aux trois seuils**, et documenté. Le montant, lui, ne dépend
+pas de ce choix : au seuil exact, la fraction taxée au taux supérieur vaut zéro. Seule la tranche
+marginale **affichée** change. Et à 11 000,50 €, on taxe 0,50 € à 11 %.
 
 **Contrainte 7 — aucun `else`.** Chaque `if` ajoute une contribution indépendante et les
 conditions ne sont pas exclusives : c'est ce qui permet de s'en passer.
@@ -267,9 +266,10 @@ func Seconds(s State) int {
 **b) Le piège de l'exhaustivité**
 
 Ajouter `Clignotant` **compile parfaitement**. À l'exécution, `Next(Clignotant)` tombe dans le
-`default` et retourne `Rouge` : la machine à états perd silencieusement un état. Sans
-`default`, la fonction retournerait la zéro-valeur `State(0)` — soit `Rouge` également, mais
-par accident.
+`default` et retourne `Rouge` : la machine à états perd silencieusement un état. Retirer le
+`default` ne ferait pas apparaître le problème à la bonne place : la fonction ne compilerait plus du
+tout (`missing return`), même avec tous les états traités, et il faudrait un `return` final qui
+jouerait le même rôle.
 
 Ce que cela révèle : **les énumérations Go ne sont pas des types somme.** `State` est un `int`
 déguisé ; `State(42)` est une valeur parfaitement légale que le compilateur ne questionne pas.

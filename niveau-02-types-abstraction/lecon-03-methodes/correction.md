@@ -506,8 +506,8 @@ clé de la **map** en même temps que le nœud de la liste (fuite mémoire silen
 grossit indéfiniment).
 
 `container/list` de la stdlib fait le travail de la liste, mais l'écrire à la main une fois
-apprend beaucoup plus. Version production : y ajouter un `sync.Mutex` (niveau 4) et des
-métriques de taux de succès (niveau 9).
+apprend beaucoup plus. Version production : y ajouter un `sync.Mutex` (niveau 6) et des
+métriques de taux de succès (niveau 12).
 
 ## Réponses du quiz
 

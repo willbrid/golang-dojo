@@ -1,4 +1,4 @@
-# Leçon 8 — Corrigé
+# Leçon 10 — Corrigé
 
 > ⚠️ À ne lire qu'après avoir essayé.
 
@@ -47,7 +47,7 @@ Les quatre messages :
 
 ```
 ouverture de "absent.txt" : open absent.txt: no such file or directory
-ouverture de "/tmp" : ... (réussit !) puis lecture de "/tmp" : read /tmp: is a directory
+lecture de "/tmp" : read /tmp: is a directory
 fichier "vide.txt" vide
 (cas normal : pas d'erreur)
 ```
@@ -244,11 +244,11 @@ pointé par la cible. Si `Error()` est défini sur `*ValidationError`, seul un
 satisfont `error`, et le code devient ambigu : selon ce que la fonction a retourné,
 `errors.As` avec `**ValidationError` ou `*ValidationError` réussira ou échouera.
 
-**Convention Go, quasi universelle : récepteur pointeur pour les types d'erreur**, et on
+**Convention la plus répandue pour une struct : récepteur pointeur pour les types d'erreur**, et on
 retourne toujours `&MyError{…}`. Cela évite l'ambiguïté, évite de copier la struct à chaque
 manipulation, et rend la comparaison d'identité possible.
 
-Attention au piège de la leçon 11 : `var e *ValidationError = nil; return e` produit une
+Attention au piège du niveau 2, leçon 4 : `var e *ValidationError = nil; return e` produit une
 `error` **non nil**. Toujours `return nil` explicitement.
 
 ## Réponses du quiz

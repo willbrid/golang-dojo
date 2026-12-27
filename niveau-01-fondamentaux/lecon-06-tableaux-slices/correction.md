@@ -13,10 +13,11 @@ append  4 : len=4 cap=6     ← réallocation
 append  7 : len=7 cap=12    ← réallocation
 ```
 
-La capacité double tant que le slice est petit (< 256 éléments), puis croît d'environ 25 %.
+La capacité double tant que le slice est petit (moins de 256 éléments), puis le facteur diminue
+progressivement vers 1,25.
 **Ce comportement n'est garanti nulle part.** La spécification dit seulement qu'`append`
-alloue « si nécessaire ». Le facteur a changé entre Go 1.17 et 1.18, et il a encore été
-ajusté depuis. Tout code qui en dépend est cassé par construction.
+alloue un tableau « assez grand » si la capacité ne suffit pas. La formule a changé avec Go 1.18
+(notes de version). Tout code qui en dépend est cassé par construction.
 
 ## E2 — Tableau vs slice
 
@@ -126,9 +127,9 @@ func Flatten(s [][]int) []int {
 }
 
 // Insert insère vals à l'indice i.
-// CHOIX DOCUMENTÉ : comme slices.Insert, la fonction peut réutiliser le tableau
-// de s. L'appelant doit donc utiliser la valeur retournée et considérer s comme
-// invalide après l'appel.
+// CHOIX DOCUMENTÉ : elle retourne toujours un NOUVEAU slice, s n'est jamais modifié.
+// slices.Insert, lui, réutilise le tableau de s quand sa capacité suffit : plus rapide,
+// mais l'appelant doit alors considérer s comme invalide après l'appel.
 func Insert(s []int, i int, vals ...int) []int {
 	if i < 0 {
 		i = 0
@@ -229,7 +230,7 @@ en Go, `-1 % 5` vaut `-1`, pas `4`.
 
 ```go
 func Dedup(s []int) []int {
-	seen := make(map[int]struct{}, len(s))
+	seen := make(map[int]struct{}, len(s)) // une map servant d'ensemble : leçon 7
 	out := s[:0] // réutilise le tableau sous-jacent
 	for _, v := range s {
 		if _, ok := seen[v]; ok {
@@ -275,7 +276,12 @@ runtime.GC()
 var m runtime.MemStats
 runtime.ReadMemStats(&m)
 fmt.Printf("HeapAlloc = %d Mo (line=%d octets)\n", m.HeapAlloc>>20, len(line))
+runtime.KeepAlive(line) // garde line vivante jusqu'ici ; sans cela, la mesure est faussée
 ```
+
+`runtime.KeepAlive` est indispensable. Sans lui, `line` ne sert plus qu'à donner sa longueur, déjà
+connue : le compilateur la considère morte avant le `runtime.GC()`, le tableau est libéré, et la
+version fuyante paraît saine.
 
 Version fuyante : ~50 Mo restent alloués. Version correcte : quelques centaines de
 kilo-octets. Le GC de Go libère un objet entier ou rien du tout — il ne sait pas récupérer
@@ -291,10 +297,11 @@ Ce bug est fréquent en production sur du parsing de fichiers et des buffers ré
 3. **Non.** Il crée un nouveau descripteur pointant dans le même tableau.
 4. `5` — la capacité s'étend du début de la fenêtre jusqu'à la fin du tableau sous-jacent.
 5. Parce qu'`append` peut **réallouer** : il retourne alors un slice différent. Sans
-   réaffectation, le résultat est perdu. `go vet` le signale.
+   réaffectation, le résultat serait perdu. Le compilateur refuse d'ailleurs `append(s, x)` seul :
+   `append(s, x) (value of type []int) is not used`.
 6. Il alloue un nouveau tableau plus grand, y copie les éléments, ajoute la valeur, et
    retourne un slice pointant vers ce nouveau tableau.
-7. **Non.** C'est un détail d'implémentation qui a déjà changé plusieurs fois.
+7. **Non.** C'est un détail d'implémentation, qui a déjà changé (Go 1.18).
 8. Le nombre d'éléments copiés, soit `min(len(dst), len(src))`. Si `dst` est plus court,
    seuls `len(dst)` éléments sont copiés, sans erreur.
 9. En bornant la capacité : `s[low:high:high]`. Ou en copiant avec `slices.Clone`.

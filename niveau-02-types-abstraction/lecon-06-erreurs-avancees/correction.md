@@ -97,16 +97,20 @@ reformulation du message — ou pire, se déclencherait sur une URL contenant «
 |---|---|---|
 | valeur `MyErr` | `var e MyErr` | ✔ trouve — **si** l'erreur a été retournée par valeur |
 | valeur `MyErr` | `var e *MyErr` | ✔ trouve — **si** elle a été retournée par pointeur |
-| pointeur `*MyErr` | `var e MyErr` | ✘ **compile**, mais ne trouve jamais rien |
+| pointeur `*MyErr` | `var e MyErr` | ✘ **compile**, mais **panique** : `errors: *target must be interface or implement error` |
 | pointeur `*MyErr` | `var e *MyErr` | ✔ trouve, toujours |
 
-Le troisième cas est le piège : `errors.As` ne signale aucune erreur, il retourne simplement
-`false` en permanence. Le code semble correct, la branche n'est jamais prise.
+Le troisième cas est un piège : `MyErr` (sans pointeur) n'implémente pas `error`, donc aucune erreur
+de la chaîne ne pourrait lui être affectée. Le compilateur l'accepte, parce que le second paramètre
+d'`errors.As` est de type `any`, mais l'appel panique à l'exécution. `go vet` le signale avant.
 
-Avec `Error()` sur la **valeur**, les deux formes satisfont `error`, et le comportement dépend
-alors de ce que la fonction a retourné — donc d'un détail d'implémentation que l'appelant ne
-voit pas. **D'où la convention universelle : récepteur pointeur pour les types d'erreur, et
-`return &MyErr{…}` systématiquement.**
+Avec `Error()` sur la **valeur**, une mauvaise cible, elle, ne se voit pas : si la fonction retourne
+`MyErr{}` et que l'appelant cherche un `*MyErr`, `errors.As` retourne simplement `false`.
+
+Les deux formes satisfont alors `error`, et le comportement dépend de ce que la fonction a retourné — donc d'un détail d'implémentation que l'appelant ne
+voit pas. **D'où la convention la plus répandue pour une struct : récepteur pointeur pour le type
+d'erreur, et `return &MyErr{…}` systématiquement.** (La bibliothèque standard a des exceptions, comme
+`syscall.Errno`, qui n'est qu'un entier.)
 
 ## E5 — `errors.Join`
 

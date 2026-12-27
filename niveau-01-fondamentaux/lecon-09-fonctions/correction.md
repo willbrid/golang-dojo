@@ -111,7 +111,7 @@ if cfg.Debug {
 }
 ```
 
-`golangci-lint` avec le linter `shadow` le détecte ; `go vet` seul, non. Retenir la règle de
+L'analyseur `shadow` (à activer dans `golangci-lint`, sous `govet`) le détecte ; `go vet` seul, non. Retenir la règle de
 lecture : **`:=` dans un bloc imbriqué déclare toujours de nouvelles variables**, même si les
 noms existent déjà à l'extérieur.
 
@@ -121,6 +121,7 @@ noms existent déjà à l'extérieur.
 package main
 
 import (
+	"fmt"
 	"strings"
 	"unicode"
 )
@@ -216,6 +217,20 @@ func Readability(text string) (score float64, level string) {
 	}
 	return score, level
 }
+
+func main() {
+	texts := []string{
+		"Le chat dort. Il rêve !",
+		"La bibliothèque municipale organise régulièrement des conférences internationales.",
+		"",
+	}
+	fmt.Printf("%6s %8s %9s %8s  %s\n", "mots", "phrases", "longueur", "score", "niveau")
+	for _, t := range texts {
+		score, level := Readability(t)
+		fmt.Printf("%6d %8d %9.2f %8.1f  %s\n",
+			CountWords(t), CountSentences(t), AverageWordLength(t), score, level)
+	}
+}
 ```
 
 **Ce qui est évalué :**
@@ -253,8 +268,8 @@ func fibMemo(n int) int {
 }
 ```
 
-`fib(40)` : environ **700 ms** en récursion naïve (plus de 300 millions d'appels), moins
-d'une **microseconde** avec le cache. La complexité passe de O(φⁿ) à O(n).
+`fib(40)` : environ **600 ms** en récursion naïve (plus de 300 millions d'appels), quelques
+dizaines de **microsecondes** avec le cache, au premier appel. La complexité passe de O(φⁿ) à O(n).
 
 **Deux défauts, tous deux graves :**
 
@@ -278,7 +293,7 @@ fatal error: stack overflow
 La limite est de **1 Go par goroutine** par défaut, réglable via `debug.SetMaxStack`.
 
 Une récursion de profondeur 100 000 fonctionne sans problème : la pile d'une goroutine démarre
-à environ **8 Ko** et **grandit dynamiquement** — le runtime la recopie dans une zone plus
+à quelques kilo-octets et **grandit dynamiquement** — le runtime la recopie dans une zone plus
 grande quand elle sature (*stack growth*).
 
 Un thread système C, lui, reçoit une pile de taille **fixe** (typiquement 8 Mo) à sa création,
@@ -288,7 +303,7 @@ threads système demanderait des téraoctets d'espace d'adressage.
 
 **c) Conception d'API**
 
-| Signature | Appel | Évolutivité | Défauts par défaut | Découvrabilité |
+| Signature | Appel | Évolutivité | Valeurs par défaut | Découvrabilité |
 |---|---|---|---|---|
 | `Split(s, sep, maxParts, trim, skipEmpty)` | `Split(s, ",", -1, true, false)` — illisible | mauvaise : chaque ajout casse les appels | impossibles | mauvaise : que veut dire `true, false` ? |
 | `Split(s, cfg SplitConfig)` | lisible | bonne | la zéro-valeur de la struct | bonne |
@@ -322,6 +337,6 @@ jamais sur une fonction utilitaire.
    (niveau 2). Le `return` nu est acceptable dans une fonction courte, jamais au-delà.
 8. Il déclare de **nouvelles** variables dans ce bloc, masquant celles de l'extérieur. La
    valeur affectée est perdue à la sortie du bloc.
-9. `golangci-lint` avec le linter `shadow`. **`go vet` seul ne suffit pas.**
+9. L'analyseur `shadow`, à activer dans `golangci-lint` (sous `govet`). **`go vet` seul ne suffit pas.**
 10. Autant qu'on veut. Au-delà de trois, une struct nommée devient plus lisible et survit mieux
     aux évolutions de la signature.

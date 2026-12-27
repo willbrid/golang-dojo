@@ -80,7 +80,7 @@ func Describe(v any) string {
 
 L'ordre compte : `case error` doit précéder `default`, et si un type concret implémente
 `error`, le cas concret l'emporte s'il vient avant. Ce switch est littéralement ce qu'on
-écrit après un `json.Unmarshal` dans une `map[string]any` — le niveau 5 y reviendra.
+écrit après un `json.Unmarshal` dans une `map[string]any` — le niveau 4 y reviendra.
 
 ## E4 — Le piège nil
 
@@ -119,7 +119,7 @@ Et plus insidieux : `fmt.Println(t)` sur une valeur affichera le nombre brut san
 avertissement — `fmt` teste l'interface à l'exécution, ne la trouve pas, et se rabat sur le
 format par défaut. Le bug est **silencieux**.
 
-C'est la raison profonde de la règle de cohérence de la leçon 10.
+C'est la raison profonde de la règle de cohérence de la leçon 3.
 
 ## Exercice intermédiaire — Pipeline
 

@@ -75,7 +75,7 @@ default:                fmt.Println("désactivé explicitement")
 1. Un type énuméré à trois valeurs (`Unset`, `True`, `False`) — plus explicite, aucun risque
    de panique, mais plus verbeux à construire.
 2. Un couple `Verbose, VerboseSet bool` — simple, mais deux champs à maintenir cohérents.
-3. Un type générique `Option[bool]` (niveau 2).
+3. Un type générique `Option[bool]` (niveau 3).
 
 **Préférence :** le type énuméré quand la valeur circule dans le domaine métier, le `*bool`
 quand il s'agit de désérialisation JSON/SQL — parce que `encoding/json` gère nativement le

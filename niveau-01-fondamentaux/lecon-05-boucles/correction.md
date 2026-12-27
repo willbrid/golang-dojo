@@ -106,12 +106,14 @@ func Reverse(n int) int {
 chiffre.
 
 **Le piège de `math.MinInt`** (rappel de la leçon 2) : `-math.MinInt` déborde et revaut
-`math.MinInt`. Les trois fonctions boucleraient indéfiniment ou retourneraient n'importe quoi.
+`math.MinInt`. Le nombre reste négatif, `for n > 0` ne fait aucun tour, et les trois fonctions
+retournent 0, sans erreur.
 Une version robuste travaillerait sur `n % 10` sans changer le signe, en prenant la valeur
 absolue de chaque chiffre.
 
-Et `Reverse` peut **déborder** : `Reverse(9646324351)` ne tient pas dans un `int32`. Sur
-`int64` le cas est plus rare mais existe. Une version production retournerait `(int, error)`.
+Et `Reverse` peut **déborder** : avec un `int` de 32 bits, `Reverse(1534236469)` devrait donner
+`9646324351`, qui n'y tient pas. En 64 bits, il faut un nombre de 19 chiffres :
+`Reverse(math.MaxInt)` donne un résultat faux. Une version production retournerait `(int, error)`.
 
 ## E4 — Labels
 
@@ -161,7 +163,7 @@ for i := uint(3); i >= 0; i-- {   // NE SE TERMINE JAMAIS
 }
 ```
 
-Un `uint` ne peut pas être négatif : après `0`, `i--` donne `18446744073709551615`. La
+Un `uint` ne peut pas être négatif : après `0`, `i--` donne `18446744073709551615` (sur un système 64 bits). La
 condition `i >= 0` est donc **toujours vraie** — le compilateur ne prévient même pas, car
 l'expression est valide.
 
@@ -189,8 +191,8 @@ import (
 
 const maxCollatzSteps = 10_000
 
-// collatz AFFICHE au fil de l'eau via la fonction de rappel qu'est fmt :
-// contrainte de l'énoncé, les slices n'étant pas encore vus.
+// collatz compte les étapes jusqu'à 1 et retient la plus grande valeur atteinte.
+// Elle n'affiche rien : c'est main qui s'en charge.
 func collatz(n int) (steps, peak int, err error) {
 	if n < 1 {
 		return 0, 0, fmt.Errorf("collatz : %d doit être >= 1", n)
@@ -243,9 +245,10 @@ func fib(n int) error {
 		if i < n-1 {
 			fmt.Print(" ")
 		}
-		if a > math.MaxInt-b { // le test AVANT l'addition
+		// a+b est le terme d'indice i+2 : ne s'en inquiéter que s'il sera affiché.
+		if i+2 < n && a > math.MaxInt-b { // le test AVANT l'addition
 			fmt.Println()
-			return fmt.Errorf("fib : débordement à l'indice %d", i+1)
+			return fmt.Errorf("fib : débordement à l'indice %d", i+2)
 		}
 		a, b = b, a+b
 	}
@@ -271,6 +274,53 @@ func perfect(limit int) {
 	}
 	fmt.Println()
 }
+
+func primes(limit int) {
+	count := 0
+	for n := 2; n <= limit; n++ {
+		if isPrime(n) {
+			fmt.Print(n, " ")
+			count++
+		}
+	}
+	fmt.Printf("\n%d nombres premiers\n", count)
+}
+
+func run(cmd string, n int) error {
+	switch cmd {
+	case "collatz":
+		steps, peak, err := collatz(n)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%d étapes, valeur maximale %d\n", steps, peak)
+	case "primes":
+		primes(n)
+	case "fib":
+		return fib(n)
+	case "perfect":
+		perfect(n)
+	default:
+		return fmt.Errorf("commande inconnue : %q", cmd)
+	}
+	return nil
+}
+
+func main() {
+	if len(os.Args) != 3 {
+		fmt.Fprintln(os.Stderr, "usage : numbers <collatz|primes|fib|perfect> <n>")
+		os.Exit(1)
+	}
+	n, err := strconv.Atoi(os.Args[2])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "nombre invalide : %v\n", err)
+		os.Exit(1)
+	}
+	if err := run(os.Args[1], n); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
 ```
 
 **Les trois points de correction :**
@@ -279,9 +329,10 @@ func perfect(limit int) {
    plusieurs centaines. Si `n` a un diviseur supérieur à sa racine, il en a forcément un
    inférieur.
 2. **Le test de débordement précède l'addition** : `a > math.MaxInt-b`. Écrire
-   `if a+b < 0 { … }` *après* l'addition est un comportement non défini au sens du domaine —
-   ça marche par accident en complément à deux, mais ça ne se lit pas et ça masque l'intention.
-   `fib(92)` est la dernière valeur qui tient dans un `int64`.
+   `if a+b < 0 { … }` *après* l'addition fonctionne ici (la spécification de Go définit le
+   débordement des entiers signés, contrairement au C), mais seulement parce que les deux termes
+   sont positifs, et cela masque l'intention. Le terme d'indice 92 est le dernier qui tient dans
+   un `int64`.
 3. **Le plafond de `collatz`** : la conjecture de Syracuse n'est **pas démontrée**. Un
    programme qui suppose qu'une boucle se termine sur la foi d'une conjecture ouverte n'est
    pas un programme de production. Le débordement de `3n+1` est le second piège du même ordre.
@@ -328,6 +379,13 @@ pas un hasard.
 **b) PGCD**
 
 ```go
+func abs(n int) int {
+	if n < 0 {
+		return -n
+	}
+	return n
+}
+
 func GCD(a, b int) int {         // itératif
 	for b != 0 {
 		a, b = b, a%b
@@ -357,8 +415,7 @@ func Simplify(num, den int) (int, int, error) {
 
 Le **pire cas** d'Euclide est atteint par deux nombres de Fibonacci consécutifs : le nombre
 d'étapes est alors maximal pour la taille des entrées. C'est le théorème de Lamé, et il donne
-une complexité en O(log min(a,b)) — le premier résultat de complexité de l'histoire de
-l'informatique, démontré en 1844.
+une complexité en O(log min(a,b)), démontrée en 1844, bien avant les ordinateurs.
 
 `abs(a)` est nécessaire : `GCD(-12, 8)` donnerait `-4` sans lui, alors qu'un PGCD est
 positif par définition.
@@ -377,8 +434,8 @@ L'explication tient au cache CPU. Un tableau `[1000][1000]int` est stocké **lig
 en mémoire contiguë. Le parcours `m[i][j]` avance de 8 octets à chaque itération : chaque
 ligne de cache chargée (64 octets) sert pour 8 accès, et le préchargeur matériel anticipe la
 suite. Le parcours `m[j][i]` avance de 8 000 octets à chaque itération : chaque accès touche
-une ligne de cache différente, aucune n'est réutilisée, et le préchargeur ne peut rien
-anticiper.
+une ligne de cache différente, et quand on revient à la même ligne, mille accès plus tard, elle a
+souvent été chassée du cache le plus rapide.
 
 C'est le premier contact avec le raisonnement du niveau 11 : **le nombre d'opérations ne
 prédit pas le temps d'exécution.** L'ordre des accès mémoire pèse souvent davantage.
@@ -390,14 +447,14 @@ prédit pas le temps d'exécution.** L'ordre des accès mémoire pèse souvent d
 3. `012`. Depuis **Go 1.22**.
 4. Il ne sort que de la boucle **la plus interne**.
 5. À `break` ou `continue` une boucle **externe** depuis une boucle imbriquée (ou depuis un
-   `select`). `gofmt` l'aligne sur la colonne du `for`, sans indentation supplémentaire.
+   `select`). `gofmt` le place un cran d'indentation à gauche du `for` qu'il désigne.
 6. Elle est **recréée à chaque itération** au lieu d'être réutilisée. Cela corrige le bug des
    closures et des goroutines qui capturaient toutes la même variable.
 7. La ligne `go` du `go.mod` : un module en `go 1.21` conserve l'ancienne sémantique, même
    compilé avec Go 1.27.
 8. Parce qu'un `uint` ne peut pas être négatif : `0 - 1` donne la plus grande valeur possible,
    et `i >= 0` reste vraie indéfiniment.
-9. **Non.** Contrairement au C, le compilateur Go ne supprime pas une boucle sans effet. C'est
+9. **Non**, pas le compilateur actuel (un choix d'implémentation, pas une garantie du langage). C'est
    à connaître pour les micro-mesures du niveau 11.
 10. Déjà vus : les entiers (leçon 5). À venir : slices et tableaux (6), maps (7), chaînes (8),
     channels (niveau 6), fonctions itératrices (niveau 3).

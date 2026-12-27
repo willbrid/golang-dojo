@@ -5,17 +5,22 @@
 ## E1 — Zéro-valeurs
 
 ```go
-var i int; var f float64; var b bool; var s string
+var i int; var f float64; var b bool; var s string; var t [3]int
 var sl []int; var m map[string]int; var p *int
 
 fmt.Printf("%v %T\n", i, i)   // 0 int
 fmt.Printf("%v %T\n", f, f)   // 0 float64
 fmt.Printf("%v %T\n", b, b)   // false bool
 fmt.Printf("%q %T\n", s, s)   // "" string
+fmt.Printf("%v %T\n", t, t)   // [0 0 0] [3]int
 fmt.Printf("%v %T\n", sl, sl) // [] []int      ← affiché [], mais sl == nil est VRAI
 fmt.Printf("%v %T\n", m, m)   // map[] map[string]int
 fmt.Printf("%v %T\n", p, p)   // <nil> *int
 ```
+
+Avec `%q` : `'\x00'` pour l'`int`, `['\x00' '\x00' '\x00']` pour le tableau, `[]` et `map[]` pour la
+slice et la map, et une erreur de format pour les autres (`%!q(float64=0)`, `%!q(bool=false)`,
+`%!q(*int=<nil>)`). `go vet` signale ces trois-là.
 
 Le piège : `%v` affiche `[]` pour un slice nil et `map[]` pour une map nil. L'affichage ne
 permet **pas** de distinguer nil de vide. Seul `sl == nil` le dit.
@@ -195,7 +200,7 @@ const (
 	GiB
 	TiB
 	PiB
-	EiB // 1 << 60 : tient dans int64 (max ≈ 9,2 EiB)
+	EiB // 1 << 60 : tient dans int64 (max = 8 EiB - 1 octet)
 )
 
 // format choisit la plus grande unité pertinente.
@@ -249,7 +254,7 @@ func main() {
 (≈ 9·10¹⁵), il ne peut plus représenter tous les entiers. `math.MaxInt64` ≈ 9,2·10¹⁸ est
 donc **déjà inexact** en `float64`. La parade est de garder la valeur en `int64` jusqu'au
 tout dernier instant, et de ne convertir que pour l'affichage à deux décimales — où la
-perte est invisible. C'est un raisonnement de niveau 8 appliqué au niveau 1.
+perte est invisible. (`math.MaxInt64` s'affiche donc `8.00 EiB`, arrondi au centième.)
 
 ## Défi — `SafeAdd` / `SafeMul`
 
@@ -299,8 +304,8 @@ Note pour plus tard : `math/bits.Add64` et `Mul64` font ça au niveau matériel,
 1. `""` pour une string ; `nil` pour une map ; `nil` pour un `*int`.
 2. Go n'a **aucune conversion implicite**. Il faut `float64(someInt)`. C'est voulu : toute
    perte de précision est visible dans le code.
-3. `-56`. Non, aucune panique : le dépassement d'une **variable** est silencieux (seules
-   les constantes sont vérifiées à la compilation).
+3. Écrit tel quel, il ne compile pas : `200` est une constante, et elle déborde. Avec une
+   variable `n` valant 200, `int8(n)` vaut `-56`, sans panique : le dépassement est silencieux.
 4. `const n = 100` est **non typée** : elle s'adapte au contexte (`int`, `float64`, `int8`…)
    et a une précision arbitraire. `const n int = 100` est figée en `int`.
 5. Non : `byte` est un **alias** de `uint8`, c'est exactement le même type. Le nom exprime

@@ -143,13 +143,64 @@ func Build(f *os.File, minLen int) (Index, error) {
 }
 
 // Print n'effectue aucun calcul ; Build n'effectue aucun affichage.
-func (idx Index) Print(w *os.File) {
+func Print(idx Index) {
 	for _, word := range slices.Sorted(maps.Keys(idx)) {
 		lines := make([]string, 0, len(idx[word]))
 		for _, n := range idx[word] {
 			lines = append(lines, fmt.Sprint(n))
 		}
-		fmt.Fprintf(w, "%-12s : %s\n", word, strings.Join(lines, ", "))
+		fmt.Printf("%-12s : %s\n", word, strings.Join(lines, ", "))
+	}
+}
+
+// PrintLines relit le fichier et affiche les lignes dont le numéro est dans lines (triés).
+// Relire évite de garder le texte en mémoire : seul l'index y reste.
+func PrintLines(f *os.File, lines []int) error {
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	next := 0
+	for lineNo := 1; next < len(lines) && sc.Scan(); lineNo++ {
+		if lineNo == lines[next] {
+			fmt.Printf("%d: %s\n", lineNo, sc.Text())
+			next++
+		}
+	}
+	return sc.Err()
+}
+
+func run(path, word string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close() // ferme le fichier à la sortie de run (niveau 2)
+
+	idx, err := Build(f, 3)
+	if err != nil {
+		return err
+	}
+	if word == "" {
+		Print(idx)
+		return nil
+	}
+	if _, err := f.Seek(0, 0); err != nil { // retour au début du fichier
+		return err
+	}
+	return PrintLines(f, idx[normalize(word)])
+}
+
+func main() {
+	if len(os.Args) < 2 || len(os.Args) > 3 {
+		fmt.Fprintln(os.Stderr, "usage : index <fichier> [mot]")
+		os.Exit(1)
+	}
+	word := ""
+	if len(os.Args) == 3 {
+		word = os.Args[2]
+	}
+	if err := run(os.Args[1], word); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
 }
 ```
@@ -264,6 +315,17 @@ func IsSubset(a, b map[string]bool) bool { // a ⊆ b ?
 }
 ```
 
+```go
+func SymmetricDifference(a, b map[string]bool) map[string]bool { // dans l'un OU l'autre, pas les deux
+	out := Difference(a, b)
+	maps.Copy(out, Difference(b, a))
+	return out
+}
+```
+
+Ces fonctions supposent qu'un ensemble ne contient que des `true` : on retire un élément avec
+`delete`, jamais en lui affectant `false`, sinon `len` compterait des absents.
+
 Noter que `Difference` **ne peut pas** échanger les arguments : elle n'est pas symétrique.
 L'optimisation de `Intersection` ne fonctionne que parce que l'intersection l'est.
 
@@ -272,7 +334,7 @@ L'optimisation de `Intersection` ne fonctionne que parce que l'intersection l'es
 ```go
 func TopN(counts map[string]int, n int) []string {
 	words := slices.Collect(maps.Keys(counts))
-	slices.SortFunc(words, func(a, b string) int {
+	slices.SortFunc(words, func(a, b string) int { // une fonction anonyme : leçon 11
 		if c := cmp.Compare(counts[b], counts[a]); c != 0 {
 			return c // fréquence décroissante
 		}
@@ -298,7 +360,7 @@ déborder sur de très grands entiers, et le tri devient alors incohérent.
 | Structure | Mémoire pour 0..1 000 000 | Rapport |
 |---|---|---|
 | `[]bool` | ~1 Mo (1 octet par entrée) | référence |
-| `map[int]bool` | ~50 à 90 Mo | ×50 à ×90 |
+| `map[int]bool` | ~38 Mo (mesuré avec Go 1.27) | ×38 |
 
 Une map stocke, pour chaque entrée, la clé, la valeur, un octet de contrôle, et maintient un
 facteur de charge inférieur à 1 — d'où le surcoût. Le `[]bool` n'a aucun surcoût par entrée et
