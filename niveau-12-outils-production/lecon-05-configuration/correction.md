@@ -327,6 +327,24 @@ func NewHolder(c Config, load func() (Config, error), log *slog.Logger) *Holder 
 // Get renvoie la configuration courante. Elle ne doit pas être modifiée : on la remplace en entier.
 func (h *Holder) Get() *Config { return h.cur.Load() }
 
+// diff renvoie les noms des réglages qui diffèrent entre c et o, niveau de journal mis à part.
+func (c Config) diff(o Config) []string {
+	var names []string
+	a, b := c.settings(), o.settings()
+	for i := range a {
+		if a[i].env != "LOG_LEVEL" && a[i].v.String() != b[i].v.String() {
+			names = append(names, a[i].env)
+		}
+	}
+	if c.DatabaseURL != o.DatabaseURL {
+		names = append(names, "DATABASE_URL") // le nom seulement, jamais la valeur
+	}
+	if c.APIToken != o.APIToken {
+		names = append(names, "API_TOKEN")
+	}
+	return names
+}
+
 // Reload relit la configuration. Invalide : on garde l'ancienne. Valide : seul le niveau de journal
 // s'applique à chaud ; les autres changements attendent un redémarrage.
 func (h *Holder) Reload() {
@@ -336,16 +354,16 @@ func (h *Holder) Reload() {
 		return
 	}
 	old := h.Get()
-	if next.Addr != old.Addr || next.AdminAddr != old.AdminAddr || next.Workers != old.Workers {
-		h.log.Warn("réglages modifiés qui demandent un redémarrage : ignorés",
-			"addr", next.Addr, "admin_addr", next.AdminAddr, "workers", next.Workers)
-		next.Addr, next.AdminAddr, next.Workers = old.Addr, old.AdminAddr, old.Workers
+	if names := old.diff(next); len(names) > 0 {
+		h.log.Warn("réglages modifiés qui demandent un redémarrage : ignorés", "réglages", names)
 	}
 	if next.LogLevel != old.LogLevel {
 		h.log.Info("niveau de journal modifié", "avant", old.LogLevel, "après", next.LogLevel)
 	}
-	h.Level.Set(next.LogLevel)
-	h.cur.Store(&next)
+	c := *old                  // on part de ce qui tourne réellement…
+	c.LogLevel = next.LogLevel // …et on n'y change QUE ce qui s'applique à chaud
+	h.Level.Set(c.LogLevel)
+	h.cur.Store(&c)
 }
 ```
 
@@ -474,6 +492,25 @@ func TestSecretNeverShown(t *testing.T) {
 	t.Logf("JSON : %s", j)
 }
 
+// Défi : seul le niveau change à chaud ; la configuration publiée décrit toujours ce qui tourne.
+func TestReloadKeepsRunningSettings(t *testing.T) {
+	next := defaults()
+	next.LogLevel, next.Workers, next.RequestTimeout, next.APIToken = slog.LevelDebug, 12, time.Second, "nouveau"
+	var logs bytes.Buffer
+	h := NewHolder(defaults(), func() (Config, error) { return next, nil }, slog.New(slog.NewTextHandler(&logs, nil)))
+	h.Reload()
+	c := h.Get()
+	if c.LogLevel != slog.LevelDebug || h.Level.Level() != slog.LevelDebug {
+		t.Errorf("niveau : %v, %v", c.LogLevel, h.Level.Level())
+	}
+	if c.Workers != 4 || c.RequestTimeout != 5*time.Second || c.APIToken != "" {
+		t.Errorf("un réglage non modifiable à chaud a changé : %+v", *c)
+	}
+	if !strings.Contains(logs.String(), "[REQUEST_TIMEOUT WORKERS API_TOKEN]") {
+		t.Errorf("changements mal signalés : %s", logs.String())
+	}
+}
+
 // Défi : lectures concurrentes pendant les rechargements, sous -race.
 func TestHolderConcurrentReload(t *testing.T) {
 	levels := []slog.Level{slog.LevelDebug, slog.LevelInfo, slog.LevelWarn}
@@ -579,6 +616,7 @@ $ go test -race -v ./internal/config/
     config_test.go:120: %#v : [masqué]
     config_test.go:121: JSON : {"Addr":":8080","AdminAddr":"127.0.0.1:6060","DatabaseURL":"[masqué]","APIToken":"[masqué]","ShutdownGrace":10000000000,"RequestTimeout":5000000000,"LogLevel":"INFO","Workers":4,"Features":null}
 --- PASS: TestSecretNeverShown (0.00s)
+--- PASS: TestReloadKeepsRunningSettings (0.00s)
 --- PASS: TestHolderConcurrentReload (0.00s)
 ok  	example.com/svc/internal/config	1.015s
 ```
@@ -741,7 +779,7 @@ level=INFO msg="configuration courante" log_level=DEBUG
 level=ERROR msg="rechargement refusé, configuration inchangée" err="configuration invalide :\nSVC_CONFIG_FILE : slog: level string \"bavard\": unknown name"
 level=DEBUG msg="message de débogage"
 level=INFO msg="configuration courante" log_level=DEBUG
-level=WARN msg="réglages modifiés qui demandent un redémarrage : ignorés" addr=:8080 admin_addr=127.0.0.1:6060 workers=12
+level=WARN msg="réglages modifiés qui demandent un redémarrage : ignorés" réglages=[WORKERS]
 level=INFO msg="niveau de journal modifié" avant=DEBUG après=WARN
 ```
 
@@ -753,8 +791,11 @@ level=INFO msg="niveau de journal modifié" avant=DEBUG après=WARN
 - **Une configuration invalide est refusée en entier**, et l'ancienne reste en place. Le service ne
   s'arrête pas : arrêter un service qui marche parce qu'un fichier a été mal édité serait pire que le
   problème.
-- **2. Les réglages non modifiables à chaud** (adresses, nombre de workers) sont signalés et **ignorés**. On
-  garde les anciennes valeurs dans la configuration publiée, pour qu'elle décrive ce qui tourne réellement.
+- **2. Les réglages non modifiables à chaud** (tous, sauf le niveau) sont signalés et **ignorés**. `Reload` part
+  de la configuration **en cours** et n'y remplace que le niveau : la configuration publiée décrit toujours ce
+  qui tourne réellement. Faire l'inverse, partir de la nouvelle et y remettre quelques anciennes valeurs, est
+  un piège : le jour où l'on ajoute un réglage, on oublie de le remettre, et il change à chaud sans que
+  personne ne l'ait décidé. `diff` parcourt `settings()`, et n'a donc pas de liste à tenir à jour non plus.
   Les appliquer demanderait de rouvrir les sockets ou de redimensionner le pool, en somme un redémarrage
   partiel, plus risqué qu'un vrai redémarrage.
 - **3. `atomic.Pointer[Config]`** : `Get` renvoie toujours une configuration **complète**, l'ancienne ou la

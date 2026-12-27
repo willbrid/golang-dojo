@@ -31,7 +31,8 @@ func LogError(ctx context.Context, log *slog.Logger, msg string, err error) {
 }
 
 // E5 : un io.Writer qui envoie chaque ligne à t.Log. Le test ne montre les journaux qu'en cas
-// d'échec (ou avec -v).
+// d'échec (ou avec -v). Dans un vrai projet, ce type vit dans un fichier _test.go ou dans un paquet
+// réservé aux tests : le code livré n'a pas à importer testing.
 type TestWriter struct{ T testing.TB }
 
 func (w TestWriter) Write(p []byte) (int, error) {
@@ -273,7 +274,7 @@ pas s'afficher (`Secret`) et qu'on ne journalise jamais d'objets entiers.
     handler.go:321: time=2026-11-03T18:46:05.533+01:00 level=INFO msg="visible seulement avec -v ou si le test échoue"
 --- PASS: TestE5 (0.00s)
 === NAME  TestE5Late
-    fix.go:31: time=2026-11-03T18:46:05.534+01:00 level=INFO msg="trop tard"
+    fix.go:32: time=2026-11-03T18:46:05.534+01:00 level=INFO msg="trop tard"
 panique : <nil>
 --- PASS: TestE5Late (0.00s)
     --- PASS: TestE5Late/sous-test (0.00s)
@@ -425,6 +426,7 @@ type key struct {
 }
 
 type sampler struct {
+	base         slog.Handler // le gestionnaire d'origine, sans les attributs ajoutés par With
 	first, every int
 	window       time.Duration
 	now          func() time.Time
@@ -436,7 +438,7 @@ type sampler struct {
 }
 
 func NewSampleHandler(h slog.Handler, first, every int, window time.Duration, now func() time.Time) SampleHandler {
-	return SampleHandler{h, &sampler{first: first, every: every, window: window, now: now,
+	return SampleHandler{h, &sampler{base: h, first: first, every: every, window: window, now: now,
 		seen: map[key]int{}, dropped: map[key]int{}}}
 }
 
@@ -444,7 +446,9 @@ func (h SampleHandler) Handle(ctx context.Context, r slog.Record) error {
 	k := key{r.Level, r.Message}
 	keep, summary := h.s.decide(k)
 	for _, s := range summary {
-		_ = h.Handler.Handle(ctx, s)
+		// Ni le contexte ni les attributs de la ligne qui a déclenché la synthèse : elle ne parle
+		// pas de cette requête, et porterait sinon son request_id.
+		_ = h.s.base.Handle(context.Background(), s)
 	}
 	if !keep {
 		return nil

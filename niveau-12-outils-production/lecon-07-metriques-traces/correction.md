@@ -264,7 +264,8 @@ change. Le défi montre la même erreur sur un vrai Prometheus.
 | `route`, `status`, `user_id` (10 000 utilisateurs) | 10 000 | 749 Ko | 63 ms |
 
 Ce n'est que pour **une** métrique et **une** route, et la série ne disparaît jamais tant que le processus
-tourne. Avec l'histogramme (10 bornes), cela ferait 110 000 séries. Prometheus stocke chaque série
+tourne. Avec l'histogramme du cours, cela ferait 120 000 séries de plus : 12 par combinaison d'étiquettes (9
+bornes, plus `+Inf`, `_sum` et `_count`). Prometheus stocke chaque série
 indépendamment, sur des semaines : la mémoire et le disque du serveur explosent, et les requêtes
 ralentissent. C'est la faute de N10 L10, mesurée ici sur une vraie bibliothèque.
 
@@ -317,10 +318,10 @@ import (
 	"testing"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
-	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -329,9 +330,9 @@ type loanRepo struct{ tracer trace.Tracer }
 
 func (r loanRepo) Create(ctx context.Context, borrowerEmail string, bookID int) error {
 	ctx, span := r.tracer.Start(ctx, "loans.Create", trace.WithAttributes(
-		attribute.String("db.system", "postgresql"),
-		attribute.String("db.operation", "INSERT"),
-		attribute.String("db.collection.name", "loans"),
+		semconv.DBSystemNamePostgreSQL,    // db.system.name
+		semconv.DBOperationName("INSERT"), // db.operation.name
+		semconv.DBCollectionName("loans"), // db.collection.name
 	))
 	defer span.End()
 	_ = ctx
@@ -389,7 +390,9 @@ POST /loans    parent=0000000000000000 statut=Unset attributs=10
 - **L'arbre** : le span `loans.Create` a pour parent le span serveur `POST /loans`. `otelhttp` l'a nommé
   d'après le motif.
 - **Le span de dépôt porte l'opération** (`INSERT`) et la table, jamais la requête SQL avec ses valeurs, ni
-  l'e-mail reçu en paramètre. Le test vérifie qu'aucun attribut ne contient `@`.
+  l'e-mail reçu en paramètre. Le test vérifie qu'aucun attribut ne contient `@`. Le paquet `semconv` donne les
+  noms d'attributs normalisés (`db.system.name`, `db.operation.name`, `db.collection.name`) : écrits à la main,
+  ils finissent par diverger d'un service à l'autre, et les outils ne les reconnaissent plus.
 - **`RecordError` et `SetStatus(codes.Error, …)`** marquent l'échec dans la trace.
 - **Le span serveur reste `Unset`** pour une réponse 409 : `otelhttp` ne marque `Error` que les 5xx d'un
   serveur. Un 4xx est une erreur **du client**, pas du service. C'est la même distinction que pour le taux

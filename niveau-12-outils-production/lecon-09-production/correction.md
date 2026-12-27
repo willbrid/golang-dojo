@@ -547,10 +547,11 @@ func Run(ctx context.Context, cfg Config, d Deps) error {
 	log.Info("prêt", "addr", pubLn.Addr().String(), "admin", admLn.Addr().String())
 
 	// 2. Attendre l'arrêt (ou la mort d'un serveur).
+	var cause error // non nulle si un serveur est mort : on ferme quand même tout, dans l'ordre
 	select {
 	case <-ctx.Done():
-	case err := <-errc:
-		return err
+	case cause = <-errc:
+		log.Error("un serveur s'est arrêté", "err", cause)
 	}
 
 	// 3. L'arrêt, dans l'ordre, chaque étape mesurée.
@@ -568,7 +569,7 @@ func Run(ctx context.Context, cfg Config, d Deps) error {
 	step("serveur d'administration arrêté", func() error { return admSrv.Shutdown(sctx) })
 	errDB := step("base fermée", d.CloseDB)
 	log.Info("arrêt terminé")
-	return errors.Join(errShut, errDB)
+	return errors.Join(cause, errShut, errDB)
 }
 ```
 
@@ -679,6 +680,8 @@ $ go test -race -v ./internal/lifecycle/
   0, le test les reçoit par `OnListen`. Un service ordinaire n'utilise pas ce crochet.
 - **L'arrêt** : chaque étape est journalisée avec sa durée. Pendant un incident d'arrêt (« le déploiement
   prend 30 s »), ces lignes disent laquelle traîne.
+- **La mort d'un serveur** (`errc`) passe par le **même** arrêt que `SIGTERM`. Un `return err` immédiat
+  laisserait la base ouverte et l'autre serveur en marche.
 - **L'ordre** : le serveur public d'abord, qui ne reçoit plus de requêtes, puis l'administration, gardée
   jusqu'au bout pour pouvoir encore observer, puis la base, dont plus aucune requête n'a besoin.
 - **Le test** vérifie le comportement **observable** (503 pendant la propagation), l'ordre des journaux, le
@@ -931,8 +934,8 @@ un canari sain (0 % d'erreurs) ne pourrait jamais dépasser la version stable.
    erreurs mesurées.
 5. Attente de propagation + plus longue requête légitime + fermeture < délai de l'orchestrateur (30 s dans
    Kubernetes par défaut, 10 s pour `docker stop`).
-6. `Shutdown` attend jusqu'à 5 s une connexion ouverte sur laquelle aucune requête n'est encore arrivée
-   (`StateNew`). On borne l'arrêt (`Shutdown` avec délai, puis `Close`), ou on compte ces 5 s dans le budget.
+6. `Shutdown` attend un peu plus de 5 s une connexion ouverte sur laquelle aucune requête n'est encore arrivée
+   (`StateNew`). On borne l'arrêt (`Shutdown` avec délai, puis `Close`), ou on compte ces 5 à 6 s dans le budget.
 7. L'image précédente, désignée par une étiquette immuable ou son empreinte. Un schéma de base encore
    compatible avec elle. Un déploiement automatisé. Idéalement, des drapeaux pour désactiver sans
    redéployer.

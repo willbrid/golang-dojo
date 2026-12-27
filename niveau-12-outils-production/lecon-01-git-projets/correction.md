@@ -363,6 +363,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"time"
 
 	"exemple/internal/buildinfo"
 )
@@ -390,15 +391,17 @@ func run(ctx context.Context, args []string, out io.Writer, info buildinfo.Info)
 	fmt.Fprintln(out, "démarrage :", info)
 	mux := http.NewServeMux()
 	mux.Handle("GET /version", buildinfo.Handler(info))
-	srv := &http.Server{Addr: *admin, Handler: mux}
-	go func() {
-		<-ctx.Done()
-		srv.Shutdown(context.Background())
-	}()
-	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
+	srv := &http.Server{Addr: *admin, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	errc := make(chan error, 1)
+	go func() { errc <- srv.ListenAndServe() }()
+	select {
+	case err := <-errc: // le serveur n'a pas pu démarrer : port déjà pris…
 		return err
+	case <-ctx.Done():
 	}
-	return nil
+	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return srv.Shutdown(sctx) // rend la main une fois les requêtes en cours terminées
 }
 ```
 
@@ -439,6 +442,9 @@ $ go run ./cmd/svc -version
   De même, `run` reçoit l'`Info` en paramètre : le test de `-version` lui passe une valeur fabriquée.
   Pour vérifier `Read` lui-même, il faudrait un test d'intégration qui construit le binaire dans un dépôt
   Git créé dans `t.TempDir()`, comme le défi le fait pour `git log`.
+- **L'arrêt.** `ListenAndServe` rend la main **dès** l'appel à `Shutdown`, pas à la fin des requêtes. Si `run`
+  attendait `ListenAndServe` et lançait `Shutdown` dans une goroutine, le programme se terminerait en coupant
+  les requêtes en cours. C'est donc `Shutdown` que `run` attend (N7 L7).
 - **4.** `-version` est traité **avant** tout démarrage : pas de configuration requise, pas de port ouvert.
   `flag.ContinueOnError` et `fs.SetOutput(out)` rendent l'analyse des options testable : pas de
   `os.Exit`, et les messages vont dans `out`.
@@ -483,23 +489,29 @@ var header = regexp.MustCompile(`^([a-z]+)(?:\(([^)]+)\))?(!)?: (.+)$`)
 // Parse analyse le titre et le corps d'un message.
 func Parse(hash, subject, body string) Commit {
 	c := Commit{Hash: hash, Summary: subject}
-	m := header.FindStringSubmatch(subject)
-	if m == nil {
-		return c // hors convention
-	}
-	c.Type, c.Scope, c.Breaking, c.Summary = m[1], m[2], m[3] == "!", m[4]
+	// Le corps d'abord : une rupture annoncée compte, même sous un titre hors convention.
 	for line := range strings.Lines(body) {
 		if strings.HasPrefix(line, "BREAKING CHANGE:") || strings.HasPrefix(line, "BREAKING-CHANGE:") {
 			c.Breaking = true
 		}
 	}
+	m := header.FindStringSubmatch(subject)
+	if m == nil {
+		return c // hors convention
+	}
+	c.Type, c.Scope, c.Summary = m[1], m[2], m[4]
+	c.Breaking = c.Breaking || m[3] == "!"
 	return c
 }
 
 // Log lit les commits entre from (exclu) et to, dans le dépôt dir.
 func Log(ctx context.Context, dir, from, to string) ([]Commit, error) {
+	// from commence l'argument : « --output=x » serait lu par git comme une OPTION (et écrirait un fichier).
+	if from == "" || to == "" || strings.HasPrefix(from, "-") {
+		return nil, fmt.Errorf("intervalle invalide : %q..%q", from, to)
+	}
 	// %x1f sépare les champs, %x1e les commits : ni l'un ni l'autre n'apparaît dans un message.
-	cmd := exec.CommandContext(ctx, "git", "log", "--format=%H%x1f%s%x1f%b%x1e", from+".."+to)
+	cmd := exec.CommandContext(ctx, "git", "log", "--no-merges", "--format=%H%x1f%s%x1f%b%x1e", from+".."+to)
 	cmd.Dir = dir
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -605,6 +617,7 @@ func TestParse(t *testing.T) {
 		{"feat!: nouveau format", "", Commit{Type: "feat", Summary: "nouveau format", Breaking: true}},
 		{"refactor(db): pool", "Détails.\n\nBREAKING CHANGE: DSN obligatoire\n", Commit{Type: "refactor", Scope: "db", Summary: "pool", Breaking: true}},
 		{"modifs diverses", "", Commit{Summary: "modifs diverses"}},
+		{"nouveau format", "BREAKING CHANGE: l'ancien n'est plus lu\n", Commit{Summary: "nouveau format", Breaking: true}},
 		{"Fix: majuscule", "", Commit{Summary: "Fix: majuscule"}},
 	} {
 		got := Parse("", tc.subject, tc.body)
@@ -675,6 +688,9 @@ func TestLogRepo(t *testing.T) {
 	if next != "v1.1.0" || len(commits) != 3 {
 		t.Fatalf("%s, %d commits", next, len(commits))
 	}
+	if _, err := Log(context.Background(), dir, "--output=vole", "HEAD"); err == nil {
+		t.Error("une option de git a été acceptée comme étiquette")
+	}
 }
 ```
 
@@ -706,6 +722,11 @@ $ go test -v ./relnotes/
   interprétation. Une étiquette nommée `v1; rm -rf ~` reste un argument bizarre, pas une commande. La sortie
   d'erreur est capturée pour que l'erreur dise **pourquoi** `git` a échoué (étiquette inconnue, pas un
   dépôt).
+- **Sans shell ne veut pas dire sans injection.** Un argument qui commence par `-` est lu par `git` comme une
+  **option**. Vérifié : `git log --format=%H --output=vole..HEAD` ne se plaint pas, et écrit un fichier
+  `vole..HEAD`. D'où le refus au début de `Log`, et le test qui le vérifie.
+- **`--no-merges`** écarte les commits de fusion (« Merge pull request #12 »), qui apparaîtraient sinon tous
+  parmi les messages hors convention.
 - **Les versions v0.** En `v0.x.y`, l'API n'est pas stable par définition, et une rupture n'incrémente que la
   mineure (`v0.3.1` → `v0.4.0`). Passer en `v1.0.0` est une **décision** humaine, pas une conséquence d'un
   message de commit.

@@ -233,7 +233,7 @@ func (v *Verifier) Check(got string) bool {
 // NewToken renvoie un jeton aléatoire, imprévisible (crypto/rand, jamais math/rand).
 func NewToken() string { return rand.Text() }
 
-// CheckNaive : la comparaison ordinaire, qui s'arrête au premier octet différent (cours).
+// CheckNaive : la comparaison ordinaire, qui s'arrête à la première différence (cours).
 func CheckNaive(got, want string) bool { return got == want }
 ```
 
@@ -759,8 +759,8 @@ n'a pas été exécutée pour ce corrigé : elle demande une vraie CI.
    elle, on retire l'ancienne. Il faut un rechargement à chaud ou un redémarrage sans interruption.
 8. Le révoquer **immédiatement** et en créer un nouveau. Il reste dans l'historique (`git log -p -S`) et dans
    tous les clones. Nettoyer l'historique ensuite si besoin, et ajouter un analyseur de secrets.
-9. `==` s'arrête au premier octet différent : son temps révèle combien d'octets sont justes (3,9 ns contre
-   65 ns). Sur des empreintes, les valeurs comparées ont toujours la même longueur, et seule l'empreinte du
-   secret est gardée en mémoire.
+9. `==` s'arrête au premier **bloc** différent : son temps révèle combien de blocs du début sont justes (3,9 ns
+   contre 65 ns). Sur des empreintes, les valeurs comparées ont toujours la même longueur, et seule l'empreinte
+   du secret est gardée en mémoire.
 10. Le fichier de sommes prouve qu'un binaire correspond à ce fichier ; la signature prouve **qui** a écrit ce
     fichier. Sans elle, un attaquant qui remplace un binaire peut aussi remplacer les sommes.

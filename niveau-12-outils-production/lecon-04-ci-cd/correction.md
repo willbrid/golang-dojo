@@ -26,7 +26,7 @@ check() { # check "nom" commande…
 	fi
 }
 
-tidy() { go mod tidy && git diff --quiet -- go.mod go.sum; }
+tidy() { go mod tidy -diff; } # n'écrit rien, affiche l'écart, code 1 s'il y en a un
 fmtcheck() { local u; u=$(gofmt -l .); [ -z "$u" ] || { echo "à formater : $u"; return 1; }; }
 vet() { go vet ./... && go vet -tags integration ./...; }
 tests() { go test -race -shuffle=on -count=1 -coverprofile=cover.out ./... > test.log 2>&1 || { cat test.log; return 1; }; }

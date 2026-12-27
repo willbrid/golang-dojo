@@ -335,6 +335,10 @@ func Verify(path, version string, t Target) error {
 			return fmt.Errorf("%s : %s = %q, attendu %q", path, k, got[k], v)
 		}
 	}
+	// clean a vérifié l'arbre AVANT les builds ; ceci vérifie ce que chaque build a vu (voir plus bas).
+	if got["vcs.modified"] == "true" {
+		return fmt.Errorf("%s : construit dans un arbre modifié (%s) ; dist/ est-il dans .gitignore ?", path, info.Main.Version)
+	}
 	// Avec -trimpath, -ldflags n'est PAS enregistré dans les informations de build, et chercher la
 	// chaîne de version dans le fichier donne des faux positifs (« v1.0.0 » figure dans le chemin d'un
 	// paquet de la bibliothèque standard). On exécute donc le binaire quand la plateforme le permet.
@@ -382,7 +386,8 @@ import (
 func buildSvc(t *testing.T, env []string, args ...string) string {
 	t.Helper()
 	out := filepath.Join(t.TempDir(), "svc")
-	cmd := exec.Command("go", append(append([]string{"build"}, args...), "-o", out, "../svc")...)
+	// -buildvcs=false : le test ne doit pas dépendre de l'état du dépôt où on le lance.
+	cmd := exec.Command("go", append(append([]string{"build", "-buildvcs=false"}, args...), "-o", out, "../svc")...)
 	cmd.Env = append(os.Environ(), env...)
 	if b, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, b)
@@ -431,6 +436,21 @@ $ echo x >> cmd/svc/main.go && go run ./cmd/release v1.2.0
 
 Les empreintes ne sont pas celles du cours : le build se fait cette fois dans un dépôt Git, et le commit est
 inscrit dans le binaire (leçon 1).
+
+**Le piège de `dist/`.** Le `.gitignore` doit contenir `/dist/`. Sinon, l'arbre est propre au départ (`clean`
+ne voit rien), mais le premier binaire écrit dans `dist/` est un fichier **non suivi**, et les builds qui
+finissent après lui se croient dans un arbre modifié. Mesuré avec `build.sh`, qui construit les cibles l'une
+après l'autre, sans `/dist/` dans le `.gitignore` :
+
+```
+$ for f in dist/svc*; do go version -m $f | grep -P '\tmod'; done
+	mod	example.com/svc	v1.2.0	
+	mod	example.com/svc	v1.2.0+dirty	
+	mod	example.com/svc	v1.2.0+dirty	
+```
+
+Avec `/dist/` ignoré, les trois portent `v1.2.0`. `Verify` contrôle maintenant `vcs.modified` : la publication
+échoue au lieu de livrer un binaire `+dirty`.
 
 **La vérification impossible.** `go version -m` montre les `-ldflags` d'un binaire construit **sans**
 `-trimpath` :
