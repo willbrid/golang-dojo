@@ -105,14 +105,15 @@ Le `Done` décrémente la copie ; l'original n'atteint jamais 0, `Wait` bloque p
 mieux, on ne le passe pas (la closure le capture). `go vet` le signale :
 
 ```
-work passes lock by value: sync.WaitGroup contains sync.noCopy
+worker passes lock by value: sync.WaitGroup contains sync.noCopy
 ```
 
 ### Piège 4 : réutiliser avant la fin
 
 Un `WaitGroup` peut être réutilisé **après** que `Wait` a rendu. Appeler `Add` pendant qu'un autre
-`Wait` est en cours avec un compteur à zéro est une erreur de conception (le comportement est
-indéfini, et la documentation l'interdit). Un groupe = un `WaitGroup` = une attente.
+`Wait` est en cours avec un compteur à zéro est une erreur de conception : la documentation
+l'interdit, et le runtime panique quand il s'en aperçoit
+(`sync: WaitGroup is reused before previous Wait has returned`). Un groupe = un `WaitGroup` = une attente.
 
 ### Collecter des résultats et des erreurs
 
@@ -259,7 +260,7 @@ mêmes résultats : true
 - Avec `Add`/`Done` : `Add` avant le `go`, `defer wg.Done()` en première ligne.
 - Ne jamais copier un `WaitGroup` ; le capturer dans la closure plutôt que le passer.
 - Pré-allouer un emplacement de résultat par tâche.
-- `go vet` à chaque commit : il détecte trois des quatre pièges.
+- `go vet` à chaque commit : il détecte deux des quatre pièges (`Add` dans la goroutine, copie).
 
 ## Ce que je dois retenir
 

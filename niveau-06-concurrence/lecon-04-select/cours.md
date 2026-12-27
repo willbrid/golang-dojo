@@ -122,8 +122,11 @@ Une goroutine, **un** état qu'elle seule possède, et des événements qui arri
 reçue par **tous** les récepteurs, alors qu'un envoi n'en réveille qu'un. La leçon 8 remplacera ce
 `quit` par `ctx.Done()`, qui fonctionne exactement ainsi.
 
-`time.NewTicker(d)` envoie une valeur toutes les `d` sur `ticker.C`. Il faut l'arrêter
-(`defer ticker.Stop()`) quand on n'en a plus besoin.
+`time.NewTicker(d)` envoie une valeur toutes les `d` sur `ticker.C` ; si le récepteur est trop lent,
+des tops sont abandonnés. On l'arrête (`defer ticker.Stop()`) quand on n'en a plus besoin. Avant
+Go 1.23, un ticker oublié n'était jamais récupéré ; depuis, le ramasse-miettes le récupère dès qu'il
+n'est plus référencé, et `Stop` n'est plus nécessaire pour la mémoire. L'écrire reste une bonne
+habitude : l'arrêt est immédiat et visible.
 
 ## Exemple
 
@@ -275,7 +278,7 @@ arrêt après 3 tâches
 3. **Un channel fermé non désactivé** dans un `select` en boucle : il est choisi sans cesse.
 4. **Croire que le délai annule le travail.**
 5. **Un résultat sur un channel non bufferisé** derrière un délai : fuite de la goroutine.
-6. **Oublier `ticker.Stop()`.**
+6. **Laisser tourner un ticker** encore référencé dont on n'a plus besoin.
 7. **Arrêter une boucle par un envoi** sur `quit` quand plusieurs goroutines l'écoutent : une seule
    est réveillée. Fermer.
 8. **Ne pas attendre la fin** de la goroutine après lui avoir demandé de s'arrêter.

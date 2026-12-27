@@ -21,9 +21,11 @@ rien ne les ordonne (ni channel, ni verrou, ni atomique, ni `WaitGroup`).
 
 **Symptômes** : résultats faux et variables (compteur qui « perd » des incréments), valeurs
 incohérentes (une struct à moitié écrite), et pour les maps : `fatal error: concurrent map writes`.
-Pire : le modèle mémoire de Go dit qu'un programme qui contient une race a un comportement
-**indéfini** — le compilateur et le processeur peuvent réordonner les accès, et le résultat peut être
-n'importe quoi.
+Le modèle mémoire de Go borne les dégâts pour une variable de la taille d'un mot machine : une lecture
+rend une valeur réellement écrite, pas une valeur inventée. Mais il ne dit pas **laquelle**, et pour
+une valeur en plusieurs mots (interface, slice, string, map), une race peut mélanger deux écritures et
+mener à une **corruption arbitraire de la mémoire**. Un programme qui contient une race est donc
+**faux**, même quand son résultat semble bon.
 
 **Diagnostic** : le **détecteur de races**, activé par `-race` sur `go test`, `go run`, `go build`.
 
@@ -97,10 +99,11 @@ niveau 10), ou un arbitre qui décide.
 **Définition** : une goroutine pourrait progresser mais n'obtient jamais la ressource — parce que
 d'autres la reprennent toujours avant elle.
 
-**Exemples** : un écrivain qui n'obtient jamais un `RWMutex` noyé de lecteurs ; un cas de `select`
-toujours battu par un autre ; une goroutine qui calcule sans fin sur un `GOMAXPROCS` saturé.
+**Exemples** (en général, tous langages confondus) : un écrivain noyé sous un flux continu de
+lecteurs ; un client discret derrière un client bruyant ; une tâche en attente derrière un calcul sans
+fin.
 
-Le runtime limite les dégâts (préemption des goroutines, mode famine du `Mutex` après 1 ms d'attente,
+Go limite les dégâts (préemption des goroutines, mode famine du `Mutex` après 1 ms d'attente,
 choix aléatoire de `select`, `RWMutex` qui bloque les nouveaux lecteurs quand un écrivain attend).
 Mais la conception reste responsable : sections critiques courtes, pas de goroutine qui monopolise.
 
@@ -129,7 +132,7 @@ discrète.
 | profil **`goroutineleak`** (Go 1.27) | en production ou en test : liste les goroutines **réellement** fuies |
 
 Le profil `goroutineleak` s'appuie sur le ramasse-miettes : une goroutine bloquée sur un channel ou un
-verrou que **plus aucune autre goroutine ne peut atteindre** ne pourra jamais être débloquée — elle est
+verrou que **plus aucune goroutine encore capable d'avancer ne peut atteindre** ne pourra jamais être débloquée — elle est
 fuie, par définition, et le runtime peut le **prouver**. Le profil liste uniquement celles-là, avec la
 ligne où elles sont bloquées. Une goroutine bloquée sur un channel encore référencé ailleurs (qui
 *pourrait* être débloquée) n'y figure pas : pas de faux positif. L'inverse n'est pas garanti : le profil
