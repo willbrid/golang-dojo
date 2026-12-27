@@ -70,6 +70,88 @@ Au-delà de la signature, **tout comportement observable** finit par être utili
 d'une liste, le texte d'une erreur, une durée, un champ toujours rempli. Changer l'un d'eux est un changement
 d'API, même si `apidiff` ne dit rien.
 
+Le tableau, vérifié par le compilateur lui-même. Le programme compile en mémoire (avec `go/types`, N9 L4) un client écrit pour v1 contre des versions modifiées une à une du paquet `geo`, et affiche la première erreur.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"strings"
+)
+
+const v1 = `package geo
+type Point struct { Lat, Lon float64 }
+type Store interface { Get(name string) Point }
+const Max = 10
+func Distance(a, b Point) float64 { return 0 }
+func Near(s Store) string { return "" }
+`
+
+const client = `package client
+import "geo"
+type mem struct{}
+func (mem) Get(string) geo.Point { return geo.Point{48.8, 2.3} } // littéral sans noms
+var metric func(a, b geo.Point) float64 = geo.Distance           // fonction utilisée comme valeur
+var _ = geo.Distance(geo.Point{}, geo.Point{Lat: 1})             // appel ordinaire
+var _ = geo.Near(mem{})                                          // implémentation de Store
+var buf [geo.Max]int
+`
+
+type only struct{ pkg *types.Package } // un importeur qui ne connaît que geo
+
+func (o only) Import(string) (*types.Package, error) { return o.pkg, nil }
+
+func check(path, src string, imp types.Importer) (*types.Package, error) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, path+".go", src, 0)
+	if err != nil {
+		return nil, err
+	}
+	conf := types.Config{Importer: imp}
+	return conf.Check(path, fset, []*ast.File{f}, nil)
+}
+
+func main() {
+	for _, c := range []struct{ change, old, new string }{
+		{"aucun", "", ""},
+		{"fonction ajoutée", "const Max", "func New() {}\nconst Max"},
+		{"paramètre variadique ajouté", "(a, b Point) float64", "(a, b Point, unit ...int) float64"},
+		{"méthode ajoutée à l'interface", "Get(name string) Point", "Get(name string) Point; Delete(string)"},
+		{"champ ajouté", "Lat, Lon float64", "Lat, Lon, Alt float64"},
+		{"constante modifiée", "Max = 10", "Max = 20"},
+	} {
+		geo, err := check("geo", strings.Replace(v1, c.old, c.new, 1), nil)
+		if err != nil {
+			panic(err)
+		}
+		_, err = check("client", client, only{geo})
+		if err == nil {
+			fmt.Printf("%-30s compile\n", c.change)
+			continue
+		}
+		fmt.Printf("%-30s %v\n", c.change, err)
+	}
+}
+```
+
+Sortie :
+
+```
+aucun                          compile
+fonction ajoutée               compile
+paramètre variadique ajouté    client.go:5:43: cannot use geo.Distance (value of type func(a geo.Point, b geo.Point, unit ...int) float64) as func(a geo.Point, b geo.Point) float64 value in variable declaration
+méthode ajoutée à l'interface  client.go:7:18: cannot use mem{} (value of struct type mem) as geo.Store value in argument to geo.Near: mem does not implement geo.Store (missing method Delete)
+champ ajouté                   client.go:4:62: too few values in struct literal of type geo.Point
+constante modifiée             compile
+```
+
 ### Évoluer sans casser
 
 La version v1.1.0 de l'exemple apporte les **mêmes** fonctionnalités que la candidate, sans rien casser.
@@ -97,6 +179,83 @@ Et on prévoit l'évolution **dès la première version** :
   doubler la fonction.
 - **Des erreurs comparables** (`ErrNotFound`, `errors.Is`) plutôt qu'un texte que les appelants
   analyseraient.
+
+Les trois techniques dans un seul paquet imaginaire : une fonction nouvelle qui généralise l'ancienne, une capacité optionnelle découverte par assertion de type, et une struct d'options dont la valeur zéro garde l'ancien comportement.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// v1.0
+type Sink interface{ Write(line string) error }
+
+func Send(s Sink, line string) error { return SendWith(s, line, SendOptions{}) }
+
+// v1.1 : une fonction de plus, et des options extensibles (zéro = comportement de v1.0).
+type SendOptions struct {
+	Upper  bool
+	Prefix string // ajouté en v1.2 : les littéraux nommés existants compilent toujours
+}
+
+func SendWith(s Sink, line string, o SendOptions) error {
+	if o.Upper {
+		line = strings.ToUpper(line)
+	}
+	return s.Write(o.Prefix + line)
+}
+
+// v1.1 : une capacité optionnelle ; Sink ne change pas.
+type BatchSink interface{ WriteBatch(lines []string) error }
+
+// SendAll utilise le lot si s sait le faire, et retombe sur l'ancienne méthode sinon.
+func SendAll(s Sink, lines []string) error {
+	if b, ok := s.(BatchSink); ok {
+		return b.WriteBatch(lines)
+	}
+	var errs []error
+	for _, l := range lines {
+		errs = append(errs, s.Write(l))
+	}
+	return errors.Join(errs...)
+}
+
+type old struct{ calls int } // écrit par un utilisateur de v1.0, jamais modifié
+
+func (o *old) Write(string) error { o.calls++; return nil }
+
+type fast struct{ old } // un utilisateur qui adopte la nouvelle capacité
+
+func (f *fast) WriteBatch([]string) error { f.calls++; return nil }
+
+type screen struct{}
+
+func (screen) Write(l string) error { fmt.Println("  →", l); return nil }
+
+func main() {
+	Send(screen{}, "comme en v1.0")
+	SendWith(screen{}, "avec options", SendOptions{Upper: true, Prefix: "# "})
+	lines := []string{"a", "b", "c"}
+	o, f := &old{}, &fast{}
+	fmt.Println(SendAll(o, lines), "; ancienne implémentation :", o.calls, "appels")
+	fmt.Println(SendAll(f, lines), "; nouvelle capacité       :", f.calls, "appel")
+}
+```
+
+Sortie :
+
+```
+  → comme en v1.0
+  → # AVEC OPTIONS
+<nil> ; ancienne implémentation : 3 appels
+<nil> ; nouvelle capacité       : 1 appel
+```
 
 ### Déprécier
 
@@ -127,6 +286,58 @@ Une dépréciation a un **calendrier**, annoncé dans les notes de version (N12 
 reste au moins une version mineure, ou plusieurs mois, avant de disparaître dans une majeure. Elle ne
 disparaît jamais dans une mineure.
 
+Un renommage complet : la fonction, son commentaire `Deprecated:`, et ce que `go fix` propose à l'utilisateur. L'ancien nom continue de fonctionner tant que personne n'a migré.
+
+#### Programme complet
+
+```go
+// Fichier : text/text.go
+// Package text : la bibliothèque.
+package text
+
+import "strings"
+
+// Shorten coupe s à n runes au plus, et ajoute suffix s'il a coupé.
+func Shorten(s string, n int, suffix string) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return strings.TrimSpace(string(r[:n])) + suffix
+}
+
+// Cut coupe s à n runes au plus.
+//
+// Deprecated: utiliser [Shorten], qui choisit le suffixe. Cut sera retirée en v2.
+//
+//go:fix inline
+func Cut(s string, n int) string { return Shorten(s, n, "…") }
+```
+
+```go
+// Fichier : app/main.go
+package main
+
+import (
+	"fmt"
+
+	"exemple/text"
+)
+
+func main() {
+	title := "Une longue histoire"
+	fmt.Println(text.Cut(title, 10))
+}
+```
+
+Sortie :
+
+```
+$ go fix -diff ./app | grep '^[-+][^-+]'
+-	fmt.Println(text.Cut(title, 10))
++	fmt.Println(text.Shorten(title, 10, "…"))
+```
+
 ### La version majeure
 
 Quand un changement incompatible est vraiment nécessaire (une conception à refaire, plusieurs dépréciations à
@@ -140,6 +351,85 @@ continue de publier des correctifs de sécurité pour la v1 pendant un temps ann
 
 `apidiff` en CI, contre la dernière étiquette publiée, empêche de publier par erreur une incompatibilité dans
 une mineure : la CI échoue, et l'on choisit entre une nouvelle fonction et une majeure.
+
+Les deux versions dans le même programme. En vrai, chacune est un module (`example.com/api` et `example.com/api/v2`) ; ici, deux paquets d'un même module suffisent à montrer la règle : deux chemins d'import, donc deux types différents, qu'on convertit à la frontière (`%T` n'affiche que le nom du paquet, identique pour les deux).
+
+#### Programme complet
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"context"
+	"fmt"
+
+	"exemple/geo"
+	geo2 "exemple/geo/v2"
+)
+
+// newCode est déjà passé à la v2.
+func newCode(p geo2.Point) (string, error) { return geo2.Name(context.Background(), p) }
+
+func main() {
+	p := geo.Point{Lat: 48.85, Lon: 2.35} // du code qui utilise encore la v1
+	fmt.Println(geo.Name(p))
+
+	// newCode(p) ne compile pas : geo.Point et geo2.Point sont deux types.
+	// Les champs sont identiques, une conversion suffit :
+	fmt.Println(newCode(geo2.Point(p)))
+	fmt.Printf("%T et %T\n%v\n", p, geo2.Point(p), any(p) == any(geo2.Point(p)))
+}
+```
+
+```go
+// Fichier : geo/geo.go
+// Package geo : la v1, désormais une couche au-dessus de la v2.
+package geo
+
+import (
+	"context"
+
+	geo2 "exemple/geo/v2"
+)
+
+type Point struct{ Lat, Lon float64 }
+
+// Deprecated: utiliser exemple/geo/v2.
+func Name(p Point) string {
+	n, _ := geo2.Name(context.Background(), geo2.Point(p))
+	return n
+}
+```
+
+```go
+// Fichier : geo/v2/geo.go
+// Package geo : la v2, avec un contexte et une erreur.
+package geo
+
+import (
+	"context"
+	"fmt"
+)
+
+type Point struct{ Lat, Lon float64 }
+
+func Name(ctx context.Context, p Point) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%.2f N, %.2f E", p.Lat, p.Lon), nil
+}
+```
+
+Sortie :
+
+```
+48.85 N, 2.35 E
+48.85 N, 2.35 E <nil>
+geo.Point et geo.Point
+false
+```
 
 ### Les API sur le fil
 
@@ -170,6 +460,84 @@ D'où les règles d'un format durable :
 
 Pour un vrai changement de sens, on ajoute un **nouveau champ** (`amount_cents`) à côté de l'ancien pendant la
 transition, ou une nouvelle version de l'API (`/v2/orders`).
+
+Un client durable : il ignore les champs inconnus, prévoit une valeur d'énumération qu'il ne connaît pas, et **vérifie la présence** des champs dont il dépend. Cette dernière règle transforme le pire cas (un renommage silencieux) en erreur visible.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+)
+
+type Status string
+
+// Label a un cas pour l'inconnu : le serveur ajoutera des statuts.
+func (s Status) Label() string {
+	switch s {
+	case "pending":
+		return "en attente"
+	case "paid":
+		return "payée"
+	}
+	return "statut inconnu (" + string(s) + ")"
+}
+
+type Order struct {
+	ID       int
+	Status   Status
+	Total    int
+	Currency string
+}
+
+func Decode(b []byte) (Order, error) {
+	var w struct { // le format du fil, séparé du type utilisé par le programme
+		ID       *int    `json:"id"`
+		Status   *Status `json:"status"`
+		Total    *int    `json:"total"`
+		Currency string  `json:"currency"` // plus récent, optionnel : son absence a un sens
+	}
+	if err := json.Unmarshal(b, &w); err != nil {
+		return Order{}, err
+	}
+	if w.ID == nil || w.Status == nil || w.Total == nil {
+		return Order{}, errors.New("champ obligatoire absent (id, status ou total)")
+	}
+	if w.Currency == "" {
+		w.Currency = "EUR" // un serveur plus ancien
+	}
+	return Order{*w.ID, *w.Status, *w.Total, w.Currency}, nil
+}
+
+func main() {
+	for _, body := range []string{
+		`{"id":1,"status":"paid","total":1250}`,
+		`{"id":1,"status":"paid","total":1250,"currency":"CHF","vat":77}`,
+		`{"id":1,"status":"refunded","total":0}`,
+		`{"id":1,"status":"paid","amount":1250}`,
+	} {
+		o, err := Decode([]byte(body))
+		if err != nil {
+			fmt.Println("refusé :", err)
+			continue
+		}
+		fmt.Println(o.Status.Label(), o.Total, o.Currency)
+	}
+}
+```
+
+Sortie :
+
+```
+payée 1250 EUR
+payée 1250 CHF
+statut inconnu (refunded) 0 EUR
+refusé : champ obligatoire absent (id, status ou total)
+```
 
 ## Exemple
 
@@ -596,6 +964,53 @@ valeur d'énumération ajoutée   strict=true  → {ID:1 Status:refunded Total:1
 8. **Des clients stricts** sur des réponses qui évoluent ; des `switch` sans cas pour les valeurs inconnues.
 9. **Réutiliser un numéro de champ protobuf.**
 
+Une promesse involontaire : le **texte** d'une erreur. La v1.1 améliore son message, sans toucher à aucune signature, et casse le client qui lisait ce texte. Celui qui utilise `errors.Is` ne voit rien passer.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
+var ErrNotFound = errors.New("introuvable")
+
+func findV10(id int) error { return ErrNotFound }
+func findV11(id int) error {
+	return fmt.Errorf("commande %d absente du dépôt%w", id, silent{ErrNotFound})
+}
+
+// silent garde l'erreur comparable sans répéter son texte.
+type silent struct{ err error }
+
+func (silent) Error() string   { return "" }
+func (s silent) Unwrap() error { return s.err }
+
+func fragile(err error) bool { return strings.Contains(err.Error(), "introuvable") }
+func solid(err error) bool   { return errors.Is(err, ErrNotFound) }
+
+func main() {
+	for _, v := range []struct {
+		name string
+		find func(int) error
+	}{{"v1.0", findV10}, {"v1.1", findV11}} {
+		err := v.find(42)
+		fmt.Printf("%s %-32q par le texte : %-5v par errors.Is : %v\n", v.name, err, fragile(err), solid(err))
+	}
+}
+```
+
+Sortie :
+
+```
+v1.0 "introuvable"                    par le texte : true  par errors.Is : true
+v1.1 "commande 42 absente du dépôt"   par le texte : false par errors.Is : true
+```
+
 ## Bonnes pratiques Go
 
 - Le minimum exporté ; `internal/` pour le reste ; des types concrets en retour.
@@ -606,6 +1021,113 @@ valeur d'énumération ajoutée   strict=true  → {ID:1 Status:refunded Total:1
 - `apidiff` en CI contre la dernière étiquette ; une majeure seulement quand c'est inévitable, préparée par des
   dépréciations.
 - Sur le fil : ajouts seulement, champs optionnels, clients tolérants, numéros de champs jamais réutilisés.
+
+Un test qui fige l'API publique, en plus d'`apidiff`. Chaque ligne `var _ …` est vérifiée par le compilateur : changer une signature, ou retirer une méthode, empêche le test de compiler. L'exemple `ExampleOpen` sert de documentation, et son résultat est vérifié.
+
+#### Programme complet
+
+```go
+// Fichier : kv.go
+// Package kv : un petit magasin, avec le minimum d'identifiants exportés.
+package kv
+
+import (
+	"context"
+	"errors"
+)
+
+// ErrNotFound est renvoyée (comparable par errors.Is) quand la clé n'existe pas.
+var ErrNotFound = errors.New("kv : clé inconnue")
+
+// Options : la valeur zéro de chaque champ veut dire « par défaut ».
+type Options struct {
+	MaxKeys int // 0 : sans limite
+}
+
+// DB est un type concret : on pourra lui ajouter des méthodes.
+type DB struct {
+	m    map[string]string
+	opts Options
+}
+
+// Open prépare un magasin vide. Il accepte un contexte dès la première version.
+func Open(ctx context.Context, o Options) (*DB, error) {
+	return &DB{m: map[string]string{}, opts: o}, ctx.Err()
+}
+
+func (db *DB) Set(ctx context.Context, k, v string) error {
+	if _, ok := db.m[k]; !ok && db.opts.MaxKeys > 0 && len(db.m) >= db.opts.MaxKeys {
+		return errors.New("kv : plein")
+	}
+	db.m[k] = v
+	return ctx.Err()
+}
+
+func (db *DB) Get(ctx context.Context, k string) (string, error) {
+	v, ok := db.m[k]
+	if !ok {
+		return "", ErrNotFound
+	}
+	return v, ctx.Err()
+}
+```
+
+```go
+// Fichier : api_test.go
+package kv_test // l'API vue de l'extérieur
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+
+	"exemple"
+)
+
+// Les signatures promises en v1. Ne modifier ces lignes que pour une version majeure.
+var (
+	_ func(context.Context, kv.Options) (*kv.DB, error)     = kv.Open
+	_ func(*kv.DB, context.Context, string, string) error   = (*kv.DB).Set
+	_ func(*kv.DB, context.Context, string) (string, error) = (*kv.DB).Get
+	_ interface {
+		Get(context.Context, string) (string, error)
+	} = (*kv.DB)(nil)
+	_ = kv.Options{MaxKeys: 1}
+)
+
+func TestZeroOptionsMeanNoLimit(t *testing.T) {
+	db, _ := kv.Open(t.Context(), kv.Options{})
+	for i := range 1000 {
+		if err := db.Set(t.Context(), fmt.Sprint(i), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func ExampleOpen() {
+	ctx := context.Background()
+	db, _ := kv.Open(ctx, kv.Options{MaxKeys: 1})
+	fmt.Println(db.Set(ctx, "a", "1"), db.Set(ctx, "b", "2"))
+	_, err := db.Get(ctx, "b")
+	fmt.Println(errors.Is(err, kv.ErrNotFound))
+	// Output:
+	// <nil> kv : plein
+	// true
+}
+```
+
+Sortie :
+
+```
+$ go test -v .
+=== RUN   TestZeroOptionsMeanNoLimit
+--- PASS: TestZeroOptionsMeanNoLimit (0.00s)
+=== RUN   ExampleOpen
+--- PASS: ExampleOpen (0.00s)
+PASS
+ok  	exemple	(cached)
+```
 
 ## Ce que je dois retenir
 

@@ -15,10 +15,10 @@ tableau sur la pile, puis on emprunte si la ligne est plus longue). Mesurer la m
 Écrire `appendJSONString(dst []byte, s string) []byte` sans allocation. Elle doit produire **exactement**
 ce que produit `json.Marshal(s)` :
 - `"` et `\` échappés ;
-- les caractères de contrôle en `\u00XX` (sauf `\n`, `\r`, `\t`) ;
-- `<`, `>` et `&` en `<`… ;
-- U+2028 et U+2029 en ` ` et ` ` ;
-- l'UTF-8 invalide remplacé par `�`.
+- les caractères de contrôle en `\u00XX` (sauf `\n`, `\r`, `\t`, `\b` et `\f`) ;
+- `<`, `>` et `&` en `\u003c`, `\u003e` et `\u0026` ;
+- U+2028 et U+2029 en `\u2028` et `\u2029` ;
+- l'UTF-8 invalide remplacé par le caractère U+FFFD, écrit tel quel.
 
 La vérifier par un test de fuzzing (N5 L7) contre `json.Marshal`, puis ramener le budget de `Pooled` à 0.
 

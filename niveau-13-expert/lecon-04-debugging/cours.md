@@ -43,6 +43,84 @@ Le choix de l'outil découle de la question :
 | qui bloque qui ? | les profils de blocage et de contention (N11 L5), la trace d'exécution |
 | est-ce une course de données ? | `-race` |
 
+L'étape « formuler et réfuter », rendue mécanique. Un total est faux pour une commande de 200 lignes. Au lieu de lire le code, on **réduit** l'entrée par moitiés tant que le défaut persiste : il reste une seule ligne, qui montre la cause. La même dichotomie, sur les commits, s'appelle `git bisect`.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+// parseTotal additionne des prix « 12,50 ». Elle a un défaut, qu'on suppose inconnu.
+func parseTotal(lines []string) (cents int) {
+	for _, l := range lines {
+		euros, frac, _ := strings.Cut(l, ",")
+		e, _ := strconv.Atoi(euros)
+		f, _ := strconv.Atoi(frac)
+		cents += e*100 + f
+	}
+	return cents
+}
+
+// reference : une version lente et évidente, qui sert de vérité.
+func reference(lines []string) (cents int) {
+	for _, l := range lines {
+		f, _ := strconv.ParseFloat(strings.Replace(l, ",", ".", 1), 64)
+		cents += int(f*100 + 0.5)
+	}
+	return cents
+}
+
+func bad(lines []string) bool { return parseTotal(lines) != reference(lines) }
+
+// reduce garde une moitié tant que cette moitié reproduit encore le défaut.
+func reduce(lines []string) []string {
+	for step := 1; len(lines) > 1; step++ {
+		half := len(lines) / 2
+		switch {
+		case bad(lines[:half]):
+			lines = lines[:half]
+		case bad(lines[half:]):
+			lines = lines[half:]
+		default:
+			return lines // il faut les deux moitiés ensemble
+		}
+		fmt.Printf("étape %d : %d ligne(s)\n", step, len(lines))
+	}
+	return lines
+}
+
+func main() {
+	var lines []string
+	for i := range 200 {
+		lines = append(lines, fmt.Sprintf("%d,%02d", i, i%90+10))
+	}
+	lines[137] = "4,5" // 4,50 € écrit autrement
+	fmt.Println("observation :", parseTotal(lines), "au lieu de", reference(lines))
+	small := reduce(lines)
+	fmt.Printf("cas minimal : %q → %d au lieu de %d\n", small, parseTotal(small), reference(small))
+}
+```
+
+Sortie :
+
+```
+observation : 1986848 au lieu de 1986893
+étape 1 : 100 ligne(s)
+étape 2 : 50 ligne(s)
+étape 3 : 25 ligne(s)
+étape 4 : 13 ligne(s)
+étape 5 : 6 ligne(s)
+étape 6 : 3 ligne(s)
+étape 7 : 1 ligne(s)
+cas minimal : ["4,5"] → 405 au lieu de 450
+```
+
 ### `delve`
 
 `dlv` est le débogueur de Go. Il comprend les goroutines, les interfaces et les types du langage, ce que
@@ -75,6 +153,72 @@ Deux contraintes de terrain :
 - **Un binaire optimisé** se débogue mal : variables « optimisées » absentes, lignes qui sautent. Et un
   binaire construit avec `-s -w` n'a plus de quoi afficher les variables (N12 L2, E4). On garde dans la CI le
   binaire non réduit de chaque version.
+
+Une session scriptée complète sur un petit programme : point d'arrêt conditionnel, valeurs, pile. Seules les lignes utiles de la sortie sont gardées (les adresses changent d'une machine à l'autre). `delve` s'installe avec `go install github.com/go-delve/delve/cmd/dlv@latest`.
+
+#### Programme complet
+
+```go
+// Fichier : main.go
+package main
+
+import "fmt"
+
+type Customer struct {
+	Name   string
+	Orders int
+}
+
+func discount(c Customer, price int) int {
+	if c.Orders > 10 {
+		return price * 90 / 100
+	}
+	return price
+}
+
+func invoice(cs []Customer) (total int) {
+	for _, c := range cs {
+		total += discount(c, 1000)
+	}
+	return total
+}
+
+func main() {
+	cs := []Customer{{"Ada", 3}, {"Alan", 12}, {"Grace", 10}, {"Rob", 40}}
+	fmt.Println(invoice(cs)) // Grace attendait une remise à 10 commandes : pourquoi ne l'a-t-elle pas ?
+}
+```
+
+```
+# Fichier : session.txt
+break main.discount
+condition 1 c.Name == "Grace"
+continue
+print c.Name
+print c.Orders
+stack 2
+exit
+```
+
+Sortie :
+
+```
+$ cat session.txt
+break main.discount
+condition 1 c.Name == "Grace"
+continue
+print c.Name
+print c.Orders
+stack 2
+exit
+$ dlv debug . --init session.txt --allow-non-terminal-interactive 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -oE '^> \[Breakpoint 1\] main.discount\(\)|^[0-9]+$|in main\.[a-z]+$|^"[A-Z][a-z]+"$'
+> [Breakpoint 1] main.discount()
+"Grace"
+10
+in main.discount
+in main.invoice
+in main.main
+```
 
 ### Le vidage mémoire après un plantage
 
@@ -109,6 +253,76 @@ d'abord. La trace de pile désigne donc `total`, alors que l'erreur est dans la 
 Un vidage mémoire contient **toute** la mémoire : mots de passe, jetons, données personnelles. Il se traite
 comme un secret (N12 L8) : accès restreint, durée de conservation courte, jamais joint à un ticket public.
 
+Entre la simple pile et le vidage complet, il existe un moyen terme sans réglage du système : `debug.SetCrashOutput` (Go 1.23) copie le rapport de panique dans un fichier. Avec `SetTraceback("all")`, il contient toutes les goroutines. Le programme se relance lui-même, plante, puis lit le rapport du mort. Il ne crée pas de vidage mémoire.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime/debug"
+	"strings"
+)
+
+//go:noinline
+func worker(ch chan int) { <-ch } // bloquée au moment du plantage
+
+func crash(path string) {
+	f, err := os.Create(path)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	debug.SetCrashOutput(f, debug.CrashOptions{}) // le runtime garde sa propre copie du descripteur
+	f.Close()
+	debug.SetTraceback("all") // toutes les goroutines ; "crash" demanderait EN PLUS un vidage mémoire
+	go worker(make(chan int))
+	var orders []*struct{ id int }
+	orders = append(orders, nil)
+	fmt.Println(orders[0].id)
+}
+
+func main() {
+	if len(os.Args) > 1 {
+		crash(os.Args[1])
+		return
+	}
+	dir, err := os.MkdirTemp("", "crash")
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	defer os.RemoveAll(dir)
+	report := filepath.Join(dir, "rapport.txt")
+	err = exec.Command(os.Args[0], report).Run() // sa sortie d'erreur est perdue, comme parfois en production
+	fmt.Println("le service :", err)
+	b, _ := os.ReadFile(report)
+	for l := range strings.Lines(string(b)) {
+		if strings.HasPrefix(l, "panic:") || strings.HasPrefix(l, "main.") {
+			if i := strings.IndexAny(l, "({"); strings.HasPrefix(l, "main.") && i > 0 {
+				l = l[:i] // sans les arguments, qui sont des adresses
+			}
+			fmt.Println("  ", strings.TrimSpace(l))
+		}
+	}
+}
+```
+
+Sortie :
+
+```
+le service : exit status 2
+   panic: runtime error: invalid memory address or nil pointer dereference
+   main.crash
+   main.main
+   main.worker
+```
+
 ### Les traces d'exécution
 
 Le profil CPU dit **où**, en moyenne, le temps est passé. Il ne dit pas pourquoi **cette** requête a attendu
@@ -133,16 +347,16 @@ L'exemple simule un service dont les requêtes durent environ 1 ms. Une tâche d
 toutes les 2 s, **en tenant** le verrou partagé :
 
 ```
-pic de 151ms : 469044 octets de trace écrits (err <nil>)
-enregistreur=true : 63360 requêtes, p50 1.18ms, p99 1.45ms, p99,9 2.09ms, max 153ms
+pic de 152ms : 477984 octets de trace écrits (err <nil>)
+enregistreur=true : 64129 requêtes, p50 1.16ms, p99 1.47ms, p99,9 3.17ms, max 154ms
 ```
 
-- **Le p99,9 vaut 2 ms : les pics sont invisibles dans les percentiles.** Ils ne touchent qu'une requête sur
+- **Le p99,9 vaut 3 ms : les pics sont invisibles dans les percentiles.** Ils ne touchent qu'une requête sur
   2 000 environ, et seul le maximum les montre. Une alerte sur le p99 ne verrait rien. C'est pourtant ce que
   vivent les utilisateurs qui tombent dessus.
-- **La trace au moment du pic** (469 Ko) donne, par `go tool trace -pprof=sync`, le blocage des requêtes :
-  2,45 s d'attente cumulée dans `sync.(*Mutex).Lock`, appelé par `main.handle`. On sait **qui attend**.
-- **Le profil de contention**, écrit au même instant, donne **qui tenait** le verrou : 99,5 % de l'attente est
+- **La trace au moment du pic** (478 Ko) donne, par `go tool trace -pprof=sync`, le blocage des requêtes :
+  2,44 s d'attente cumulée dans `sync.(*Mutex).Lock`, appelé par `main.handle`. On sait **qui attend**.
+- **Le profil de contention**, écrit au même instant, donne **qui tenait** le verrou : 99,6 % de l'attente est
   attribuée à `sync.(*Mutex).Unlock` dans `main.rebuild`. Le profil compte l'attente au moment où le
   titulaire relâche (N11 L5).
 
@@ -150,9 +364,72 @@ Les deux ensemble donnent le diagnostic complet : `rebuild` garde le verrou pend
 150 ms. La correction consiste à construire la nouvelle map **hors** du verrou, et à ne prendre le verrou
 que pour l'échange, ou à publier la map par un `atomic.Pointer` (module 2, défi).
 
-**Le coût** : 64 392 requêtes sans l'enregistreur, 63 256 avec, soit environ 1,8 % de débit en moins (un essai
-de chaque). C'est assez peu pour le laisser actif en production sur un service sensible à la latence, ce
+**Le coût** : 65 674 requêtes sans l'enregistreur, 64 218 avec (médianes de trois essais), soit environ 2 % de
+débit en moins. C'est assez peu pour le laisser actif en production sur un service sensible à la latence, ce
 qui était l'objectif de sa conception.
+
+Une trace complète avec des repères du programme lui-même : `trace.NewTask` délimite une requête, `trace.WithRegion` une étape, `trace.Log` ajoute un détail. Ces repères se retrouvent dans l'interface de `go tool trace` (pages « User-defined tasks » et « regions »). On extrait ici, sans navigateur, qui a attendu un verrou.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"runtime/trace"
+	"sync"
+	"time"
+)
+
+var mu sync.Mutex
+
+func request(id int) {
+	ctx, task := trace.NewTask(context.Background(), "requête")
+	defer task.End()
+	trace.Log(ctx, "id", fmt.Sprint(id)) // visible par qui lit la trace : aucun secret ici
+	trace.WithRegion(ctx, "attendre le verrou", mu.Lock)
+	trace.WithRegion(ctx, "calcul", func() { time.Sleep(20 * time.Millisecond) }) // en tenant le verrou !
+	mu.Unlock()
+}
+
+func main() {
+	f, err := os.Create("requete.trace")
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	defer f.Close()
+	if err := trace.Start(f); err != nil {
+		fmt.Println(err)
+		return
+	}
+	var wg sync.WaitGroup
+	for id := range 4 {
+		wg.Go(func() { request(id) })
+	}
+	wg.Wait()
+	trace.Stop() // écrit la fin de la trace
+	st, _ := f.Stat()
+	fmt.Println("trace écrite :", st.Size() > 0)
+}
+```
+
+Sortie :
+
+```
+$ go run .
+trace écrite : true
+$ go tool trace -pprof=sync requete.trace > sync.pprof
+$ go tool pprof -top sync.pprof 2>/dev/null | grep -E 'flat|main\.|Mutex'
+      flat  flat%   sum%        cum   cum%
+  129.07ms 60.63% 60.63%   129.07ms 60.63%  sync.(*Mutex).Lock
+         0     0%   100%    83.80ms 39.37%  main.main
+         0     0%   100%   129.07ms 60.63%  main.main.func1
+         0     0%   100%   129.07ms 60.63%  main.request
+```
 
 ### Le détecteur de races, et son prix
 
@@ -181,6 +458,50 @@ Le détecteur ne trouve que les courses qui **se produisent** pendant l'exécuti
 - dans les tests de stress (module 1) ;
 - et, pour les services, une instance de **pré-production** construite avec `-race` sous une charge réaliste
   pendant quelques heures. On l'arrête au premier rapport.
+
+Une course réelle, le code de sortie 66 du programme instrumenté, puis `halt_on_error=1`. Sans `-race`, le même programme se termine normalement, avec un total parfois faux et aucun avertissement.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"sync"
+)
+
+func main() {
+	total := 0
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 1000 {
+				total++ // lecture puis écriture, sans protection
+			}
+		})
+	}
+	wg.Wait()
+	fmt.Println("goroutines finies") // jamais atteint avec halt_on_error=1
+	_ = total
+}
+```
+
+Sortie :
+
+```
+$ go build -race -o avec . && go build -o sans .
+$ ./sans > /dev/null; echo "sans -race : code $?"
+sans -race : code 0
+$ ./avec 2>&1 | grep -E 'WARNING|Found|goroutines'; GORACE=atexit_sleep_ms=0 ./avec >/dev/null 2>&1; echo "code $?"
+WARNING: DATA RACE
+WARNING: DATA RACE
+goroutines finies
+Found 2 data race(s)
+code 66
+$ GORACE=halt_on_error=1 ./avec 2>&1 | grep -cE 'WARNING|goroutines finies'
+1
+```
 
 ## Exemple
 
@@ -468,27 +789,26 @@ ajoutée.
 
 ```
 $ ./spike
-pic de 151ms : 469044 octets de trace écrits (err <nil>)
-enregistreur=true : 63360 requêtes, p50 1.18ms, p99 1.45ms, p99,9 2.09ms, max 153ms
+pic de 152ms : 477984 octets de trace écrits (err <nil>)
+enregistreur=true : 64129 requêtes, p50 1.16ms, p99 1.47ms, p99,9 3.17ms, max 154ms
 $ go tool trace -pprof=sync pic.trace > sync.pprof && go tool pprof -top sync.pprof
       flat  flat%   sum%        cum   cum%
-     4.11s 47.94% 47.94%      4.11s 47.94%  runtime.chanrecv1
-     2.47s 28.73% 76.67%      2.47s 28.73%  sync.(*Mutex).Lock
-        2s 23.31%   100%         2s 23.31%  runtime.chanrecv2
-         0     0%   100%      2.45s 28.60%  main.handle
+     4.11s 48.05% 48.05%      4.11s 48.05%  runtime.chanrecv1
+     2.45s 28.56% 76.62%      2.45s 28.56%  sync.(*Mutex).Lock
+        2s 23.37%   100%         2s 23.37%  runtime.chanrecv2
+         0     0%   100%      2.44s 28.47%  main.handle
 …
 $ go tool pprof -top pic.mutex
       flat  flat%   sum%        cum   cum%
-     2.40s   100%   100%      2.40s   100%  sync.(*Mutex).Unlock
-         0     0%   100%      2.39s 99.47%  main.main.func1
-         0     0%   100%      2.39s 99.47%  main.rebuild
+     2.44s   100%   100%      2.44s   100%  sync.(*Mutex).Unlock
+         0     0%   100%      2.43s 99.58%  main.main.func1
+         0     0%   100%      2.43s 99.58%  main.rebuild
 $ ./spike -record=false
-enregistreur=false : 64392 requêtes, p50 1.16ms, p99 1.39ms, p99,9 2.36ms, max 154ms
+enregistreur=false : 65674 requêtes, p50 1.13ms, p99 1.38ms, p99,9 2.48ms, max 151ms
 ```
 
 (Les attentes sur `chanrecv` du profil de synchronisation sont celles du *runtime* et de la minuterie de la
-reconstruction, et non des requêtes. On lit la ligne de `main.handle`. Ce premier profil a été tiré d'une
-exécution précédente du même programme, avant l'ajout du profil de contention.)
+reconstruction, et non des requêtes. On lit la ligne de `main.handle`.)
 
 **Le coût de `-race`** :
 
@@ -527,6 +847,54 @@ $ GORACE=atexit_sleep_ms=0 /usr/bin/time -f "%e s  %M Kio max" ./work-race
 8. **Attendre de reproduire** un incident rare pour le tracer, au lieu d'un enregistreur de vol actif.
 9. **`-race` seulement en local**, ou jamais sous une charge réaliste.
 
+L'erreur 7, avec des nombres : 10 000 requêtes de 1 ms, dont 5 bloquées 150 ms. Le p99 et même le p99,9 ne voient rien. Un comptage au-delà d'un seuil, lui, les trouve toutes.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"slices"
+	"time"
+)
+
+func main() {
+	var lat []time.Duration
+	for i := range 10_000 {
+		d := time.Millisecond
+		if i%2000 == 1999 {
+			d = 150 * time.Millisecond
+		}
+		lat = append(lat, d)
+	}
+	slow := 0
+	for _, d := range lat {
+		if d > 50*time.Millisecond { // le seuil qui déclenche un enregistreur de vol
+			slow++
+		}
+	}
+	slices.Sort(lat)
+	for _, q := range []float64{.50, .99, .999, .9999} {
+		fmt.Printf("p%-6v %v\n", q*100, lat[int(q*float64(len(lat)-1))])
+	}
+	fmt.Println("max    ", lat[len(lat)-1])
+	fmt.Println("requêtes de plus de 50 ms :", slow)
+}
+```
+
+Sortie :
+
+```
+p50     1ms
+p99     1ms
+p99.9   1ms
+p99.99  150ms
+max     150ms
+requêtes de plus de 50 ms : 5
+```
+
 ## Bonnes pratiques Go
 
 - Pour chaque incident : reproduire, observer, une hypothèse, une expérience qui pourrait la réfuter, puis un
@@ -540,13 +908,78 @@ $ GORACE=atexit_sleep_ms=0 /usr/bin/time -f "%e s  %M Kio max" ./work-race
 - Trace et profil de contention capturés ensemble : qui attend, et qui fait attendre.
 - `-race` en CI, en tests de stress, et sur une instance de pré-production sous charge.
 
+La fin d'une enquête : le test qui aurait attrapé le défaut de la commande 637. Le cas exact du signalement d'abord, puis une propriété vérifiée sur des entrées tirées avec une graine **affichée en cas d'échec**, pour pouvoir rejouer.
+
+#### Programme complet
+
+```go
+// Fichier : order.go
+package order
+
+// Total additionne toutes les lignes. (Le défaut d'origine : la boucle commençait à 1.)
+func Total(lines []int) (t int) {
+	for _, l := range lines {
+		t += l
+	}
+	return t
+}
+```
+
+```go
+// Fichier : order_test.go
+package order
+
+import (
+	"math/rand/v2"
+	"slices"
+	"testing"
+)
+
+// Le signalement : commande 637, total 300 au lieu de 937.
+func TestOrder637(t *testing.T) {
+	if got := Total([]int{637, 100, 200}); got != 937 {
+		t.Fatalf("total %d, attendu 937", got)
+	}
+}
+
+// La propriété : le total ne dépend pas de l'ordre des lignes. Oublier la première la viole.
+func TestTotalIgnoresOrder(t *testing.T) {
+	seed := rand.Uint64()
+	rng := rand.New(rand.NewPCG(seed, 0))
+	for range 200 {
+		lines := make([]int, rng.IntN(10))
+		for i := range lines {
+			lines[i] = rng.IntN(10_000)
+		}
+		want := Total(lines)
+		shuffled := slices.Clone(lines)
+		rng.Shuffle(len(shuffled), func(i, j int) { shuffled[i], shuffled[j] = shuffled[j], shuffled[i] })
+		if got := Total(shuffled); got != want {
+			t.Fatalf("graine %d : %v → %d, %v → %d", seed, lines, want, shuffled, got)
+		}
+	}
+}
+```
+
+Sortie :
+
+```
+$ go test -v .
+=== RUN   TestOrder637
+--- PASS: TestOrder637 (0.00s)
+=== RUN   TestTotalIgnoresOrder
+--- PASS: TestTotalIgnoresOrder (0.00s)
+PASS
+ok  	exemple	(cached)
+```
+
 ## Ce que je dois retenir
 
 - On choisit l'outil d'après la question : variable, plantage, temps, requête précise, blocage, course.
 - `delve` : points d'arrêt conditionnels, goroutines, piles ; `dlv core` analyse un plantage sans le
   reproduire.
 - `GOTRACEBACK=crash` donne un vidage mémoire, qui se garde comme un secret.
-- L'enregistreur de vol capture les secondes avant un incident rare, pour 1,8 % du débit.
+- L'enregistreur de vol capture les secondes avant un incident rare, pour environ 2 % du débit.
 - `-race` : ×7 en temps, ×9 en mémoire, et 1 s à la sortie par défaut.
 
 ---

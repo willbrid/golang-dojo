@@ -37,6 +37,57 @@ Ce qui compte n'est pas le **débit** (requêtes traitées par seconde) mais le 
 dont la réponse arrive **à temps** chez quelqu'un qui l'attend encore. Dans l'exemple, un serveur naïf
 pendant une pointe traite des requêtes à pleine vitesse, mais 95 % de ce travail est gaspillé.
 
+Débit et débit utile, calculés pour une file FIFO servie à 100 req/s, dont les clients partent au bout d'une seconde. Jusqu'à la capacité, les deux se confondent. Juste au-delà, le débit reste à 100, et le débit utile s'effondre.
+
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+// simulate sert dans l'ordre d'arrivée, une requête à la fois, pendant 60 s.
+// Un serveur naïf traite aussi les requêtes dont le client est déjà parti.
+func simulate(offered float64) (throughput, goodput float64) {
+	const capacity, patience, duration = 100.0, 1.0, 60.0
+	free := 0.0 // instant où le serveur redevient libre
+	served, useful := 0, 0
+	for i := 0; ; i++ {
+		arrival := float64(i) / offered
+		start := max(arrival, free)
+		if arrival >= duration || start >= duration {
+			break
+		}
+		free = start + 1/capacity
+		served++
+		if free-arrival <= patience {
+			useful++
+		}
+	}
+	return float64(served) / duration, float64(useful) / duration
+}
+
+func main() {
+	fmt.Println("demandé    débit   débit utile")
+	for _, r := range []float64{50, 90, 100, 105, 120, 200} {
+		t, g := simulate(r)
+		fmt.Printf("%5.0f/s  %5.0f/s  %8.0f/s\n", r, t, g)
+	}
+}
+```
+
+Sortie :
+
+```
+demandé    débit   débit utile
+   50/s     50/s        50/s
+   90/s     90/s        90/s
+  100/s    100/s       100/s
+  105/s    100/s        35/s
+  120/s    100/s        10/s
+  200/s    100/s         3/s
+```
+
 ### Les pannes métastables
 
 Une panne **métastable** a deux ingrédients :
@@ -60,6 +111,59 @@ Les effets d'entretien courants :
 Le point commun : le système **fait plus de travail** quand il va mal. Dans l'exemple, la variante B reçoit la
 même pointe que la variante A, et ne s'en remet jamais, à cause des réessais seuls.
 
+Le cache froid, un effet d'entretien sans aucun réessai. La même charge, le même service, la même purge à la seconde 5. Sans protection, la base sert des réponses trop tardives pour remplir le cache, qui reste froid. Avec une file courte, chaque réponse servie réchauffe le cache.
+
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+// simulate avance seconde par seconde ; maxWait est l'attente maximale acceptée devant la base.
+func simulate(maxWait float64) (hits []int) {
+	const load, keys, dbCapacity, patience = 400.0, 1000.0, 100.0, 1.0
+	cached, queue := 0.85, 0.0 // part des clés en cache ; requêtes en attente devant la base
+	for sec := range 40 {
+		if sec == 5 {
+			cached = 0 // le déclencheur : une purge
+		}
+		hits = append(hits, int(100*cached))
+		queue = min(queue+load*(1-cached), dbCapacity*(maxWait+1))
+		served := min(queue, dbCapacity)
+		queue -= served
+		if queue/dbCapacity < patience { // la réponse arrive avant le départ du client : elle remplit le cache
+			cached = min(1, cached+served/keys)
+		}
+		cached *= 0.95 // les entrées expirent peu à peu
+	}
+	return hits
+}
+
+func main() {
+	fmt.Println("clés en cache (%), une seconde sur trois ; purge à la seconde 5")
+	for _, v := range []struct {
+		name string
+		wait float64
+	}{{"file sans limite", 1e9}, {"file de 0,5 s   ", 0.5}} {
+		fmt.Print(v.name)
+		h := simulate(v.wait)
+		for i := 0; i < len(h); i += 3 {
+			fmt.Printf("%4d", h[i])
+		}
+		fmt.Println()
+	}
+}
+```
+
+Sortie :
+
+```
+clés en cache (%), une seconde sur trois ; purge à la seconde 5
+file sans limite  85  87   0   0   0   0   0   0   0   0   0   0   0   0
+file de 0,5 s     85  87   9  35  57  76  89  88  88  88  88  88  88  88
+```
+
 ### Refuser tôt, et pour pas cher
 
 Un service surchargé doit **refuser** une partie des requêtes, pour bien servir les autres. Refuser n'est
@@ -79,6 +183,89 @@ pas un échec : c'est le seul moyen de garder un débit utile. Les protections, 
   la plus proche de son délai. En LIFO, c'est la plus fraîche, celle qui a le plus de chances d'être encore
   attendue. Certains serveurs basculent en LIFO quand la file dépasse un seuil (exercice E1).
 
+Les trois premières protections réunies dans un gestionnaire HTTP : une file bornée, un refus qui ne touche à rien, et l'abandon d'une requête dont l'appelant est parti pendant l'attente. Le compteur `work` montre que la base n'a travaillé que pour des clients présents.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"time"
+)
+
+type server struct {
+	queue chan struct{} // places : en cours et en attente
+	db    chan struct{} // une seule connexion
+	work  int           // protégé par db
+}
+
+func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	select {
+	case s.queue <- struct{}{}:
+		defer func() { <-s.queue }()
+	default: // file pleine : ni lecture du corps, ni base
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "surchargé", http.StatusServiceUnavailable)
+		return
+	}
+	s.db <- struct{}{}
+	defer func() { <-s.db }()
+	if r.Context().Err() != nil { // l'appelant est parti pendant l'attente
+		w.WriteHeader(http.StatusGatewayTimeout) // personne ne le lira
+		return
+	}
+	s.work++
+	w.WriteHeader(http.StatusOK)
+}
+
+func main() {
+	s := &server{queue: make(chan struct{}, 3), db: make(chan struct{}, 1)}
+	s.db <- struct{}{} // la base est occupée : tout le monde attend
+
+	codes := make(chan int, 5)
+	call := func(timeout time.Duration) {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, "GET", "/", nil))
+		codes <- rec.Code
+	}
+	var wg sync.WaitGroup
+	for _, d := range []time.Duration{time.Minute, time.Minute, time.Millisecond} { // trois places, trois requêtes
+		wg.Go(func() { call(d) })
+	}
+	for len(s.queue) < 3 {
+		time.Sleep(time.Millisecond)
+	}
+	start := time.Now()
+	call(time.Minute) // la quatrième
+	fmt.Println("quatrième requête :", <-codes, "; refusée sans attendre :", time.Since(start) < 100*time.Millisecond)
+
+	time.Sleep(20 * time.Millisecond) // la troisième expire dans la file
+	<-s.db                            // la base se libère
+	wg.Wait()
+	close(codes)
+	count := map[int]int{}
+	for c := range codes {
+		count[c]++
+	}
+	fmt.Println("les trois autres :", count, "; travaux en base :", s.work)
+}
+```
+
+Sortie :
+
+```
+quatrième requête : 503 ; refusée sans attendre : true
+les trois autres : map[200:2 504:1] ; travaux en base : 2
+```
+
 ### Limiter les réessais : le budget
 
 Le niveau 10 recommandait déjà de ne réessayer qu'à **un** niveau, avec une attente exponentielle et du
@@ -87,8 +274,76 @@ nombre**. Pendant une surcharge longue, chaque requête finit par envoyer toutes
 
 Un **budget de réessais** limite les réessais à une **fraction des succès** : chaque succès crédite
 0,1 jeton, chaque réessai en consomme un. Quand tout va bien, les réessais passent. Quand tout échoue, il
-n'y a plus de jetons, et la charge ajoutée par les réessais ne dépasse jamais 10 % de la charge utile. Le
-budget est tenu par **le client** (une instance de client HTTP partagée), pas par requête.
+n'y a plus de jetons : la charge ajoutée par les réessais ne dépasse pas 10 % des succès, plus la petite réserve
+accumulée avant la panne (`Max` dans l'exemple, 10 jetons). Le budget est tenu par **le client** (une instance de
+client HTTP partagée), pas par requête.
+
+Le même budget dans trois situations. Quand 2 % des appels échouent, tous les réessais passent. Quand tout échoue, ils s'arrêtent presque aussitôt, là où trois réessais par requête auraient quadruplé la charge.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"math/rand/v2"
+)
+
+type Budget struct{ ratio, max, tokens float64 }
+
+func (b *Budget) Success() { b.tokens = min(b.tokens+b.ratio, b.max) }
+func (b *Budget) Allow() bool {
+	if b == nil {
+		return true // pas de budget
+	}
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+// run envoie 10 000 requêtes, avec 3 réessais au plus, et compte les tentatives et les succès.
+func run(failure float64, b *Budget) (attempts, ok int) {
+	rng := rand.New(rand.NewPCG(1, 2))
+	for range 10_000 {
+		for try := 0; ; try++ {
+			attempts++
+			if rng.Float64() >= failure {
+				ok++
+				if b != nil {
+					b.Success()
+				}
+				break
+			}
+			if try == 3 || !b.Allow() {
+				break
+			}
+		}
+	}
+	return attempts, ok
+}
+
+func main() {
+	fmt.Println("échecs   sans budget           avec budget (10 %, réserve de 10)")
+	for _, f := range []float64{0.02, 0.5, 1} {
+		a1, ok1 := run(f, nil)
+		a2, ok2 := run(f, &Budget{ratio: 0.1, max: 10, tokens: 10})
+		fmt.Printf("%4.0f %%  ×%.2f (%5d succès)  ×%.2f (%5d succès)\n",
+			100*f, float64(a1)/10_000, ok1, float64(a2)/10_000, ok2)
+	}
+}
+```
+
+Sortie :
+
+```
+échecs   sans budget           avec budget (10 %, réserve de 10)
+   2 %  ×1.02 (10000 succès)  ×1.02 (10000 succès)
+  50 %  ×1.87 ( 9373 succès)  ×1.05 ( 5264 succès)
+ 100 %  ×4.00 (    0 succès)  ×1.00 (    0 succès)
+```
 
 ### Où se forme la file
 
@@ -106,6 +361,90 @@ Un contrôle d'admission ne protège que s'il est placé **devant** la file. L'e
 Avant de protéger, il faut donc savoir **quelle ressource sature**. La trace d'exécution (N13 M4) montre si les
 goroutines attendent un verrou, un canal ou le processeur.
 
+La même ressource exclusive et le même sémaphore, placé avant ou après elle. Placé après, il ne voit jamais plus d'une requête, et n'en refuse aucune : la file s'est formée devant la ressource, hors de sa vue.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type gate struct {
+	sem  chan struct{}
+	peak atomic.Int64 // requêtes vues en même temps, au plus
+}
+
+func (g *gate) enter() bool {
+	select {
+	case g.sem <- struct{}{}:
+		if n := int64(len(g.sem)); n > g.peak.Load() {
+			g.peak.Store(n) // approximatif sous concurrence, suffisant pour la démonstration
+		}
+		return true
+	default:
+		return false
+	}
+}
+func (g *gate) leave() { <-g.sem }
+
+func run(gateFirst bool) (refused int64, peak int64, worst time.Duration) {
+	g := &gate{sem: make(chan struct{}, 4)}
+	var resource sync.Mutex // ce qui sature : une requête à la fois, 2 ms
+	var no, slowest atomic.Int64
+	var wg sync.WaitGroup
+	for range 40 {
+		wg.Go(func() {
+			start := time.Now()
+			if gateFirst {
+				if !g.enter() {
+					no.Add(1)
+					return
+				}
+				defer g.leave()
+			}
+			resource.Lock()
+			defer resource.Unlock()
+			if !gateFirst {
+				if !g.enter() {
+					no.Add(1)
+					return
+				}
+				defer g.leave()
+			}
+			time.Sleep(2 * time.Millisecond)
+			for d := int64(time.Since(start)); ; {
+				old := slowest.Load()
+				if d <= old || slowest.CompareAndSwap(old, d) {
+					break
+				}
+			}
+		})
+	}
+	wg.Wait()
+	return no.Load(), g.peak.Load(), time.Duration(slowest.Load())
+}
+
+func main() {
+	r, p, w := run(false)
+	fmt.Printf("après la ressource : %d refus, %d vue au plus, plus de 60 ms d'attente : %v\n", r, p, w > 60*time.Millisecond)
+	r, _, w = run(true)
+	fmt.Printf("avant la ressource : des refus : %v, plus de 60 ms d'attente : %v\n", r > 0, w > 60*time.Millisecond)
+}
+```
+
+Sortie :
+
+```
+après la ressource : 0 refus, 1 vue au plus, plus de 60 ms d'attente : true
+avant la ressource : des refus : true, plus de 60 ms d'attente : false
+```
+
 ### Dégrader proprement
 
 Refuser n'est pas tout ou rien. Un service peut **moins bien** servir, plutôt que ne pas servir :
@@ -118,6 +457,87 @@ Refuser n'est pas tout ou rien. Un service peut **moins bien** servir, plutôt q
   défaut, ou rien. Le niveau 10 (leçon 9) le présentait comme une décision métier : elle se prend **avant**
   la panne, et se teste.
 
+Une page dont les recommandations sont coupées au-delà d'un seuil de charge, et remplacées par la dernière valeur connue quand leur service échoue. Chaque dégradation est comptée : elle doit se voir en exploitation.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+)
+
+type Page struct {
+	Reco      func() ([]string, error)
+	Inflight  func() int // charge actuelle du service
+	Threshold int
+
+	mu       sync.Mutex
+	last     []string // dernière réponse connue
+	degraded map[string]int
+}
+
+func (p *Page) note(reason string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.degraded == nil {
+		p.degraded = map[string]int{}
+	}
+	p.degraded[reason]++
+}
+
+func (p *Page) Render() string {
+	const product = "produit 42, 19,90 €" // l'essentiel : toujours servi
+	if p.Inflight() > p.Threshold {
+		p.note("coupé sous charge")
+		return product
+	}
+	recos, err := p.Reco() // appelé hors du verrou
+	p.mu.Lock()
+	if err == nil {
+		p.last = recos
+	}
+	known := p.last
+	p.mu.Unlock()
+	if err != nil {
+		p.note("valeur de repli")
+	}
+	if len(known) == 0 {
+		return product
+	}
+	return fmt.Sprint(product, " ; voir aussi ", known)
+}
+
+func main() {
+	load, down := 10, false
+	p := &Page{Threshold: 100, Inflight: func() int { return load }}
+	p.Reco = func() ([]string, error) {
+		if down {
+			return nil, errors.New("reco injoignable")
+		}
+		return []string{"livre A", "livre B"}, nil
+	}
+	fmt.Println("normal    :", p.Render())
+	down = true
+	fmt.Println("en panne  :", p.Render())
+	load = 500
+	fmt.Println("surchargé :", p.Render())
+	fmt.Println(p.degraded)
+}
+```
+
+Sortie :
+
+```
+normal    : produit 42, 19,90 € ; voir aussi [livre A livre B]
+en panne  : produit 42, 19,90 € ; voir aussi [livre A livre B]
+surchargé : produit 42, 19,90 €
+map[coupé sous charge:1 valeur de repli:1]
+```
+
 ### La capacité
 
 La **capacité** d'un service est le débit maximal qu'il sert en respectant son objectif de latence (son SLO,
@@ -125,7 +545,7 @@ par exemple « p99 < 50 ms »). Elle ne se calcule pas, elle se **mesure** :
 - un **test par paliers** augmente le débit demandé, palier après palier, en boucle ouverte, et mesure le
   p99 et les erreurs à chaque palier. La capacité est le dernier palier qui tient l'objectif ;
 - dans l'exemple, la théorie donne 800 req/s (4 connexions, 5 ms par requête). Un `time.Sleep(5 ms)` dure en
-  réalité 5,3 ms sur la machine de mesure, ce qui donne 757 req/s. Le test mesure environ 700 req/s. **Le
+  réalité 5,3 ms sur la machine de mesure, ce qui donne environ 755 req/s. Le test mesure environ 700 req/s. **Le
   calcul surestime**, parce qu'il ignore les coûts qu'on n'y a pas mis ;
 - la loi de Little dimensionne la limite d'admission : 700 req/s × 5,7 ms = 4 requêtes en cours, la taille
   du pool. Une limite de 8 laisse 4 requêtes attendre au plus quelques millisecondes.
@@ -137,6 +557,53 @@ par exemple « p99 < 50 ms »). Elle ne se calcule pas, elle se **mesure** :
 - on vérifie que la ressource **partagée** suit : dix instances avec 4 connexions chacune, c'est 40
   connexions à la base. Ajouter des instances n'augmente pas la capacité quand le goulot est la base, et peut
   même la dégrader.
+
+De la mesure à la flotte, avec les nombres de cette section : la limite d'admission par la loi de Little, le nombre d'instances avec marge et N+1, puis la vérification de la ressource partagée. C'est elle qui décide à la dernière ligne.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"math"
+)
+
+type Service struct {
+	Capacity float64 // req/s par instance, MESURÉE par paliers
+	Latency  float64 // secondes, à cette capacité
+	Conns    int     // connexions à la base par instance
+}
+
+// Concurrency : loi de Little, L = λ × W.
+func (s Service) Concurrency() float64 { return s.Capacity * s.Latency }
+
+// Fleet : assez d'instances pour rester sous target à la pointe, même avec une instance en moins.
+func (s Service) Fleet(peak, target float64) int {
+	return int(math.Ceil(peak/(s.Capacity*target))) + 1
+}
+
+func main() {
+	s := Service{Capacity: 700, Latency: 0.0057, Conns: 4}
+	fmt.Printf("requêtes en cours à la capacité : %.1f\n", s.Concurrency())
+	const dbMax = 40 // connexions que la base accorde à ce service
+	for _, peak := range []float64{1000, 3000, 6000} {
+		n := s.Fleet(peak, 0.65)
+		fmt.Printf("pointe %4.0f/s : %2d instances ; occupation %2.0f %%, %2.0f %% si l'une tombe ; %2d connexions, base suffisante : %v\n",
+			peak, n, 100*peak/(s.Capacity*float64(n)), 100*peak/(s.Capacity*float64(n-1)), n*s.Conns, n*s.Conns <= dbMax)
+	}
+}
+```
+
+Sortie :
+
+```
+requêtes en cours à la capacité : 4.0
+pointe 1000/s :  4 instances ; occupation 36 %, 48 % si l'une tombe ; 16 connexions, base suffisante : true
+pointe 3000/s :  8 instances ; occupation 54 %, 61 % si l'une tombe ; 32 connexions, base suffisante : true
+pointe 6000/s : 15 instances ; occupation 57 %, 61 % si l'une tombe ; 60 connexions, base suffisante : false
+```
 
 ### Tester la charge et les pannes
 
@@ -154,6 +621,88 @@ enveloppe le vrai (exercice E5). On vérifie ainsi que les délais, le mode dég
 fonctionnent **pour de vrai**. Une **journée d'exercice** (*game day*) le fait en équipe, sur un
 environnement proche de la production, avec un scénario écrit et un retour d'expérience.
 
+Un test de pointe en temps virtuel, réduit à l'essentiel : combien de temps faut-il au service pour redevenir sain **après** la pointe ? C'est cette durée qu'on compare à un objectif, pas la latence pendant la pointe.
+
+#### Programme complet
+
+```go
+package spike
+
+import (
+	"context"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+// serve : une file servie à 100 requêtes par seconde, dont chaque client part après 1 s.
+func serve(queue chan context.Context, skipExpired bool, done chan<- time.Time) {
+	for ctx := range queue {
+		if skipExpired && ctx.Err() != nil {
+			continue
+		}
+		time.Sleep(10 * time.Millisecond)
+		if ctx.Err() == nil {
+			done <- time.Now()
+		}
+	}
+	close(done)
+}
+
+// recovery envoie 50 req/s, avec une pointe à 400 req/s entre 1 s et 3 s, et renvoie le temps mis,
+// après la pointe, pour répondre de nouveau à temps.
+func recovery(t *testing.T, capacity int, skipExpired bool) (d time.Duration) {
+	synctest.Test(t, func(t *testing.T) {
+		queue := make(chan context.Context, capacity)
+		done := make(chan time.Time, 10_000)
+		go serve(queue, skipExpired, done)
+		start := time.Now()
+		for time.Since(start) < 20*time.Second {
+			gap := 20 * time.Millisecond
+			if e := time.Since(start); e >= time.Second && e < 3*time.Second {
+				gap = 2500 * time.Microsecond
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			select {
+			case queue <- ctx:
+			default: // refusée
+			}
+			time.Sleep(gap)
+		}
+		close(queue)
+		end := start.Add(3 * time.Second)
+		d = time.Hour
+		for at := range done {
+			if at.After(end) {
+				d = min(d, at.Sub(end))
+			}
+		}
+	})
+	return d
+}
+
+func TestRecoversFromSpike(t *testing.T) {
+	naive := recovery(t, 100_000, false)
+	protected := recovery(t, 50, true)
+	t.Logf("file sans limite : %v ; file de 50 et abandon : %v", naive.Round(10*time.Millisecond), protected.Round(10*time.Millisecond))
+	if protected > time.Second {
+		t.Errorf("rétablissement en %v, objectif 1 s", protected)
+	}
+}
+```
+
+Sortie :
+
+```
+$ go test -v .
+=== RUN   TestRecoversFromSpike
+    spike_test.go:60: file sans limite : 11.02s ; file de 50 et abandon : 10ms
+--- PASS: TestRecoversFromSpike (0.02s)
+PASS
+ok  	exemple	(cached)
+```
+
 ### Quand ne pas le faire
 
 - **Un outil interne** à dix utilisateurs : un délai par requête suffit. Une file bornée et un budget de
@@ -164,6 +713,74 @@ environnement proche de la production, avec un scénario écrit et un retour d'e
   le jour où on en aura besoin.
 - **Chercher à absorber toute pointe** en surdimensionnant. Au-delà d'un certain point, il est moins cher de
   refuser proprement une pointe rare que de payer en permanence la capacité de la servir.
+
+Ce qui suffit à un petit outil interne : un délai par requête, posé en une ligne par `http.TimeoutHandler`. La seconde partie montre le risque d'une limite choisie au hasard : elle refuse des requêtes que le service aurait servies sans peine.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+func get(url string) string {
+	resp, err := http.Get(url)
+	if err != nil {
+		return err.Error()
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return fmt.Sprint(resp.StatusCode, " ", string(b))
+}
+
+func main() {
+	report := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(time.Minute): // une requête qui s'éternise
+		case <-r.Context().Done(): // le travail s'arrête avec le délai
+		}
+	})
+	srv := httptest.NewServer(http.TimeoutHandler(report, 50*time.Millisecond, "trop long"))
+	defer srv.Close()
+	fmt.Println(get(srv.URL))
+
+	// Une limite de 2 jamais mesurée, devant un service qui n'a aucune ressource saturée.
+	sem := make(chan struct{}, 2)
+	var refused atomic.Int64
+	var ready, wg sync.WaitGroup
+	ready.Add(10)
+	for range 10 {
+		wg.Go(func() {
+			select {
+			case sem <- struct{}{}:
+				ready.Done()
+				ready.Wait() // les dix requêtes sont présentes en même temps
+				<-sem
+			default:
+				refused.Add(1)
+				ready.Done()
+			}
+		})
+	}
+	wg.Wait()
+	fmt.Println("refusées sans raison :", refused.Load(), "sur 10")
+}
+```
+
+Sortie :
+
+```
+503 trop long
+refusées sans raison : 8 sur 10
+```
 
 ## Exemple
 
@@ -309,7 +926,7 @@ func (c *Client) Call(rng *rand.Rand) bool {
 		if attempt == c.Retries || (c.Budget != nil && !c.Budget.AllowRetry()) {
 			return false
 		}
-		time.Sleep(backoff/2 + rand.N(backoff)) // jitter (N10 L9)
+		time.Sleep(backoff/2 + rng.N(backoff)) // jitter (N10 L9), tiré du générateur de la requête
 		backoff *= 2
 	}
 }
@@ -465,12 +1082,14 @@ taux de succès par fenêtre de 5 s (pointe entre 10 s et 15 s)
                              0s   5s  10s  15s  20s  25s  30s  35s  40s  45s  50s  55s   tentatives  gaspillé
 A. naïf, sans réessai       100  100   22    0    0   20  100  100  100  100  100  100        8191       35 %
 B. naïf, 3 réessais         100  100   22    0    0    0    0    0    0    0    0    0       28162       95 %
-C. + abandon, file 40       100  100   58   99  100  100  100  100  100  100  100  100       11224        0 %
-D. + budget 10 %            100  100   56   99  100  100  100  100  100  100  100  100        8278        0 %
+C. + abandon, file 40       100  100   58  100  100  100  100  100  100  100  100  100       11140        0 %
+D. + budget 10 %            100  100   56   99  100  100  100  100  100  100  100  100        8277        0 %
 ```
 
 Le taux de succès compte les requêtes **arrivées** dans chaque fenêtre de 5 s qui ont fini par réussir.
-Trois exécutions donnent les mêmes résultats pour A et B ; pour C et D, à un point de pourcentage et quelques dizaines de tentatives près.
+Cinq exécutions donnent exactement ce tableau, parce que tout le hasard vient de graines fixes, y compris le
+*jitter* (`rng.N`, une méthode de `*rand.Rand` depuis Go 1.27). Avec la fonction `rand.N`, dont la graine change à
+chaque lancement, C varie de quelques dizaines de tentatives.
 
 - **A, sans réessai** : la pointe remplit la file, qui met une quinzaine de secondes à se vider. Pendant ce
   temps, toutes les requêtes échouent, même celles arrivées après la pointe. Le système se rétablit à 30 s.
@@ -482,7 +1101,7 @@ Trois exécutions donnent les mêmes résultats pour A et B ; pour C et D, à un
 - **C, file bornée et abandon des requêtes expirées** : le serveur refuse le surplus immédiatement, et ne
   traite plus que des requêtes encore attendues (0 % de gaspillage). Pendant la pointe, 58 % des requêtes
   réussissent, et le système est sain dès la fenêtre suivante.
-- **D, plus un budget de réessais** : le même comportement, avec 8 278 tentatives au lieu de 11 224. Les
+- **D, plus un budget de réessais** : le même comportement, avec 8 277 tentatives au lieu de 11 140. Les
   réessais n'ajoutent plus qu'un pour cent de charge. Sur ce scénario, C suffit à éviter l'effondrement. Le
   budget protège le **serveur** quand les refus eux-mêmes coûtent (exercice du défi), et les autres
   clients de la même dépendance.
@@ -667,7 +1286,9 @@ $ taskset -c 2-7 ./load
 - **Sans contrôle d'admission**, au-delà de la capacité, les requêtes attendent une connexion à la base
   sans limite. À 800 req/s, le p99 passe à 499 ms ; à 1 000 req/s, un quart des requêtes dépassent leur délai
   d'une seconde, et le **débit utile baisse** quand la charge augmente (730, puis 567 req/s). Le palier ne
-  dure que 3 s : plus long, il s'effondrerait davantage, la file n'ayant pas le temps de se vider.
+  dure que 3 s : plus long, il s'effondrerait davantage, la file n'ayant pas le temps de se vider. C'est aussi
+  pourquoi les paliers à 800 et 900 req/s semblent réussir en entier : leur file se vide juste **après** le
+  palier, avant le délai d'une seconde. La latence, elle, montre déjà la saturation.
 - **Avec le contrôle d'admission**, le débit utile reste entre 688 et 697 req/s quelle que soit la charge, avec un p99
   autour de 20 ms. Le surplus reçoit un 503 en 5 ms. Les clients refusés peuvent réessayer ailleurs, ou plus
   tard ; ceux qui sont servis le sont bien.
@@ -699,6 +1320,54 @@ $ taskset -c 2-7 ./load
 7. **Calculer la capacité au lieu de la mesurer** : 800 req/s en théorie, 700 mesurées.
 8. **Ajouter des instances devant une base saturée.**
 
+L'erreur 4, comptée : pendant une panne de 30 s, des clients réessaient avec ou sans attente exponentielle. L'attente étale les tentatives (le pic par seconde baisse), mais leur **total** ne change pas.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"math/rand/v2"
+)
+
+// outage : 100 requêtes par seconde pendant 30 s, toutes en échec, 3 réessais chacune.
+func outage(wait func(rng *rand.Rand, try int) float64) (total, peak int) {
+	rng := rand.New(rand.NewPCG(1, 2))
+	perSecond := map[int]int{}
+	for i := range 3000 {
+		t := float64(i) / 100
+		for try := range 4 {
+			perSecond[int(t)]++
+			total++
+			t += wait(rng, try)
+		}
+	}
+	for _, n := range perSecond {
+		peak = max(peak, n)
+	}
+	return total, peak
+}
+
+func main() {
+	total, peak := outage(func(*rand.Rand, int) float64 { return 0 })
+	fmt.Println("sans attente         :", total, "tentatives, pic de", peak, "par seconde")
+	total, peak = outage(func(rng *rand.Rand, try int) float64 {
+		base := float64(int(1) << (3 * try)) // 1, 8, 64 s
+		return base/2 + rng.Float64()*base
+	})
+	fmt.Println("attente exponentielle :", total, "tentatives, pic de", peak, "par seconde")
+}
+```
+
+Sortie :
+
+```
+sans attente         : 12000 tentatives, pic de 400 par seconde
+attente exponentielle : 12000 tentatives, pic de 334 par seconde
+```
+
 ## Bonnes pratiques Go
 
 - Le contexte de la requête jusqu'au bout, et `ctx.Err()` vérifié avant chaque travail coûteux.
@@ -707,6 +1376,100 @@ $ taskset -c 2-7 ./load
 - Un budget de réessais par client, en plus du délai et de l'attente exponentielle avec *jitter*.
 - Des tests en temps virtuel (`synctest`) pour les scénarios de surcharge : déterministes et rapides.
 - Un test par paliers en boucle ouverte pour chaque service, refait à chaque changement important.
+
+Un refus « rapide » se vérifie par un test, pas par une intention : ici, un corps de requête qui compte ses lectures prouve que le refus a lieu avant toute lecture, et qu'il porte `Retry-After`.
+
+#### Programme complet
+
+```go
+// Fichier : shed.go
+// Package shed : refuser le surplus avant tout travail.
+package shed
+
+import "net/http"
+
+// Limit accepte n requêtes à la fois, et refuse les autres immédiatement.
+func Limit(n int, next http.Handler) http.Handler {
+	slots := make(chan struct{}, n)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }() // rendu même si next panique
+			next.ServeHTTP(w, r)
+		default:
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "surchargé", http.StatusServiceUnavailable)
+		}
+	})
+}
+```
+
+```go
+// Fichier : shed_test.go
+package shed
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+type spyBody struct{ reads int }
+
+func (b *spyBody) Read([]byte) (int, error) { b.reads++; return 0, io.EOF }
+
+func TestRefusalIsCheap(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	h := Limit(1, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		<-release
+	}))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil))
+	}()
+	<-entered // la seule place est prise, avec certitude
+
+	body, rec := &spyBody{}, httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/", body))
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+		t.Errorf("réponse %d, Retry-After %q", rec.Code, rec.Header().Get("Retry-After"))
+	}
+	if body.reads != 0 {
+		t.Errorf("corps lu %d fois avant le refus", body.reads)
+	}
+	close(release)
+	<-done
+}
+
+func TestPanicFreesSlot(t *testing.T) {
+	h := Limit(1, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("défaut") }))
+	for i := range 3 {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("requête %d refusée : la place n'a pas été rendue", i)
+				}
+			}()
+			h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
+		}()
+	}
+}
+```
+
+Sortie :
+
+```
+$ go test -race -v .
+=== RUN   TestRefusalIsCheap
+--- PASS: TestRefusalIsCheap (0.00s)
+=== RUN   TestPanicFreesSlot
+--- PASS: TestPanicFreesSlot (0.00s)
+PASS
+ok  	exemple	(cached)
+```
 
 ## Ce que je dois retenir
 

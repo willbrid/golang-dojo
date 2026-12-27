@@ -50,7 +50,8 @@ Mesuré dans l'exemple :
 Le nombre de fils ne suit pas le nombre de connexions : il reste lié à `GOMAXPROCS` (8 ici), plus quelques
 fils de service. Une connexion coûte environ **11 Kio**, client et serveur réunis puisque les deux sont dans le
 même processus :
-- environ 4 Kio de pile pour la goroutine serveur ;
+- environ 4 Kio de pile pour la goroutine serveur (2 Kio au départ, doublés par la profondeur de
+  `ReadString`) ;
 - un tampon `bufio` de 4 Kio ;
 - les structures de connexion des deux côtés.
 
@@ -66,6 +67,86 @@ Les appels système qui **ne** passent **pas** par le netpoller (lecture de fich
 appels bloquants, cgo) bloquent bien leur fil. Le *runtime* en crée alors un autre pour continuer à exécuter
 les goroutines. Un service qui lit beaucoup de fichiers sur un disque lent peut ainsi voir son nombre de fils
 grimper.
+
+La même observation en petit et sans réseau : 1 000 goroutines bloquées en lecture sur des connexions, avec seulement deux processeurs logiques. L'état `IO wait` est celui d'une goroutine garée par le *netpoller*. Le programme répond ensuite sur une connexion, ce qui n'en réveille qu'une.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+)
+
+func threads() int {
+	b, _ := os.ReadFile("/proc/self/status") // Linux
+	for l := range strings.Lines(string(b)) {
+		if v, ok := strings.CutPrefix(l, "Threads:"); ok {
+			n, _ := strconv.Atoi(strings.TrimSpace(v))
+			return n
+		}
+	}
+	return 0
+}
+
+func waiting() int { // combien de goroutines sont garées en attente d'E/S ?
+	buf := make([]byte, 4<<20)
+	return strings.Count(string(buf[:runtime.Stack(buf, true)]), "[IO wait")
+}
+
+func main() {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	awake := make(chan byte, 1000)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				var b [1]byte
+				if _, err := io.ReadFull(c, b[:]); err == nil { // semble bloquant ; le fil, lui, est rendu
+					awake <- b[0]
+				}
+			}()
+		}
+	}()
+	var conns []net.Conn
+	for range 1000 {
+		c, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			fmt.Println(err)
+			return
+		}
+		conns = append(conns, c)
+	}
+	time.Sleep(100 * time.Millisecond)
+	fmt.Println("goroutines en attente d'E/S :", waiting()) // 1 000 lectures, et Accept
+	fmt.Println("moins de 20 fils système    :", threads() < 20)
+	conns[500].Write([]byte("x"))
+	fmt.Printf("réveillée : %c ; encore en attente : %d\n", <-awake, waiting())
+}
+```
+
+Sortie :
+
+```
+goroutines en attente d'E/S : 1001
+moins de 20 fils système    : true
+réveillée : x ; encore en attente : 1000
+```
 
 ### Ne pas copier : `io.Copy` et `sendfile`
 
@@ -94,11 +175,80 @@ middleware qui enveloppe le `ResponseWriter` (N7 L3) doit pour cela exposer lui-
 déléguant au `ResponseWriter` d'origine. La méthode `Unwrap()` ne suffit **pas** : seul
 `http.ResponseController` la suit (vidage, prise de contrôle de la connexion, délais), `io.Copy` l'ignore.
 
+Quelle méthode `io.Copy` choisit-il ? Trois types qui notent ce qu'on leur appelle le montrent, y compris l'enveloppe qui cache tout. Le programme vérifie aussi que `*net.TCPConn` et `*os.File` portent bien les méthodes citées.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"strings"
+)
+
+type plain struct{ writes int }
+
+func (p *plain) Write(b []byte) (int, error) { p.writes++; return len(b), nil }
+
+type smart struct { // comme *net.TCPConn : sait recevoir directement d'une source
+	plain
+	readFrom int
+}
+
+func (s *smart) ReadFrom(r io.Reader) (int64, error) {
+	s.readFrom++
+	n, err := io.Copy(io.Discard, r) // un vrai ReadFrom appellerait sendfile ici
+	return n, err
+}
+
+// source cache WriteTo, que strings.Reader possède.
+func source(n int) io.Reader { return struct{ io.Reader }{strings.NewReader(strings.Repeat("x", n))} }
+
+func main() {
+	const n = 100 << 10
+	p := &plain{}
+	io.Copy(p, source(n))
+	fmt.Println("ni ReadFrom ni WriteTo :", p.writes, "Write (tampon de 32 Kio)")
+
+	s := &smart{}
+	io.Copy(s, source(n))
+	fmt.Println("ReadFrom présent       :", s.readFrom, "ReadFrom,", s.writes, "Write")
+
+	s = &smart{}
+	io.Copy(struct{ io.Writer }{s}, source(n))
+	fmt.Println("le même, enveloppé     :", s.readFrom, "ReadFrom,", s.writes, "Write")
+
+	p = &plain{}
+	io.Copy(p, strings.NewReader(strings.Repeat("x", n)))
+	fmt.Println("WriteTo sur la source  :", p.writes, "Write, sans tampon intermédiaire")
+
+	_, conn := any((*net.TCPConn)(nil)).(io.ReaderFrom)
+	_, file := any((*os.File)(nil)).(io.WriterTo)
+	fmt.Println("*net.TCPConn a ReadFrom :", conn, "; *os.File a WriteTo :", file)
+}
+```
+
+Sortie :
+
+```
+ni ReadFrom ni WriteTo : 4 Write (tampon de 32 Kio)
+ReadFrom présent       : 1 ReadFrom, 0 Write
+le même, enveloppé     : 0 ReadFrom, 4 Write
+WriteTo sur la source  : 1 Write, sans tampon intermédiaire
+*net.TCPConn a ReadFrom : true ; *os.File a WriteTo : true
+```
+
 ### Le budget d'allocation
 
 Un **budget d'allocation** est un nombre maximal d'allocations par requête sur le chemin chaud, vérifié par un
 test. Le test échoue si une modification fait dépasser le budget, même si elle ne change rien aux réponses.
-`testing.AllocsPerRun` mesure les allocations d'une fonction, en moyenne sur N exécutions.
+`testing.AllocsPerRun` mesure les allocations d'une fonction, en moyenne sur N exécutions. Ces tests se lancent
+**sans** `-race` : le détecteur de courses ajoute ses propres allocations (`Naive` passe de 3 à 4) et vide une
+partie des `sync.Pool`.
 
 L'exemple compare trois versions du même handler, qui renvoient la **même** réponse octet pour octet (un test
 le vérifie) :
@@ -115,6 +265,67 @@ lui. Le budget est maintenant fixé à la valeur mesurée, 3, et l'exercice E2 d
 
 Encoder à l'**écriture** plutôt qu'à la lecture est la meilleure optimisation des trois. Elle vaut pour une
 donnée beaucoup plus lue qu'écrite, et elle ne demande aucune astuce, seulement de déplacer le travail.
+
+Où se cachent les allocations d'une petite fonction, et le budget qui les compte. Chaque ligne change une seule chose. Le dernier cas montre la règle « encoder à l'écriture ».
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strconv"
+	"testing"
+)
+
+type Book struct {
+	ID    int64
+	Title string
+}
+
+var (
+	b    = Book{ID: 1234, Title: "Le Petit Prince"}
+	buf  = make([]byte, 0, 128)
+	done = append(strconv.AppendInt(nil, b.ID, 10), " Le Petit Prince"...) // encodé une fois
+	sink []byte
+)
+
+func main() {
+	for _, tc := range []struct {
+		name   string
+		f      func()
+		budget float64
+	}{
+		{"Sprintf puis []byte", func() { sink = []byte(fmt.Sprintf("%d %s", b.ID, b.Title)) }, 4},
+		{"Appendf, nouveau tampon", func() { sink = fmt.Appendf(nil, "%d %s", b.ID, b.Title) }, 3},
+		{"AppendInt, tampon réutilisé", func() {
+			buf = strconv.AppendInt(buf[:0], b.ID, 10)
+			buf = append(append(buf, ' '), b.Title...)
+			sink = buf
+		}, 0},
+		{"déjà encodé", func() { sink = done }, 0},
+		{"régression", func() { sink = []byte(string(done)) }, 0}, // une ligne anodine, un budget dépassé
+	} {
+		got := testing.AllocsPerRun(1000, tc.f)
+		verdict := "ok"
+		if got > tc.budget {
+			verdict = "BUDGET DÉPASSÉ"
+		}
+		fmt.Printf("%-29s %v allocation(s), budget %v : %s\n", tc.name, got, tc.budget, verdict)
+	}
+}
+```
+
+Sortie :
+
+```
+Sprintf puis []byte           4 allocation(s), budget 4 : ok
+Appendf, nouveau tampon       3 allocation(s), budget 3 : ok
+AppendInt, tampon réutilisé   0 allocation(s), budget 0 : ok
+déjà encodé                   0 allocation(s), budget 0 : ok
+régression                    1 allocation(s), budget 0 : BUDGET DÉPASSÉ
+```
 
 ### Le handler n'est pas tout le serveur
 
@@ -138,6 +349,40 @@ Si `net/http` lui-même devient le poste principal du profil, les leviers sont a
 - HTTP/2, qui multiplexe les requêtes ;
 - dans des cas extrêmes, un protocole binaire sur TCP brut (N7 L10).
 
+La loi d'Amdahl appliquée aux nombres de la section. La seconde partie calcule ce que rapporterait, en temps, un handler rendu gratuit, selon la part qu'il représente.
+
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+// gain : le facteur obtenu sur le tout quand une part est accélérée d'un facteur k.
+func gain(part, k float64) float64 { return 1 / (1 - part + part/k) }
+
+func main() {
+	const naive, fast = 22.4, 19.3 // allocations du serveur par requête, mesurées dans l'exemple
+	fmt.Printf("handler à 0 allocation : %.0f %% des allocations du serveur en moins\n", 100*(naive-fast)/naive)
+
+	fmt.Println("part du handler   10 fois plus rapide   gratuit")
+	for _, part := range []float64{.01, .10, .50, .90} {
+		fmt.Printf("%12.0f %%   %17.2fx   %6.2fx\n", part*100, gain(part, 10), gain(part, 1e12))
+	}
+}
+```
+
+Sortie :
+
+```
+handler à 0 allocation : 14 % des allocations du serveur en moins
+part du handler   10 fois plus rapide   gratuit
+           1 %                1.01x     1.01x
+          10 %                1.10x     1.11x
+          50 %                1.82x     2.00x
+          90 %                5.26x    10.00x
+```
+
 ### Le reste de la liste
 
 - **Pas de goroutine ni de minuterie par requête** sans nécessité. `time.AfterFunc` par requête crée une
@@ -149,6 +394,67 @@ Si `net/http` lui-même devient le poste principal du profil, les leviers sont a
   latence d'un serveur saturé explose (N11 L7).
 - **Les délais du serveur** (N7 L9) : une connexion lente ne doit pas garder une goroutine et un tampon
   indéfiniment.
+
+Deux points de la liste mesurés : ce qu'une minuterie par requête alloue, et l'effet d'une concurrence bornée. Quand tout le monde entre, chaque requête est ralentie par les autres ; quand on borne, les requêtes de trop sont refusées tout de suite.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func main() {
+	ctx := context.Background()
+	fmt.Println("WithTimeout + cancel :", testing.AllocsPerRun(1000, func() {
+		_, cancel := context.WithTimeout(ctx, time.Minute)
+		cancel() // libère la minuterie tout de suite, au lieu d'attendre une minute
+	}) > 0)
+
+	slots := make(chan struct{}, runtime.GOMAXPROCS(0))
+	var inside, peak, served, refused atomic.Int64
+	handle := func() {
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+		default:
+			refused.Add(1) // 503 et Retry-After, dans un vrai serveur
+			return
+		}
+		n := inside.Add(1)
+		for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
+		}
+		time.Sleep(20 * time.Millisecond)
+		inside.Add(-1)
+		served.Add(1)
+	}
+	var wg sync.WaitGroup
+	for range 500 {
+		wg.Go(handle)
+	}
+	wg.Wait()
+	fmt.Println("au plus GOMAXPROCS en cours :", peak.Load() <= int64(runtime.GOMAXPROCS(0)))
+	fmt.Println("servies + refusées          :", served.Load()+refused.Load())
+	fmt.Println("certaines refusées          :", refused.Load() > 0)
+}
+```
+
+Sortie :
+
+```
+WithTimeout + cancel : true
+au plus GOMAXPROCS en cours : true
+servies + refusées          : 500
+certaines refusées          : true
+```
 
 ## Exemple
 
@@ -650,6 +956,50 @@ pleine, et le netpoller a garé la goroutine jusqu'à ce qu'elle se vide.)
 7. **Des appels bloquants hors du netpoller** (fichiers sur un disque lent, cgo) dans chaque requête, et un
    nombre de fils qui grimpe.
 
+L'erreur 6 : attribuer au handler les allocations du banc de mesure. Le même handler, vide, mesuré avec trois `ResponseWriter`.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+type discard struct{ h http.Header }
+
+func (d discard) Header() http.Header         { return d.h }
+func (d discard) Write(p []byte) (int, error) { return len(p), nil }
+func (d discard) WriteHeader(int)             {}
+
+var body = []byte("ok\n")
+
+func handler(w http.ResponseWriter, r *http.Request) { w.Write(body) } // 0 allocation
+
+func main() {
+	r := httptest.NewRequest("GET", "/", nil)
+	show := func(name string, f func()) {
+		fmt.Printf("%-34s %v allocation(s)\n", name, testing.AllocsPerRun(1000, f))
+	}
+	show("NewRecorder à chaque tour", func() { handler(httptest.NewRecorder(), r) })
+	show("NewRecorder et NewRequest", func() { handler(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil)) })
+	var w http.ResponseWriter = discard{http.Header{}}
+	show("ResponseWriter minimal", func() { handler(w, r) }) // le handler seul
+}
+```
+
+Sortie :
+
+```
+NewRecorder à chaque tour          8 allocation(s)
+NewRecorder et NewRequest          17 allocation(s)
+ResponseWriter minimal             0 allocation(s)
+```
+
 ## Bonnes pratiques Go
 
 - Goroutine par connexion, lectures bloquantes, délais du serveur : le modèle par défaut.
@@ -659,6 +1009,95 @@ pleine, et le netpoller a garé la goroutine jusqu'à ce qu'elle se vide.)
 - Déplacer le travail vers l'écriture (pré-encodage, pré-calcul) quand les données sont beaucoup plus lues
   qu'écrites.
 - Mesurer les allocations **du serveur entier** avant d'optimiser le handler.
+
+Le serveur de base, avec les pratiques de la leçon : une goroutine par connexion, un tampon de taille bornée, un délai renouvelé à chaque lecture, et une fermeture dans tous les cas. Un client muet est déconnecté.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"time"
+)
+
+const idle = 50 * time.Millisecond // très court, pour la démonstration
+
+func serve(c net.Conn) (reason string) {
+	defer c.Close()
+	r := bufio.NewReaderSize(c, 1024) // aussi la longueur maximale d'une ligne
+	for {
+		c.SetReadDeadline(time.Now().Add(idle)) // à renouveler avant CHAQUE lecture
+		line, err := r.ReadSlice('\n')
+		switch {
+		case errors.Is(err, os.ErrDeadlineExceeded):
+			return "inactif"
+		case errors.Is(err, bufio.ErrBufferFull):
+			return "ligne trop longue"
+		case err != nil:
+			return err.Error()
+		}
+		if _, err := c.Write(line); err != nil {
+			return err.Error()
+		}
+	}
+}
+
+func main() {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	reasons := make(chan string)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() { reasons <- serve(c) }()
+		}
+	}()
+	for _, tc := range []struct {
+		name string
+		talk func(net.Conn)
+	}{
+		{"poli", func(c net.Conn) {
+			io.WriteString(c, "bonjour\n")
+			line, _ := bufio.NewReader(c).ReadString('\n')
+			fmt.Print("écho : ", line)
+			c.Close()
+		}},
+		{"muet", func(c net.Conn) {}},
+		{"bavard", func(c net.Conn) { c.Write(make([]byte, 2000)) }},
+	} {
+		c, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			fmt.Println(err)
+			return
+		}
+		tc.talk(c)
+		fmt.Printf("%-7s fin : %s\n", tc.name, <-reasons)
+		c.Close()
+	}
+}
+```
+
+Sortie :
+
+```
+écho : bonjour
+poli    fin : EOF
+muet    fin : inactif
+bavard  fin : ligne trop longue
+```
 
 ## Ce que je dois retenir
 
