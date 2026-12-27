@@ -34,6 +34,51 @@ Dans le second cas, il n'y a que trois issues possibles :
 Une file non bornée choisit une quatrième voie, implicite : **tout accepter et laisser exploser**
 la latence puis la mémoire.
 
+Une simulation par tours, sans goroutine : à chaque tour, λ tâches arrivent et μ au plus sont traitées.
+
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+// queue rend la longueur de la file après n tours, et son maximum.
+func queue(n int, arrive func(turn int) int, mu int) (length, highest int) {
+	for t := range n {
+		length += arrive(t)
+		length -= min(length, mu)
+		highest = max(highest, length)
+	}
+	return length, highest
+}
+
+func main() {
+	const mu = 10
+	steady := func(l int) func(int) int { return func(int) int { return l } }
+	burst := func(t int) int { // une rafale de 60 tous les 10 tours, moyenne 6 < 10
+		if t%10 == 0 {
+			return 60
+		}
+		return 0
+	}
+	for _, n := range []int{100, 1000, 10_000} {
+		a, _ := queue(n, steady(8), mu)
+		b, bmax := queue(n, burst, mu)
+		c, _ := queue(n, steady(12), mu)
+		fmt.Printf("%6d tours : λ=8 → %d | rafales → %d (max %d) | λ=12 → %d\n", n, a, b, bmax, c)
+	}
+}
+```
+
+Sortie :
+
+```
+   100 tours : λ=8 → 0 | rafales → 0 (max 50) | λ=12 → 200
+  1000 tours : λ=8 → 0 | rafales → 0 (max 50) | λ=12 → 2000
+ 10000 tours : λ=8 → 0 | rafales → 0 (max 50) | λ=12 → 20000
+```
+
 ### Pourquoi la latence explose
 
 Une tâche qui arrive derrière N autres attend N × (temps de traitement) / (nombre de workers). Avec
@@ -45,6 +90,49 @@ persiste après la fin du pic, le temps de vider la file.
 Une file **courte** garde une latence bornée pour le travail accepté, et rend la surcharge
 **visible** immédiatement (par des refus) au lieu de la cacher dans une latence qui monte
 lentement.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+// wait : attente d'une tâche qui trouve ahead tâches devant elle.
+func wait(ahead, workers int, service time.Duration) time.Duration {
+	return time.Duration(ahead/workers) * service
+}
+
+func main() {
+	const service, patience = 3 * time.Millisecond, 500 * time.Millisecond
+	for _, ahead := range []int{4, 100, 1000} {
+		w := wait(ahead, 2, service)
+		fmt.Printf("%4d devant : attente %-7v client encore là : %t\n", ahead, w, w <= patience)
+	}
+
+	// Vider une file de 1000 après la fin du pic : combien de tâches servies à temps ?
+	useful := 0
+	for i := range 1000 {
+		if wait(i, 2, service)+service <= patience {
+			useful++
+		}
+	}
+	fmt.Printf("file de 1000 vidée en %v, dont %d réponses utiles et %d pour des clients partis\n",
+		wait(1000, 2, service), useful, 1000-useful)
+}
+```
+
+Sortie :
+
+```
+   4 devant : attente 6ms     client encore là : true
+ 100 devant : attente 150ms   client encore là : true
+1000 devant : attente 1.5s    client encore là : false
+file de 1000 vidée en 1.5s, dont 332 réponses utiles et 668 pour des clients partis
+```
 
 ### Les trois politiques d'admission
 
@@ -61,6 +149,75 @@ Le rejet doit être **explicite et typé** (`ErrOverloaded`) : l'appelant le rec
 et en HTTP il devient un statut `503 Service Unavailable` ou `429 Too Many Requests` avec un en-tête
 `Retry-After` (niveau 7).
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+)
+
+var ErrOverloaded = errors.New("service surchargé")
+
+type Queue chan int
+
+func (q Queue) Block(v int) { q <- v }
+
+func (q Queue) Wait(ctx context.Context, v int) error {
+	select {
+	case q <- v:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("%w : %w", ErrOverloaded, ctx.Err())
+	}
+}
+
+func (q Queue) Reject(v int) error {
+	select {
+	case q <- v:
+		return nil
+	default:
+		return ErrOverloaded
+	}
+}
+
+func main() {
+	q := make(Queue, 2)
+	fmt.Println(q.Reject(1), q.Reject(2), "|", q.Reject(3)) // deux places, puis refus immédiat
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+	defer cancel()
+	err := q.Wait(ctx, 3) // personne ne consomme : l'attente expire
+	fmt.Println(err, "|", errors.Is(err, ErrOverloaded), errors.Is(err, context.DeadlineExceeded))
+
+	// Un consommateur démarre : les deux formes qui attendent aboutissent.
+	go func() {
+		for range q {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	start := time.Now()
+	for v := range 5 {
+		q.Block(v)
+	}
+	fmt.Println("le producteur a été ralenti :", time.Since(start) >= 20*time.Millisecond)
+	fmt.Println(q.Wait(context.Background(), 9))
+}
+```
+
+Sortie :
+
+```
+<nil> <nil> | service surchargé
+service surchargé : context deadline exceeded | true true
+le producteur a été ralenti : true
+<nil>
+```
+
 ### Dimensionner la file
 
 La taille de la file n'est pas un réglage de débit, c'est un réglage de **latence maximale** :
@@ -73,6 +230,52 @@ On part donc de la latence acceptable (le délai des clients), on en déduit la 
 (leçon 7) formalisera la relation avec la **loi de Little** : nombre moyen d'éléments dans le système
 = débit × temps moyen passé dans le système.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+// maxLatency : la formule de la section, en temps continu.
+func maxLatency(size, workers int, service time.Duration) time.Duration {
+	return time.Duration(size)*service/time.Duration(workers) + service
+}
+
+// sizeFor : la même formule, résolue pour la taille.
+func sizeFor(latency time.Duration, workers int, service time.Duration) int {
+	return max(0, int((latency-service)*time.Duration(workers)/service))
+}
+
+func main() {
+	const service = 20 * time.Millisecond
+	for _, workers := range []int{4, 16} {
+		for _, target := range []time.Duration{100 * time.Millisecond, time.Second} {
+			n := sizeFor(target, workers, service)
+			fmt.Printf("%2d workers, latence visée %-5v → file de %3d (vérification : %v)\n",
+				workers, target, n, maxLatency(n, workers, service))
+		}
+	}
+
+	// Loi de Little : nombre moyen dans le système = débit × temps moyen passé.
+	const perSecond = 200
+	fmt.Println("à", perSecond, "tâches/s et 50 ms chacune :", perSecond*50/1000, "tâches présentes en moyenne")
+}
+```
+
+Sortie :
+
+```
+ 4 workers, latence visée 100ms → file de  16 (vérification : 100ms)
+ 4 workers, latence visée 1s    → file de 196 (vérification : 1s)
+16 workers, latence visée 100ms → file de  64 (vérification : 100ms)
+16 workers, latence visée 1s    → file de 784 (vérification : 1s)
+à 200 tâches/s et 50 ms chacune : 10 tâches présentes en moyenne
+```
+
 ### Le délestage, plus finement
 
 Rejeter « ce qui arrive quand c'est plein » est la politique la plus simple. D'autres existent :
@@ -83,6 +286,70 @@ Rejeter « ce qui arrive quand c'est plein » est la politique la plus simple. D
 - limiter la **concurrence** plutôt que la file (sémaphore, `errgroup.SetLimit`) ;
 - limiter le **débit** par client (le limiteur à jetons de la leçon 4) pour qu'un client bruyant
   n'affame pas les autres.
+
+Limiter le nombre de tâches **par client** : un client bruyant est refusé sans gêner les autres. (Les priorités et les clients partis font l'objet des exercices.)
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+)
+
+var ErrQuota = errors.New("trop de tâches en cours pour ce client")
+
+// PerClient borne le nombre de tâches simultanées de chaque client.
+type PerClient struct {
+	limit  int
+	mu     sync.Mutex
+	active map[string]int // protégé par mu
+}
+
+func (p *PerClient) Acquire(client string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.active[client] >= p.limit {
+		return ErrQuota
+	}
+	p.active[client]++
+	return nil
+}
+
+func (p *PerClient) Release(client string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.active[client]--; p.active[client] == 0 {
+		delete(p.active, client) // sans cela, la map grandirait avec chaque client vu
+	}
+}
+
+func main() {
+	p := &PerClient{limit: 2, active: map[string]int{}}
+	refused := map[string]int{}
+	for _, c := range []string{"bruyant", "bruyant", "bruyant", "bruyant", "discret", "bruyant"} {
+		if err := p.Acquire(c); errors.Is(err, ErrQuota) {
+			refused[c]++
+		}
+	}
+	fmt.Println("refus :", refused)
+	p.Release("bruyant")
+	fmt.Println("une place rendue :", p.Acquire("bruyant"))
+	p.Release("discret")
+	fmt.Println("clients suivis :", len(p.active))
+}
+```
+
+Sortie :
+
+```
+refus : map[bruyant:3]
+une place rendue : <nil>
+clients suivis : 1
+```
 
 ## Exemple
 
@@ -254,6 +521,50 @@ instant virtuel qu'une soumission arrive, l'ordre des deux événements n'est pa
 7. **Relancer immédiatement après un refus**, côté client : on aggrave la surcharge (*retry storm*,
    niveau 10).
 
+Erreur 6 : la moyenne cache la surcharge, les percentiles la montrent.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"slices"
+	"time"
+)
+
+func percentile(sorted []time.Duration, p int) time.Duration {
+	return sorted[(len(sorted)-1)*p/100]
+}
+
+func main() {
+	// 970 requêtes à 5 ms ; 30, prises dans un engorgement, à 900 ms.
+	lat := slices.Concat(
+		slices.Repeat([]time.Duration{5 * time.Millisecond}, 970),
+		slices.Repeat([]time.Duration{900 * time.Millisecond}, 30),
+	)
+	var sum time.Duration
+	for _, d := range lat {
+		sum += d
+	}
+	slices.Sort(lat)
+	fmt.Println("moyenne :", sum/time.Duration(len(lat)))
+	for _, p := range []int{50, 95, 99} {
+		fmt.Printf("p%d     : %v\n", p, percentile(lat, p))
+	}
+}
+```
+
+Sortie :
+
+```
+moyenne : 31.85ms
+p50     : 5ms
+p95     : 5ms
+p99     : 900ms
+```
+
 ## Bonnes pratiques Go
 
 - Toute file est **bornée** ; toute admission a une politique explicite (bloquer, attendre borné, rejeter).
@@ -262,6 +573,100 @@ instant virtuel qu'une soumission arrive, l'ordre des deux événements n'est pa
 - Vérifier `ctx.Err()` avant de commencer une tâche qui a attendu.
 - Exposer la longueur de la file et le nombre de refus comme métriques (niveau 12).
 - Tester le comportement sous surcharge, avec `synctest` pour simuler des heures en millisecondes.
+
+Une heure de surcharge simulée en temps virtuel, avec les métriques à exposer.
+
+#### Programme complet
+
+```go
+// Fichier : intake.go
+package intake
+
+import (
+	"errors"
+	"sync"
+	"sync/atomic"
+)
+
+var ErrOverloaded = errors.New("service surchargé")
+
+// Intake est une file bornée qui publie ses métriques.
+type Intake struct {
+	tasks    chan func()
+	rejected atomic.Int64
+	wg       sync.WaitGroup
+}
+
+func New(workers, size int) *Intake {
+	in := &Intake{tasks: make(chan func(), size)}
+	for range workers {
+		in.wg.Go(func() {
+			for work := range in.tasks {
+				work()
+			}
+		})
+	}
+	return in
+}
+
+func (in *Intake) Submit(work func()) error {
+	select {
+	case in.tasks <- work:
+		return nil
+	default:
+		in.rejected.Add(1)
+		return ErrOverloaded
+	}
+}
+
+func (in *Intake) Depth() int      { return len(in.tasks) } // photo instantanée, pour une métrique
+func (in *Intake) Rejected() int64 { return in.rejected.Load() }
+
+// Close : plus aucun Submit après cet appel.
+func (in *Intake) Close() { close(in.tasks); in.wg.Wait() }
+```
+
+```go
+// Fichier : intake_test.go
+package intake
+
+import (
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+func TestOneHourOverload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		in := New(1, 5) // 1 tâche par seconde
+		start, deepest, accepted := time.Now(), 0, 0
+		for time.Since(start) < time.Hour { // 2 arrivées par seconde
+			if in.Submit(func() { time.Sleep(time.Second) }) == nil {
+				accepted++
+			}
+			deepest = max(deepest, in.Depth())
+			time.Sleep(500 * time.Millisecond)
+		}
+		in.Close()
+		if deepest > 5 {
+			t.Errorf("file de %d, borne 5", deepest)
+		}
+		if ratio := float64(in.Rejected()) / float64(accepted); ratio < 0.95 || ratio > 1.05 {
+			t.Errorf("refus/acceptées = %.2f, attendu environ 1", ratio)
+		}
+	})
+}
+```
+
+Sortie :
+
+```
+$ go test -v .
+=== RUN   TestOneHourOverload
+--- PASS: TestOneHourOverload (0.01s)
+PASS
+ok  	exemple	(cached)
+```
 
 ## Ce que je dois retenir
 

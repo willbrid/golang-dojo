@@ -49,6 +49,80 @@ Les trois règles du pipeline :
 Un échange sur un channel n'est pas gratuit : de l'ordre de la centaine de nanosecondes. Un pipeline n'est utile que si
 chaque étage a un travail **conséquent** par élément — sinon, envoyer des **lots**.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"runtime"
+	"strings"
+	"time"
+)
+
+// source émet 0, 1, 2… jusqu'à l'annulation : un flux sans fin.
+func source(ctx context.Context) <-chan int {
+	out := make(chan int)
+	go func() {
+		defer close(out)
+		for n := 0; ; n++ {
+			select {
+			case out <- n:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out
+}
+
+// stage est l'étage générique : il ferme sa sortie, suit son entrée et écoute ctx.
+func stage[A, B any](ctx context.Context, in <-chan A, f func(A) B) <-chan B {
+	out := make(chan B)
+	go func() {
+		defer close(out)
+		for a := range in {
+			select {
+			case out <- f(a):
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out
+}
+
+func main() {
+	ctx, cancel := context.WithCancel(context.Background())
+	squares := stage(ctx, source(ctx), func(n int) int { return n * n })
+	bars := stage(ctx, squares, func(n int) string { return strings.Repeat("#", n) })
+
+	for s := range bars {
+		if len(s) > 10 {
+			break // le consommateur s'arrête alors que la source est infinie
+		}
+		fmt.Printf("%q\n", s)
+	}
+	fmt.Println("goroutines avant cancel :", runtime.NumGoroutine())
+	cancel() // l'annulation atteint tous les étages
+	time.Sleep(20 * time.Millisecond)
+	fmt.Println("goroutines après cancel :", runtime.NumGoroutine())
+}
+```
+
+Sortie :
+
+```
+""
+"#"
+"####"
+"#########"
+goroutines avant cancel : 4
+goroutines après cancel : 1
+```
+
 ### Le worker pool (fan-out / fan-in)
 
 Pour paralléliser un étage coûteux : N goroutines lisent **le même** channel d'entrée (*fan-out* :
@@ -77,11 +151,136 @@ Combien de workers ? Pour du **calcul**, de l'ordre de `GOMAXPROCS` (leçon 1). 
 (réseau, disque), davantage, limité par la ressource en aval (une base qui accepte 20 connexions →
 au plus 20 workers). On **mesure**.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"sync"
+	"time"
+)
+
+type answer struct{ index, value int }
+
+// pool applique f aux entrées avec un nombre fixe de workers.
+func pool(in []int, workers int, f func(int) int) (values []int, arrival []int) {
+	jobs := make(chan answer)
+	out := make(chan answer)
+	var wg sync.WaitGroup
+	for range workers { // fan-out : tous lisent jobs
+		wg.Go(func() {
+			for j := range jobs {
+				out <- answer{j.index, f(j.value)}
+			}
+		})
+	}
+	go func() { // alimente les workers, puis annonce la fin
+		defer close(jobs)
+		for i, v := range in {
+			jobs <- answer{i, v}
+		}
+	}()
+	go func() { wg.Wait(); close(out) }() // fan-in : une seule fermeture, après tous les envois
+
+	values = make([]int, len(in))
+	for a := range out {
+		arrival = append(arrival, a.index)
+		values[a.index] = a.value // l'indice rétablit l'ordre
+	}
+	return values, arrival
+}
+
+func main() {
+	in := []int{40, 5, 20, 1} // durées en millisecondes
+	f := func(ms int) int { time.Sleep(time.Duration(ms) * time.Millisecond); return ms * 10 }
+
+	values, arrival := pool(in, 4, f)
+	fmt.Println("4 workers, arrivée :", arrival)
+	fmt.Println("rangés             :", values)
+	_, arrival = pool(in, 1, f)
+	fmt.Println("1 worker,  arrivée :", arrival) // un seul worker : ordre d'entrée
+}
+```
+
+Sortie :
+
+```
+4 workers, arrivée : [3 1 2 0]
+rangés             : [400 50 200 10]
+1 worker,  arrivée : [0 1 2 3]
+```
+
 ### Le sémaphore
 
 Variante plus simple quand on lance déjà une goroutine par tâche mais qu'on veut en limiter le
 nombre **actif** : un channel bufferisé de capacité N (leçon 5, exercice intermédiaire). Ou
 `errgroup.SetLimit`, ci-dessous.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Semaphore : N jetons. Acquire attend une place, ou l'annulation.
+type Semaphore chan struct{}
+
+func (s Semaphore) Acquire(ctx context.Context) error {
+	select {
+	case s <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s Semaphore) Release() { <-s }
+
+func main() {
+	sem := make(Semaphore, 3)
+	var active atomic.Int32
+	var over atomic.Bool
+	var wg sync.WaitGroup
+	for range 30 { // 30 goroutines existent, 3 travaillent
+		wg.Go(func() {
+			if sem.Acquire(context.Background()) != nil {
+				return
+			}
+			defer sem.Release()
+			if active.Add(1) > 3 {
+				over.Store(true)
+			}
+			time.Sleep(time.Millisecond)
+			active.Add(-1)
+		})
+	}
+	wg.Wait()
+	fmt.Println("plus de 3 actives :", over.Load())
+
+	for range 3 {
+		sem.Acquire(context.Background())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+	defer cancel()
+	fmt.Println("plein :", sem.Acquire(ctx))
+}
+```
+
+Sortie :
+
+```
+plus de 3 actives : false
+plein : context deadline exceeded
+```
 
 ### `errgroup` : le patron industriel
 
@@ -115,6 +314,90 @@ Deux précisions :
 
 Ajouter la dépendance : `go get golang.org/x/sync`.
 
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple
+
+go 1.27
+
+require golang.org/x/sync v0.22.0
+```
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+)
+
+var errDown = errors.New("serveur B en panne")
+
+func call(ctx context.Context, d time.Duration, err error) error {
+	select {
+	case <-time.After(d):
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func main() {
+	// Première erreur rendue ; les autres tâches sont annulées, et attendues.
+	g, ctx := errgroup.WithContext(context.Background())
+	ends := make([]error, 3)
+	start := time.Now()
+	for i, t := range []struct {
+		d   time.Duration
+		err error
+	}{{time.Hour, nil}, {10 * time.Millisecond, errDown}, {time.Hour, nil}} {
+		g.Go(func() error {
+			ends[i] = call(ctx, t.d, t.err)
+			return ends[i]
+		})
+	}
+	fmt.Println("Wait :", g.Wait(), "| en moins d'une seconde :", time.Since(start) < time.Second)
+	fmt.Println("fins :", ends)
+	fmt.Println("cause du contexte :", context.Cause(ctx))
+
+	// TryGo : lance seulement s'il reste une place.
+	var h errgroup.Group // zéro-valeur : pas de contexte, pas d'annulation
+	h.SetLimit(2)
+	release := make(chan struct{})
+	for i := range 3 {
+		ok := h.TryGo(func() error { <-release; return nil })
+		fmt.Println("TryGo", i, ok)
+	}
+	close(release)
+	fmt.Println(h.Wait())
+
+	// Après un Wait sans erreur, le contexte est annulé aussi : ne pas le réutiliser.
+	g2, ctx2 := errgroup.WithContext(context.Background())
+	g2.Go(func() error { return nil })
+	fmt.Println(g2.Wait(), "|", ctx2.Err())
+}
+```
+
+Sortie :
+
+```
+Wait : serveur B en panne | en moins d'une seconde : true
+fins : [context canceled serveur B en panne context canceled]
+cause du contexte : serveur B en panne
+TryGo 0 true
+TryGo 1 true
+TryGo 2 false
+<nil>
+<nil> | context canceled
+```
+
 ### Choisir
 
 | Besoin | Patron |
@@ -128,6 +411,73 @@ Ajouter la dépendance : `go get golang.org/x/sync`.
 
 Le dernier cas est le plus fréquent. La concurrence a un coût de lecture, de test et de débogage :
 elle se justifie par un gain mesuré ou par une structure naturellement concurrente (serveur).
+
+Le dernier cas du tableau, mesuré : le même travail minuscule, en boucle puis avec un worker pool.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"sync"
+	"time"
+)
+
+func loop(xs []int) (sum int) {
+	for _, x := range xs {
+		sum += x * x
+	}
+	return sum
+}
+
+func pooled(xs []int, workers int) (sum int) {
+	in, out := make(chan int), make(chan int)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for x := range in {
+				out <- x * x
+			}
+		})
+	}
+	go func() {
+		for _, x := range xs {
+			in <- x
+		}
+		close(in)
+		wg.Wait()
+		close(out)
+	}()
+	for v := range out {
+		sum += v
+	}
+	return sum
+}
+
+func main() {
+	xs := make([]int, 200_000)
+	for i := range xs {
+		xs[i] = i
+	}
+	start := time.Now()
+	a := loop(xs)
+	dLoop := time.Since(start)
+	start = time.Now()
+	b := pooled(xs, 4)
+	dPool := time.Since(start)
+	fmt.Println("même somme :", a == b)
+	fmt.Println("la boucle est au moins 50 fois plus rapide :", dPool > 50*dLoop)
+}
+```
+
+Sortie :
+
+```
+même somme : true
+la boucle est au moins 50 fois plus rapide : true
+```
 
 ## Exemple
 
@@ -297,6 +647,56 @@ erreur : texte 1 : texte vide | vide ? true
 7. **Croire que `errgroup` rend toutes les erreurs.**
 8. **Un pipeline pour du travail minuscule** : plus lent que la boucle.
 
+Erreurs 2 et 3.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"os"
+	"sync"
+	"time"
+)
+
+func main() {
+	out := make(chan int)
+	var wg sync.WaitGroup
+	for i := range 3 {
+		wg.Go(func() {
+			time.Sleep(time.Duration(i) * 10 * time.Millisecond)
+			out <- i
+			if os.Args[1] == "worker" {
+				close(out) // ✗ les autres workers vont encore envoyer
+			}
+		})
+	}
+	if os.Args[1] == "worker" {
+		for range out {
+		}
+		time.Sleep(100 * time.Millisecond)
+		return
+	}
+	for v := range out { // ✗ personne ne ferme out
+		_ = v
+	}
+	fmt.Println("jamais atteint")
+}
+```
+
+Sortie :
+
+```
+$ go build -o prog .
+$ ./prog oubli 2>&1 | grep -E '^fatal|^goroutine 1 '
+fatal error: all goroutines are asleep - deadlock!
+goroutine 1 [chan receive]:
+$ ./prog worker 2>&1 | grep '^panic:'
+panic: send on closed channel [recovered, repanicked]
+```
+
 ## Bonnes pratiques Go
 
 - Étage de pipeline : `defer close(out)`, `range in`, `select` avec `ctx.Done()`, rend `<-chan`.
@@ -304,6 +704,80 @@ erreur : texte 1 : texte vide | vide ? true
 - `errgroup.WithContext` + `SetLimit` comme choix par défaut pour « N tâches, arrêt à la première erreur ».
 - Toute fonction lancée dans un groupe reçoit et respecte le `ctx` du groupe.
 - Commencer séquentiel ; paralléliser sur mesure.
+
+Une fonction de façade : l'appelant ne voit ni channel ni goroutine.
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple
+
+go 1.27
+
+require golang.org/x/sync v0.22.0
+```
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"golang.org/x/sync/errgroup"
+)
+
+// ForEach applique f à chaque élément, au plus limit à la fois ; résultats dans l'ordre,
+// arrêt à la première erreur.
+func ForEach[T, R any](ctx context.Context, in []T, limit int, f func(context.Context, T) (R, error)) ([]R, error) {
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(limit)
+	out := make([]R, len(in))
+	for i, v := range in {
+		g.Go(func() error {
+			if err := ctx.Err(); err != nil {
+				return err // déjà annulé : ne pas commencer
+			}
+			r, err := f(ctx, v)
+			if err != nil {
+				return fmt.Errorf("élément %d : %w", i, err)
+			}
+			out[i] = r
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func main() {
+	inv := func(_ context.Context, n int) (int, error) {
+		if n == 0 {
+			return 0, errors.New("division par zéro")
+		}
+		return 1000 / n, nil
+	}
+	fmt.Println(ForEach(context.Background(), []int{1, 2, 4, 5}, 2, inv))
+	fmt.Println(ForEach(context.Background(), []int{1, 0, 4}, 2, inv))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	fmt.Println(ForEach(ctx, []int{1, 2}, 2, inv))
+}
+```
+
+Sortie :
+
+```
+[1000 500 250 200] <nil>
+[] élément 1 : division par zéro
+[] context canceled
+```
 
 ## Ce que je dois retenir
 

@@ -52,6 +52,57 @@ erreurs de logique (« vérifier puis agir », leçon 6).
 **Remède** : une seule goroutine propriétaire, ou une synchronisation explicite. Jamais « ça a l'air
 de marcher ».
 
+Le même programme sans puis avec `-race`, puis corrigé.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"os"
+	"sync"
+)
+
+func main() {
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	safe := len(os.Args) > 1
+	count := 0
+	for range 2 {
+		wg.Go(func() {
+			for range 1000 {
+				if safe {
+					mu.Lock()
+					count++
+					mu.Unlock()
+				} else {
+					count++ // lire, ajouter, écrire : rien n'ordonne les deux goroutines
+				}
+			}
+		})
+	}
+	wg.Wait()
+	fmt.Println("au plus 2000 :", count <= 2000, "| exact avec verrou :", !safe || count == 2000)
+}
+```
+
+Sortie :
+
+```
+$ go build -o prog . && ./prog
+au plus 2000 : true | exact avec verrou : true
+$ go run -race . 2>&1 | grep -E '^WARNING|^(Previous )?[Ww]rite|^Read|main.go|^exit' | sed -E 's/0x[0-9a-f]+/0x…/g; s/[^ ]*main.go/main.go/; s/goroutine [0-9]+/goroutine N/' | head -12
+WARNING: DATA RACE
+Read at 0x… by goroutine N:
+      main.go:22 +0x…
+Previous write at 0x… by goroutine N:
+      main.go:22 +0x…
+$ go run -race . juste
+au plus 2000 : true | exact avec verrou : true
+```
+
 ### 2. L'interblocage (*deadlock*)
 
 **Définition** : un cycle de goroutines qui s'attendent mutuellement — A tient le verrou 1 et attend
@@ -81,6 +132,62 @@ avec `net/http/pprof`, niveau 11). On y cherche des goroutines bloquées depuis 
 - ne jamais appeler de code inconnu ni envoyer sur un channel **sous verrou** ;
 - toute attente a une issue : `select` avec `ctx.Done()`.
 
+Un cycle à deux verrous, rendu certain par un `WaitGroup` : chaque goroutine attend que l'autre tienne son premier verrou. Avec l'argument `ordre`, les deux les prennent dans le même ordre (le cas où le blocage n'est que partiel fait l'objet de l'exercice E3).
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"os"
+	"sync"
+)
+
+func main() {
+	var a, b sync.Mutex
+	var wg sync.WaitGroup
+	if os.Args[1] == "ordre" {
+		for range 2 {
+			wg.Go(func() { // même ordre pour toutes : aucun cycle possible
+				a.Lock()
+				defer a.Unlock()
+				b.Lock()
+				defer b.Unlock()
+			})
+		}
+		wg.Wait()
+		fmt.Println("terminé")
+		return
+	}
+	var ready sync.WaitGroup
+	ready.Add(2)
+	grab := func(first, second *sync.Mutex) {
+		first.Lock()
+		ready.Done()
+		ready.Wait() // chacune tient son premier verrou : le cycle est certain
+		second.Lock()
+	}
+	wg.Go(func() { grab(&a, &b) })
+	wg.Go(func() { grab(&b, &a) })
+	wg.Wait()
+}
+```
+
+Sortie :
+
+```
+$ go build -o prog .
+$ ./prog total 2>&1 | grep -E '^fatal|^goroutine'
+fatal error: all goroutines are asleep - deadlock!
+goroutine 1 [sync.WaitGroup.Wait]:
+goroutine 7 [sync.Mutex.Lock]:
+goroutine 8 [sync.Mutex.Lock]:
+$ ./prog ordre
+terminé
+```
+
 ### 3. Le *livelock*
 
 **Définition** : les goroutines ne sont pas bloquées — elles **agissent** sans cesse — mais aucune
@@ -94,6 +201,51 @@ réessayer immédiatement » qui se gênent mutuellement (des `TryLock` ou des `
 **Remède** : de l'**aléa** dans les réessais (attente aléatoire croissante, *backoff* avec *jitter*,
 niveau 10), ou un arbitre qui décide.
 
+Deux personnes dans un couloir : chacune voit l'autre en face et s'écarte du même côté. Le tirage au sort règle le conflit.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"math/rand/v2"
+)
+
+// cross fait avancer deux personnes tour par tour ; rend le nombre de tours, ou limit.
+func cross(limit int, move func(side int) int) int {
+	a, b := 0, 0 // même côté : elles se gênent
+	for turn := range limit {
+		if a != b {
+			return turn
+		}
+		a, b = move(a), move(b) // chacune agit : personne n'est bloqué
+	}
+	return limit
+}
+
+func main() {
+	polite := func(side int) int { return 1 - side } // toujours s'écarter
+	fmt.Println("règle symétrique :", cross(1_000_000, polite), "tours, aucun progrès")
+
+	r := rand.New(rand.NewPCG(1, 2)) // graine fixe : sortie reproductible
+	random := func(int) int { return r.IntN(2) }
+	total := 0
+	for range 1000 {
+		total += cross(1_000_000, random)
+	}
+	fmt.Println("avec de l'aléa, moins de 3 tours en moyenne :", total < 3000)
+}
+```
+
+Sortie :
+
+```
+règle symétrique : 1000000 tours, aucun progrès
+avec de l'aléa, moins de 3 tours en moyenne : true
+```
+
 ### 4. La famine (*starvation*)
 
 **Définition** : une goroutine pourrait progresser mais n'obtient jamais la ressource — parce que
@@ -106,6 +258,63 @@ fin.
 Go limite les dégâts (préemption des goroutines, mode famine du `Mutex` après 1 ms d'attente,
 choix aléatoire de `select`, `RWMutex` qui bloque les nouveaux lecteurs quand un écrivain attend).
 Mais la conception reste responsable : sections critiques courtes, pas de goroutine qui monopolise.
+
+Une goroutine monopolise le verrou ; une autre ne le demande que brièvement. Le mode famine du `Mutex` finit par la servir, mais elle attend.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// served rend combien de fois la goroutine discrète obtient le verrou en 200 ms.
+func served(hold time.Duration) (greedy, polite int64) {
+	var mu sync.Mutex
+	var stop atomic.Bool
+	var g, p atomic.Int64
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for !stop.Load() {
+			mu.Lock()
+			time.Sleep(hold) // section critique longue, reprise aussitôt
+			g.Add(1)
+			mu.Unlock()
+		}
+	})
+	wg.Go(func() {
+		for !stop.Load() {
+			mu.Lock()
+			p.Add(1)
+			mu.Unlock()
+			time.Sleep(100 * time.Microsecond)
+		}
+	})
+	time.Sleep(200 * time.Millisecond)
+	stop.Store(true)
+	wg.Wait()
+	return g.Load(), p.Load()
+}
+
+func main() {
+	_, slow := served(10 * time.Millisecond)
+	_, fast := served(10 * time.Microsecond)
+	fmt.Println("section de 10 ms : servie au moins une fois :", slow > 0, "| moins de 30 fois :", slow < 30)
+	fmt.Println("section de 10 µs : servie bien plus souvent :", fast > 5*slow)
+}
+```
+
+Sortie :
+
+```
+section de 10 ms : servie au moins une fois : true | moins de 30 fois : true
+section de 10 µs : servie bien plus souvent : true
+```
 
 ### 5. La fuite de goroutines
 
@@ -145,10 +354,135 @@ pprof.Lookup("goroutineleak").WriteTo(os.Stderr, 1)
 
 Il est aussi exposé par `net/http/pprof` (`/debug/pprof/goroutineleak`, niveau 11).
 
+Deux causes, et leurs corrections. Ce que le profil **ne** montre pas fait l'objet de l'exercice E4.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"runtime"
+	"runtime/pprof"
+	"strings"
+	"time"
+)
+
+func leaks() {
+	unread := make(chan int)
+	go func() { unread <- 1 }() // personne ne lit
+
+	never := make(chan int)
+	go func() { // personne ne ferme
+		for range never {
+		}
+	}()
+}
+
+func fixed() {
+	buffered := make(chan int, 1)
+	go func() { buffered <- 1 }() // la place existe : l'envoi réussit
+
+	closed := make(chan int)
+	go func() {
+		for range closed {
+		}
+	}()
+	close(closed)
+}
+
+func report(name string) {
+	time.Sleep(20 * time.Millisecond)
+	var buf bytes.Buffer
+	pprof.Lookup("goroutineleak").WriteTo(&buf, 1)
+	first, _, _ := strings.Cut(buf.String(), "\n")
+	fmt.Printf("%-9s %d goroutines ; %s\n", name, runtime.NumGoroutine(), first)
+}
+
+func main() {
+	fixed()
+	report("corrigées")
+	leaks()
+	report("fuites")
+}
+```
+
+Sortie :
+
+```
+corrigées 1 goroutines ; goroutineleak profile: total 0
+fuites    3 goroutines ; goroutineleak profile: total 2
+```
+
 ### Le réflexe de prévention
 
 Pour **chaque** `go` : quand se termine-t-elle ? Qui l'attend ? Que se passe-t-il si celui qui devait
 lire son résultat est parti ? Si une seule réponse manque, il y a une pathologie en germe.
+
+Un composant qui répond aux trois questions : la goroutine se termine à l'annulation, `Close` l'attend, et son résultat a toujours une place.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"runtime"
+	"sync"
+	"time"
+)
+
+type Sampler struct {
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+	last   chan int // capacité 1 : la goroutine n'attend jamais un lecteur
+}
+
+func Start(every time.Duration) *Sampler {
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &Sampler{cancel: cancel, last: make(chan int, 1)}
+	s.wg.Go(func() { // Quand finit-elle ? à l'annulation. Qui l'attend ? Close.
+		tick := time.NewTicker(every)
+		defer tick.Stop()
+		for n := 1; ; n++ {
+			select {
+			case <-tick.C:
+				select { // lecteur parti ? on remplace l'ancienne valeur
+				case <-s.last:
+				default:
+				}
+				s.last <- n
+			case <-ctx.Done():
+				return
+			}
+		}
+	})
+	return s
+}
+
+func (s *Sampler) Close() { s.cancel(); s.wg.Wait() }
+
+func main() {
+	before := runtime.NumGoroutine()
+	s := Start(time.Millisecond)
+	time.Sleep(20 * time.Millisecond) // personne ne lit pendant ce temps
+	fmt.Println("dernière mesure récente :", <-s.last > 3)
+	s.Close()
+	s.Close() // sans danger
+	fmt.Println("goroutines restantes :", runtime.NumGoroutine()-before)
+}
+```
+
+Sortie :
+
+```
+dernière mesure récente : true
+goroutines restantes : 0
+```
 
 ## Exemple
 
@@ -287,6 +621,64 @@ goroutine 1000 [sync.Mutex.Lock]:
 7. **Croire qu'aucun message `deadlock!` signifie aucun interblocage** : le runtime ne détecte que le
    blocage **total**.
 
+Erreur 1 : le même défaut passe sans `-race`, et passe **avec** `-race` si le test n'est pas concurrent.
+
+#### Programme complet
+
+```go
+// Fichier : gauge.go
+package gauge
+
+// Gauge n'est PAS protégée.
+type Gauge struct{ last int }
+
+func (g *Gauge) Set(v int) { g.last = v }
+func (g *Gauge) Get() int  { return g.last }
+```
+
+```go
+// Fichier : gauge_test.go
+package gauge
+
+import (
+	"sync"
+	"testing"
+)
+
+func TestSequential(t *testing.T) {
+	var g Gauge
+	g.Set(1)
+	if g.Get() != 1 {
+		t.Error("valeur perdue")
+	}
+}
+
+func TestConcurrent(t *testing.T) {
+	var g Gauge
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() { g.Set(7) })
+	}
+	wg.Wait()
+	if g.Get() != 7 {
+		t.Error("valeur perdue")
+	}
+}
+```
+
+Sortie :
+
+```
+$ go test -run Sequential -race .
+ok  	exemple	(cached)
+$ go test -run Concurrent .
+ok  	exemple	(cached)
+$ go test -run Concurrent -race . 2>&1 | grep -E 'DATA RACE|^--- FAIL|race detected' | sort -u
+    testing.go:1867: race detected during execution of test
+--- FAIL: TestConcurrent (0.00s)
+WARNING: DATA RACE
+```
+
 ## Bonnes pratiques Go
 
 - `go test -race ./...` en CI, sur tous les paquets, systématiquement.
@@ -295,6 +687,94 @@ goroutine 1000 [sync.Mutex.Lock]:
 - Exposer le profil `goroutineleak` (et `goroutine`) via `net/http/pprof` sur un port interne.
 - Un ordre global documenté pour tout code qui prend plusieurs verrous.
 - Réessais avec attente aléatoire croissante.
+
+Une attente croissante et aléatoire entre deux essais, testée en temps virtuel : `synctest` vérifie aussi qu'aucune goroutine ne reste.
+
+#### Programme complet
+
+```go
+// Fichier : retry.go
+package retry
+
+import (
+	"context"
+	"math/rand/v2"
+	"time"
+)
+
+// Do appelle f jusqu'au succès, avec une attente tirée dans [0, plafond), plafond doublé à chaque échec.
+func Do(ctx context.Context, first, ceiling time.Duration, f func() error) error {
+	for wait := first; ; wait = min(wait*2, ceiling) {
+		err := f()
+		if err == nil {
+			return nil
+		}
+		select {
+		case <-time.After(rand.N(wait)):
+		case <-ctx.Done():
+			return err // la dernière erreur, plus utile que ctx.Err()
+		}
+	}
+}
+```
+
+```go
+// Fichier : retry_test.go
+package retry
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+var errBusy = errors.New("occupé")
+
+func TestSucceedsEventually(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := 0
+		err := Do(t.Context(), time.Second, time.Minute, func() error {
+			if n++; n < 5 {
+				return errBusy
+			}
+			return nil
+		})
+		if err != nil || n != 5 {
+			t.Errorf("err = %v après %d essais", err, n)
+		}
+	})
+}
+
+func TestStopsOnCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- Do(ctx, time.Second, time.Minute, func() error { return errBusy }) }()
+		start := time.Now()
+		if err := <-done; !errors.Is(err, errBusy) {
+			t.Errorf("err = %v", err)
+		}
+		if d := time.Since(start); d != time.Hour {
+			t.Errorf("arrêt après %v, attendu 1h", d)
+		}
+	})
+}
+```
+
+Sortie :
+
+```
+$ go test -race -v .
+=== RUN   TestSucceedsEventually
+--- PASS: TestSucceedsEventually (0.00s)
+=== RUN   TestStopsOnCancel
+--- PASS: TestStopsOnCancel (0.00s)
+PASS
+ok  	exemple	(cached)
+```
 
 ## Ce que je dois retenir
 
