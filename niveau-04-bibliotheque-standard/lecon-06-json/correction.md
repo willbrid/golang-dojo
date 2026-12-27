@@ -42,7 +42,7 @@ différemment : il doit décoder avec le **même** décodeur, puis vérifier la 
 ## E3 — Les nombres dans `any`
 
 ```
-int64(m["id"].(float64))  → 1234567890123456768   ✗ (21 de trop)
+int64(m["id"].(float64))  → 1234567890123456768   ✗ (21 de moins)
 UseNumber + Int64()       → 1234567890123456789   ✓
 ```
 
@@ -121,13 +121,21 @@ Ce que `TextMarshaler` apporte de plus :
 
 ## Exercice intermédiaire — Décodage strict
 
-Les points clés :
+`Order` et `Item` sont les types du modèle : `CustomerID`, `Items` (avec un `UnitPrice Cents`), `Mode`,
+`Slot` et `Coupon *string`.
 
 ```go
 const maxBody = 64 << 10
 
 func DecodeOrder(r io.Reader) (Order, error) {
-	dec := json.NewDecoder(io.LimitReader(r, maxBody+1))
+	body, err := io.ReadAll(io.LimitReader(r, maxBody+1))
+	if err != nil {
+		return Order{}, fmt.Errorf("lecture du corps : %w", err)
+	}
+	if len(body) > maxBody {
+		return Order{}, fmt.Errorf("corps trop volumineux (> %d octets)", maxBody)
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 
 	var raw orderJSON
@@ -138,10 +146,7 @@ func DecodeOrder(r io.Reader) (Order, error) {
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return Order{}, errors.New("corps invalide : données après l'objet JSON")
 	}
-	if dec.InputOffset() > maxBody {
-		return Order{}, fmt.Errorf("corps trop volumineux (> %d octets)", maxBody)
-	}
-	return raw.validate()
+	return raw.toOrder()
 }
 
 type orderJSON struct {
@@ -160,7 +165,9 @@ type itemJSON struct {
 	UnitPrice string `json:"unit_price"`
 }
 
-func (o orderJSON) validate() (Order, error) {
+// toOrder valide le format d'échange et construit le modèle.
+func (o orderJSON) toOrder() (Order, error) {
+	out := Order{CustomerID: o.CustomerID, Mode: o.Delivery.Mode, Slot: o.Delivery.Slot, Coupon: o.Coupon}
 	var errs []error
 	if len(o.Items) == 0 {
 		errs = append(errs, errors.New("items : au moins un article"))
@@ -169,9 +176,11 @@ func (o orderJSON) validate() (Order, error) {
 		if it.Quantity < 1 || it.Quantity > 100 {
 			errs = append(errs, fmt.Errorf("items[%d].quantity : %d hors de [1, 100]", i, it.Quantity))
 		}
-		if _, err := parseCents(it.UnitPrice); err != nil {
+		price, err := parseCents(it.UnitPrice)
+		if err != nil {
 			errs = append(errs, fmt.Errorf("items[%d].unit_price : %w", i, err))
 		}
+		out.Items = append(out.Items, Item{SKU: it.SKU, Quantity: it.Quantity, UnitPrice: price})
 	}
 	switch o.Delivery.Mode {
 	case "standard", "express":
@@ -181,7 +190,21 @@ func (o orderJSON) validate() (Order, error) {
 	if err := errors.Join(errs...); err != nil {
 		return Order{}, err
 	}
-	return o.toOrder(), nil
+	return out, nil
+}
+
+// parseCents lit "49", "49.9" ou "49.90". ParseUint refuse les signes :
+// "1.-5" et "+3" sont invalides.
+func parseCents(s string) (Cents, error) {
+	whole, frac, found := strings.Cut(s, ".")
+	if found && (len(frac) < 1 || len(frac) > 2) {
+		return 0, fmt.Errorf("%q : une ou deux décimales attendues", s)
+	}
+	n, err := strconv.ParseUint(whole+(frac + "00")[:2], 10, 63)
+	if err != nil || whole == "" {
+		return 0, fmt.Errorf("%q : montant invalide", s)
+	}
+	return Cents(n), nil
 }
 ```
 
@@ -193,13 +216,15 @@ Points de correction :
 - **Contrainte 3** : après le `Decode`, `dec.Token()` doit rendre `io.EOF`. Mesuré :
   `{"a":1} garbage` → `invalid character 'g' looking for beginning of value`. Sans ce test, le
   reste du corps est ignoré sans bruit.
-- **Taille** : `LimitReader(r, max+1)` puis comparer l'offset, même astuce que `ReadAtMost`
-  (leçon 5). En HTTP, `http.MaxBytesReader` (niveau 7) le fait mieux.
+- **Taille** : `LimitReader(r, max+1)` puis comparer la longueur, même astuce que `ReadAtMost`
+  (leçon 5). Brancher le `Decoder` directement sur le `LimitReader` donnerait un `unexpected EOF`
+  incompréhensible au client dont le corps est coupé en plein objet. Charger 64 Kio est sans danger. En HTTP, `http.MaxBytesReader` (niveau 7) le fait mieux.
 - **Coupon** : `*string`. `nil` pour absent **ou** `null` (v1 ne distingue pas les deux), un
   pointeur vers `""` pour la chaîne vide. Si l'API devait distinguer absent de `null`, il faudrait
   un type personnalisé avec `UnmarshalJSON` (qui n'est appelé que si la clé est présente).
-- **`parseCents`** : découper sur `.` avec `strings.Cut`, refuser plus de deux décimales, parser
-  les deux parties avec `strconv.Atoi`. Jamais `strconv.ParseFloat` (leçon 3).
+- **`parseCents`** : découper sur `.` avec `strings.Cut`, refuser plus de deux décimales, puis lire
+  les chiffres mis bout à bout. `strconv.ParseUint` et non `Atoi` : ce dernier accepte un signe, et
+  `"1.-5"` passerait. Jamais `strconv.ParseFloat` (leçon 3).
 - **Chemins JSON** dans les messages : l'utilisateur de l'API sait exactement quoi corriger.
 
 ## Défi — Migration v1 → v2

@@ -49,7 +49,7 @@ oublié (qu'un nettoyage au démarrage peut supprimer) plutôt qu'une donnée co
 
 Deux enseignements : `Join` ne « protège » pas — il **calcule** un chemin qui peut sortir de la
 base ; et `IsLocal` est purement lexical — il ne voit pas où mène un lien symbolique. Seul
-`os.Root`, qui résout chaque composant **côté système** (`openat`), refuse les six cas dangereux.
+`os.Root`, qui résout chaque composant **côté système** (`openat`), refuse les quatre cas dangereux.
 
 ## E5 — `fs.FS` en mémoire
 
@@ -104,7 +104,13 @@ func hashFile(path string) ([sha256.Size]byte, error) {
 	return sum, nil
 }
 
-func findDuplicates(dir string) ([][]string, int64, error) {
+// group est un ensemble de fichiers identiques ; size est la taille d'un exemplaire.
+type group struct {
+	size  int64
+	paths []string
+}
+
+func findDuplicates(dir string) ([]group, int64, error) {
 	bySize := map[int64][]string{}
 	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -129,7 +135,7 @@ func findDuplicates(dir string) ([][]string, int64, error) {
 		return nil, 0, err
 	}
 
-	var groups [][]string
+	var groups []group
 	var wasted int64
 	for size, paths := range bySize {
 		if len(paths) < 2 || size == 0 {
@@ -147,14 +153,13 @@ func findDuplicates(dir string) ([][]string, int64, error) {
 		for _, g := range byHash {
 			if len(g) > 1 {
 				slices.Sort(g)
-				groups = append(groups, g)
+				groups = append(groups, group{size, g})
 				wasted += size * int64(len(g)-1)
 			}
 		}
 	}
-	sizeOf := func(p string) int64 { fi, _ := os.Stat(p); return fi.Size() }
-	slices.SortFunc(groups, func(a, b []string) int {
-		return cmp.Or(cmp.Compare(sizeOf(b[0]), sizeOf(a[0])), cmp.Compare(a[0], b[0]))
+	slices.SortFunc(groups, func(a, b group) int {
+		return cmp.Or(cmp.Compare(b.size, a.size), cmp.Compare(a.paths[0], b.paths[0]))
 	})
 	return groups, wasted, nil
 }
@@ -181,8 +186,8 @@ Points de correction :
 - Fichiers vides exclus : ils sont tous « identiques » et ne libèrent rien.
 - `fmt.Fprintln(os.Stderr, err)` puis `return nil` : l'erreur est **journalisée et absorbée**,
   conformément à la contrainte 4 — on ne la retourne pas en plus.
-- Le tri appelle `os.Stat` dans le comparateur : correct mais coûteux ; garder la taille dans une
-  struct `group{size int64; paths []string}` serait plus propre.
+- La taille voyage dans `group` : rappeler `os.Stat` dans le comparateur serait lent, et paniquerait
+  si un fichier disparaissait entre-temps (`FileInfo` nil).
 
 **Trois façons dont `-delete` peut détruire à tort :**
 
@@ -213,7 +218,7 @@ Points de correction :
      entre la vérification et le renommage. C'est le principe du verrouillage optimiste des bases
      de données (niveau 8, leçon 4), qui y est fait correctement.
 4. **Rotation sûre** : renommer du plus ancien au plus récent — `.2 → .3`, `.1 → .2`, courant
-   → `.1` **par copie** (pas par renommage), puis écrire le nouveau courant de façon atomique.
+   → `.1` **par copie** (atomique elle aussi, et pas par renommage), puis écrire le nouveau courant de façon atomique.
    Ainsi, à tout instant, le fichier courant existe. Renommer le courant en `.1` laisserait une
    fenêtre sans fichier courant.
 

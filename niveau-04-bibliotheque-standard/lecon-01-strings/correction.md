@@ -87,8 +87,8 @@ démarrage). Le niveau 5 (leçon 6) apprendra à mesurer proprement avec `testin
 
 ```go
 s := "Le café coûte 3€"
-i := strings.Index(s, "3")                 // 16
-n := utf8.RuneCountInString(s[:i])         // 14
+i := strings.Index(s, "3")         // 16
+n := utf8.RuneCountInString(s[:i]) // 14
 ```
 
 `L e ␣ c a f é ␣ c o û t e ␣` : 14 caractères avant le `3`. `é` et `û` occupent chacun
@@ -160,7 +160,7 @@ Points de correction :
   `TrimSpace` pour détecter les lignes vides.
 - Vérification sur un texte accentué, `width = 20`, sortie passée à `cat -A` : aucune ligne ne
   finit par un espace, `anticonstitutionnellement` (25 caractères) est seul sur sa ligne, et
-  `Été évité, élève` (16 caractères, 21 octets) n'a pas été coupé à tort.
+  `Été évité, élève` (16 caractères, 22 octets) n'a pas été coupé à tort.
 
 ## Défi — Un `Replacer` qui ne fait pas ce qu'on croit
 
@@ -194,4 +194,5 @@ Points de correction :
 8. Chaque `+=` alloue et recopie toute la chaîne : O(n²) au total.
 9. Quand les données sont déjà des `[]byte` (fichier, réseau) : on évite une conversion qui
    copie.
-10. `go doc -ex paquet.Fonction`.
+10. `go doc -ex paquet.Fonction` cite les exemples ; `go doc paquet.ExampleFonction` affiche le code et
+    la sortie de l'un d'eux.

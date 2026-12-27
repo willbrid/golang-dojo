@@ -148,8 +148,8 @@ Points de correction :
   qu'il est placé derrière un `bufio.Writer` ou `io.Copy`.
 - **Le `n` rendu** compte les octets **de `p`** consommés. L'appelant (par exemple `io.Copy`)
   compare `n` à `len(p)` : rendre « octets écrits préfixes compris » ferait croire à une
-  écriture **plus longue** que demandée, et `io.Copy` rendrait `io.ErrShortWrite` ou
-  compterait faux. Le contrat porte sur `p`, pas sur ce qui sort en dessous.
+  écriture **plus longue** que demandée, et `io.Copy` s'arrêterait sur l'erreur `invalid write
+  result`. Le contrat porte sur `p`, pas sur ce qui sort en dessous.
 - **Erreur en cours de route** : on rend `written` (ce qui a été effectivement transmis de
   `p`) et l'erreur.
 - Vérification : `diff <(cat -n README.md) <(go run . < README.md)` ne doit rien afficher, y
@@ -188,7 +188,8 @@ func (c *CountingReader) Read(p []byte) (int, error) {
    réimplémentent `WriterTo` pour cette raison.)
 3. Dans `io.copyBuffer` : deux cas particuliers avant la boucle — la source implémente
    `WriterTo`, ou la destination implémente `ReaderFrom`. Puis la boucle générique, qui gère
-   aussi `ErrShortWrite` et le cas `n < 0` d'un `Writer` défectueux.
+   aussi `ErrShortWrite` et le `n` impossible (négatif ou plus grand que demandé) d'un `Writer`
+   défectueux.
 
 ## Quiz
 

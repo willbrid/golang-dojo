@@ -47,9 +47,9 @@ Ne pas le croire : le **mesurer**, ce que l'exercice demandait.
 ```go
 var dateRe = regexp.MustCompile(`(?P<jour>\d{2})/(?P<mois>\d{2})/(?P<an>\d{4})`)
 
-dateRe.ReplaceAllString(s, "$an-$mois-$jour")     // 2026-10-03
-dateRe.ReplaceAllString(s, "$an-$mois-$jourT")    // 2026-10-   ← le jour a disparu !
-dateRe.ReplaceAllString(s, "$an-$mois-${jour}T")  // 2026-10-03T
+dateRe.ReplaceAllString(s, "$an-$mois-$jour")    // 2026-10-03
+dateRe.ReplaceAllString(s, "$an-$mois-$jourT")   // 2026-10-   ← le jour a disparu !
+dateRe.ReplaceAllString(s, "$an-$mois-${jour}T") // 2026-10-03T
 ```
 
 `$jourT` désigne le groupe `jourT`, qui n'existe pas : remplacé par une chaîne **vide**, sans
@@ -61,7 +61,7 @@ suit la référence.
 | Besoin | Solution |
 |---|---|
 | commence par `#` | `strings.HasPrefix(line, "#")` |
-| extension | `filepath.Ext(name)` (leçon 7) — gère les cas `archive.tar.gz`, `.bashrc` |
+| extension | `filepath.Ext(name)` (leçon 7) — rend `.gz` pour `archive.tar.gz`, et `.bashrc` pour `.bashrc` : à traiter à part si besoin |
 | entier positif | `n, err := strconv.Atoi(s)` puis `n > 0` — valide **et** convertit |
 | hashtags | **regexp** : `#[\p{L}\p{N}_]+` — motif variable, plusieurs occurrences |
 | espaces multiples | `strings.Join(strings.Fields(s), " ")` — sans regexp, et gère aussi tabulations et retours |

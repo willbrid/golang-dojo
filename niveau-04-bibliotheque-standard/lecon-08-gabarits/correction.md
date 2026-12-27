@@ -8,16 +8,16 @@ Sorties réelles (Go 1.27), `text/template` puis `html/template` pour chaque val
 
 ```
 <p title="Tom & Jerry">Tom & Jerry</p><script>var x = Tom & Jerry;</script><a href="Tom & Jerry">l</a>
-<p title="Tom &amp; Jerry">Tom &amp; Jerry</p><script>var x = "Tom & Jerry";</script><a href="Tom%20&amp;%20Jerry">l</a>
+<p title="Tom &amp; Jerry">Tom &amp; Jerry</p><script>var x = "Tom \u0026 Jerry";</script><a href="Tom%20&amp;%20Jerry">l</a>
 
 <p title=""><img src=x onerror=alert(1)>">"><img src=x onerror=alert(1)></p><script>var x = "><img src=x onerror=alert(1)>;</script><a href=""><img src=x onerror=alert(1)>">l</a>
-<p title="&#34;&gt;&lt;img src=x onerror=alert(1)&gt;">&#34;&gt;&lt;img …&gt;</p><script>var x = "\"><img src=x onerror=alert(1)>";</script><a href="%22%3e%3cimg%20src=x%20onerror=alert%281%29%3e">l</a>
+<p title="&#34;&gt;&lt;img src=x onerror=alert(1)&gt;">&#34;&gt;&lt;img src=x onerror=alert(1)&gt;</p><script>var x = "\"\u003e\u003cimg src=x onerror=alert(1)\u003e";</script><a href="%22%3e%3cimg%20src=x%20onerror=alert%281%29%3e">l</a>
 
 <p title="javascript:alert(1)">javascript:alert(1)</p><script>var x = javascript:alert(1);</script><a href="javascript:alert(1)">l</a>
 <p title="javascript:alert(1)">javascript:alert(1)</p><script>var x = "javascript:alert(1)";</script><a href="#ZgotmplZ">l</a>
 
-<p title="</script><script>alert(1)</script>"></script><script>alert(1)</script></p><script>var x = </script><script>alert(1)</script>;</script>…
-<p title="&lt;/script&gt;…">&lt;/script&gt;…</p><script>var x = "</script><script>alert(1)</script>";</script>…
+<p title="</script><script>alert(1)</script>"></script><script>alert(1)</script></p><script>var x = </script><script>alert(1)</script>;</script><a href="</script><script>alert(1)</script>">l</a>
+<p title="&lt;/script&gt;&lt;script&gt;alert(1)&lt;/script&gt;">&lt;/script&gt;&lt;script&gt;alert(1)&lt;/script&gt;</p><script>var x = "\u003c/script\u003e\u003cscript\u003ealert(1)\u003c/script\u003e";</script><a href="%3c/script%3e%3cscript%3ealert%281%29%3c/script%3e">l</a>
 ```
 
 `text/template` exécute du code dans **trois cas sur quatre** :
@@ -30,7 +30,7 @@ Sorties réelles (Go 1.27), `text/template` puis `html/template` pour chaque val
 | `</script><script>alert(1)</script>` | **oui** : le premier `</script>` ferme le bloc, le second script s'exécute |
 
 `html/template` neutralise les quatre, avec un échappement différent selon le contexte :
-entités dans le texte et les attributs, chaîne JSON dans le script (où `<` devient `<`
+entités dans le texte et les attributs, chaîne JSON dans le script (où `<` devient `\u003c`
 pour qu'un `</script>` ne ferme jamais le bloc), encodage d'URL dans `href`, et `#ZgotmplZ`
 pour un schéma d'URL dangereux.
 
@@ -95,7 +95,7 @@ déjà parti avec une page tronquée, et il serait trop tard pour envoyer une er
 ```go
 var buf bytes.Buffer
 if err := t.Execute(&buf, data); err != nil {
-	return err          // rien n'a été écrit
+	return err // rien n'a été écrit
 }
 _, err := buf.WriteTo(w)
 ```

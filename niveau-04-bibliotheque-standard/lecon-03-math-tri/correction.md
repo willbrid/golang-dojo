@@ -30,7 +30,8 @@ n'ont pas de zéro négatif).
 
 ## E3 — 2⁵³
 
-Le plus petit `n` est **9 007 199 254 740 992 = 2⁵³**. Un `float64` a 52 bits de mantisse
+Le plus petit `n` est **9 007 199 254 740 992 = 2⁵³**, trouvé en 53 doublements ; que ce soit bien
+le plus petit se justifie par la mantisse. Un `float64` a 52 bits de mantisse
 stockés + 1 bit implicite = 53 bits de précision. Jusqu'à 2⁵³, tous les entiers sont
 représentables ; au-delà, l'écart entre deux `float64` consécutifs vaut 2, puis 4, etc.
 `2⁵³ + 1` tombe entre deux valeurs représentables et est arrondi à `2⁵³`.
@@ -69,7 +70,7 @@ valeur suivante ». Seul `crypto/rand` le garantit.
 
 ```go
 stock := []int{50, 40, 22, 15, 9, 3}
-i := sort.Search(len(stock), func(i int) bool { return stock[i] < 10 })   // 4
+i := sort.Search(len(stock), func(i int) bool { return stock[i] < 10 }) // 4
 if i == len(stock) {
 	// jamais passé sous 10
 }
@@ -119,8 +120,8 @@ Points de correction :
   Un centime perdu, sans erreur ni avertissement, et la facture est fausse. Le cas se trouve en
   cherchant un montant dont la valeur exacte tombe **pile sur un demi-centime** : c'est
   précisément là qu'une erreur binaire minuscule change le sens de l'arrondi.
-- **Débordement** : `ht × rate` en `int64` déborde au-delà de ~9 × 10¹⁴ centimes de HT par
-  ligne. Largement suffisant pour une facture ; à documenter pour un système bancaire.
+- **Débordement** : `roundDiv` calcule `2 × ht × taux` en `int64` : à 100 %, il déborde au-delà de
+  ~4,6 × 10¹⁴ centimes de HT par ligne. Largement suffisant pour une facture ; à documenter pour un système bancaire.
 - Remarque métier : en France, l'arrondi de TVA peut se faire par ligne ou sur le total selon
   les cas. Le code **impose** une règle et la nomme : c'est ce qui compte.
 
@@ -128,27 +129,24 @@ Points de correction :
 
 ⚠️ Le piège de ce défi est dans l'énoncé lui-même : `rand.N` est une **fonction du paquet**, qui
 utilise le générateur **global**. Pour une simulation reproductible, il faut que **tous** les
-tirages passent par `r`. Or `rand.N` est générique et n'a **pas** d'équivalent en méthode sur
-`*rand.Rand`. On écrit donc `time.Duration(r.Int64N(int64(3 * time.Minute)))`.
+tirages passent par `r`. Depuis Go 1.27, `*rand.Rand` a sa propre méthode générique :
+`r.N(3 * time.Minute)` (niveau 3, leçon 3). Avant, il fallait écrire
+`time.Duration(r.Int64N(int64(3 * time.Minute)))`, qui donne la même séquence.
 
 Version correcte :
 
 ```go
-func dur(r *rand.Rand, max time.Duration) time.Duration {
-	return time.Duration(r.Int64N(int64(max)))
-}
-
 func simulate(r *rand.Rand, cashiers int) (avg, worst time.Duration, n int) {
 	const day = 8 * time.Hour
 	free := make([]time.Duration, cashiers)
 	var total time.Duration
-	for t := dur(r, 3*time.Minute); t < day; t += dur(r, 3*time.Minute) {
+	for t := r.N(3 * time.Minute); t < day; t += r.N(3 * time.Minute) {
 		i := slices.Index(free, slices.Min(free)) // la caisse libérée la plus tôt
 		start := max(t, free[i])
 		wait := start - t
 		total += wait
 		worst = max(worst, wait)
-		free[i] = start + time.Minute + dur(r, 4*time.Minute)
+		free[i] = start + time.Minute + r.N(4*time.Minute)
 		n++
 	}
 	return total / time.Duration(n), worst, n

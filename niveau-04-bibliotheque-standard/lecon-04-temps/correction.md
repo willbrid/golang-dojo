@@ -5,11 +5,11 @@
 ## E1 — Formats
 
 ```go
-t.Format("02/01/2006")           // 14/07/2026
-t.Format("15:04:05")             // 21:05:09
-t.Format("03:04PM")              // 09:05PM
-t.Format(time.RFC3339)           // 2026-07-14T21:05:09+02:00
-t.Format(time.RFC1123Z)          // Tue, 14 Jul 2026 21:05:09 +0200
+t.Format("02/01/2006")                                                // 14/07/2026
+t.Format("15:04:05")                                                  // 21:05:09
+t.Format("03:04PM")                                                   // 09:05PM
+t.Format(time.RFC3339)                                                // 2026-07-14T21:05:09+02:00
+t.Format(time.RFC1123Z)                                               // Tue, 14 Jul 2026 21:05:09 +0200
 fmt.Sprintf("%s %d %s", jours[t.Weekday()], t.Day(), mois[t.Month()]) // mardi 14 juillet
 ```
 
@@ -68,7 +68,8 @@ Deux corrections de conception par rapport à l'énoncé :
 
 1. **Le jour d'ancrage** : pour qu'un rappel du 31 janvier tombe le 28 février **puis** le 31
    mars, `Next` ne peut pas se baser sur l'occurrence précédente (le 28). Il faut mémoriser le
-   jour d'origine dans la règle.
+   jour d'origine dans la règle. Même chose pour `"week"` : le jour de la semaine appartient à la
+   règle, pas à l'instant `from` passé à `Next`.
 2. **Les erreurs au constructeur** : une fois `NewRule` validé, `Next` ne peut plus échouer, et
    sa signature perd son `error`. Valider tôt simplifie tous les appelants.
 
@@ -77,7 +78,8 @@ type Rule struct {
 	every      string
 	hour, min  int
 	loc        *time.Location
-	dayOfMonth int // pour "month" : le jour d'ancrage (1..31), fixé à la création
+	weekday    time.Weekday // pour "week" : le jour d'ancrage
+	dayOfMonth int          // pour "month" : le jour d'ancrage (1..31), fixé à la création
 }
 
 func NewRule(every, at string, loc *time.Location, anchor time.Time) (Rule, error) {
@@ -90,7 +92,8 @@ func NewRule(every, at string, loc *time.Location, anchor time.Time) (Rule, erro
 	if err != nil {
 		return Rule{}, fmt.Errorf("heure %q : %w", at, err)
 	}
-	return Rule{every: every, hour: hm.Hour(), min: hm.Minute(), loc: loc, dayOfMonth: anchor.In(loc).Day()}, nil
+	a := anchor.In(loc)
+	return Rule{every: every, hour: hm.Hour(), min: hm.Minute(), loc: loc, weekday: a.Weekday(), dayOfMonth: a.Day()}, nil
 }
 
 // at construit la date y-m-d à l'heure de la règle. Une heure inexistante (passage à
@@ -104,30 +107,27 @@ func lastDay(y int, m time.Month) int { return time.Date(y, m+1, 0, 0, 0, 0, 0, 
 func (r Rule) Next(from time.Time) time.Time {
 	f := from.In(r.loc)
 	y, m, d := f.Date()
+	step := 1
 	switch r.every {
-	case "day", "week":
-		step := 1
-		if r.every == "week" {
-			step = 7
-		}
-		c := r.at(y, m, d)
-		for !c.After(from) {
-			d += step
-			c = r.at(y, m, d)
-		}
-		return c
-	default: // month
+	case "week":
+		step = 7
+		d += (int(r.weekday-f.Weekday()) + 7) % 7 // le prochain jour d'ancrage, aujourd'hui compris
+	case "month":
 		for i := 0; ; i++ {
 			mm := m + time.Month(i)
 			yy, mmN := y+int(mm-1)/12, (mm-1)%12+1
-			c := r.at(yy, mmN, min(r.dayOfMonth, lastDay(yy, mmN)))
-			if c.After(from) {
+			if c := r.at(yy, mmN, min(r.dayOfMonth, lastDay(yy, mmN))); c.After(from) {
 				return c
 			}
 		}
 	}
+	c := r.at(y, m, d)
+	for !c.After(from) {
+		d += step
+		c = r.at(y, m, d)
+	}
+	return c
 }
-
 ```
 
 Sortie pour une règle mensuelle créée le 31 janvier, puis une quotidienne à 02:30 :
@@ -178,18 +178,17 @@ func AddBusinessHours(start time.Time, d time.Duration, loc *time.Location, holi
 				if t.Before(ws) {
 					t = ws
 				}
-				if avail := we.Sub(t); d <= avail {
+				avail := we.Sub(t)
+				if d <= avail {
 					return t.Add(d)
-				} else {
-					d -= avail
-					t = we
 				}
+				d -= avail
+				t = we
 			}
 		}
 		t = time.Date(y, m, day+1, 0, 0, 0, 0, loc)
 	}
 }
-
 ```
 
 Sortie (jours fériés : lundi de Pâques 6 avril 2026) :
