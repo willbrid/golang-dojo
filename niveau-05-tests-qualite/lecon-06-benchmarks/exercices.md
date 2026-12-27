@@ -7,7 +7,8 @@ Code dans `mes-solutions/niveau-05/lecon-06/`. Installer l'outil de comparaison 
 
 **E1 — Le benchmark qui ne mesure rien.**
 Écrire `func add(a, b int) int { return a + b }` et deux benchmarks : l'un avec
-`for i := 0; i < b.N; i++ { add(i, 1) }`, l'autre avec `for b.Loop() { add(i, 1) }`. Comparer
+`for i := 0; i < b.N; i++ { add(i, 1) }`, l'autre avec `for b.Loop() { add(i, 1) }` (déclarer `i := 0`
+avant la boucle). Comparer
 les `ns/op`. Lequel est crédible ? Expliquer l'autre.
 
 **E2 — Le bruit.**
