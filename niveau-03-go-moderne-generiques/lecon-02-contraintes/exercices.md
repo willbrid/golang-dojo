@@ -112,4 +112,4 @@ func SortSlice[T Comparer[T]](xs []T)
 7. Pourquoi `cmp.Compare` est-il préférable à `<` dans du code générique ?
 8. Comment exprimer « un entier qui a une méthode `String()` » ?
 9. Peut-on accéder à un champ de struct à travers une contrainte ?
-10. Que signifie une ligne vide entre deux éléments d'une interface de contrainte : union ou intersection ?
+10. Que signifie un retour à la ligne entre deux éléments d'une interface de contrainte : union ou intersection ?
