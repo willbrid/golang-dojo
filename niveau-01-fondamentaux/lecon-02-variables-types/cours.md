@@ -129,8 +129,11 @@ données.
 int8  int16  int32  int64    uint8  uint16  uint32  uint64
 int                          uint      uintptr
 // Flottants        Complexes          Autres
-float32 float64     complex64/128      bool  string  byte  rune  error
+float32 float64     complex64/128      bool  string  byte  rune
 ```
+
+(`error` est lui aussi prédéclaré, mais ce n'est pas un type primitif : c'est une interface,
+leçon 10.)
 
 Points à retenir :
 
@@ -142,11 +145,13 @@ Points à retenir :
   l'intention (`byte` = octet de données, `rune` = point de code Unicode).
 - **`float64` par défaut** pour les flottants ; `float32` seulement si la mémoire ou un
   format externe l'impose.
-- **Jamais de flottant pour de l'argent.** `0.1 + 0.2 != 0.3` en binaire. Utiliser des
+- **Jamais de flottant pour de l'argent.** Avec des variables `float64`, `0.1 + 0.2` vaut
+  `0.30000000000000004`, pas `0.3`. Utiliser des
   entiers de centimes, ou une bibliothèque décimale.
 - `uint` ne sert *pas* à dire « ce nombre est positif ». Il sert aux masques de bits et
-  aux protocoles binaires. Piège classique : `for i := uint(0); i < n; i--` boucle
-  éternellement car `0 - 1` donne un nombre énorme au lieu de −1.
+  aux protocoles binaires. Piège classique : avec `n` non signé,
+  `for i := n - 1; i >= 0; i--` boucle éternellement. `i >= 0` est toujours vrai, car
+  `0 - 1` donne un nombre énorme au lieu de −1.
 
 ### Pas de conversion implicite. Jamais.
 
@@ -353,8 +358,8 @@ développement, pas des finitions.**
    ```
    C'est le *shadowing*. `go vet` ne le voit pas toujours ; `golangci-lint` avec `shadow` si.
 3. **Division entière involontaire** : `1/2` vaut `0`. Convertir *avant* de diviser.
-4. **Comparer des flottants avec `==`** : `0.1+0.2 == 0.3` est faux. Comparer à une tolérance près.
-5. **Dépassement silencieux** : `int8(200)` vaut `-56`, sans aucune alerte.
+4. **Comparer des flottants avec `==`** : avec des variables, `a+b == 0.3` est faux pour `a = 0.1` et `b = 0.2`. Comparer à une tolérance près. (Écrit en constantes, `0.1+0.2 == 0.3` est vrai : le compilateur calcule exactement.)
+5. **Dépassement silencieux** : pour une variable `n` valant 200, `int8(n)` vaut `-56`, sans aucune alerte.
 6. **Croire que `var s string` vaut `nil`.** Une chaîne vaut `""`. Seuls pointeurs, slices, maps, channels, fonctions et interfaces valent `nil`.
 7. **Utiliser `uint` pour « un nombre positif ».** Source de boucles infinies. `int` avec une validation est préférable.
 8. **Écrire dans une map nil** → `panic: assignment to entry in nil map`. La lire est pourtant licite. Toute map doit passer par `make` (ou un littéral) avant la première écriture — y compris quand elle est un champ de struct.

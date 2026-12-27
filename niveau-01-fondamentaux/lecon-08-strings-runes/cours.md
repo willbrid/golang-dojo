@@ -23,7 +23,10 @@ fmt.Println(s[1])          // 195, un octet — pas 'é'
 (0xC3 0xA9). Indexer une chaîne donne un `byte` (`uint8`), pas un caractère.
 
 Le code source Go est **toujours en UTF-8** — c'est dans la spécification. Une chaîne
-littérale est donc une suite d'octets UTF-8.
+littérale est donc de l'UTF-8 valide, sauf si l'on y écrit des octets à la main (`"\xff"`).
+Une `string` quelconque, elle, peut contenir **n'importe quels octets** : rien n'impose
+qu'une chaîne lue dans un fichier ou sur le réseau soit de l'UTF-8 valide (`utf8.ValidString`
+le vérifie).
 
 ### Immuables
 
@@ -51,13 +54,13 @@ ne coûte rien.
 s := "héllo"
 fmt.Println(len(s))                    // 6 octets
 fmt.Println(utf8.RuneCountInString(s)) // 5 runes
-fmt.Println(len([]rune(s)))            // 5 aussi, mais alloue un slice
+fmt.Println(len([]rune(s)))            // 5 aussi, mais moins explicite
 ```
 
 Attention : même une `rune` n'est pas toujours un « caractère perçu ». `é` peut s'écrire
 en une rune (U+00E9) ou en deux (`e` + accent combinant U+0301). Et un emoji drapeau en
 compte deux. Pour du texte affiché à un humain, il faut la notion de *grapheme cluster*
-(paquet externe `golang.org/x/text`). En pratique, ça n'arrive que pour du traitement
+que la bibliothèque standard ne fournit pas. En pratique, ça n'arrive que pour du traitement
 typographique sérieux — mais il faut savoir que le problème existe.
 
 ### Parcourir une chaîne : deux boucles, deux résultats
@@ -86,7 +89,7 @@ Un octet invalide en UTF-8 est remplacé par `utf8.RuneError` (`U+FFFD`, le fame
 ### Construire des chaînes : `+` est un piège en boucle
 
 ```go
-// MAUVAIS : O(n²) allocations
+// MAUVAIS : une allocation par tour, et O(n²) octets recopiés au total
 s := ""
 for _, w := range words {
 	s += w    // chaque += alloue une NOUVELLE chaîne et recopie tout
@@ -103,8 +106,8 @@ s := b.String()
 s := strings.Join(words, "")
 ```
 
-`strings.Builder` accumule dans un buffer qui grandit par doublement et évite la copie
-finale. Sa zéro-valeur est utilisable (`var b strings.Builder`) — l'illustration directe
+`strings.Builder` accumule dans un buffer qui grandit par paliers, comme avec `append`, et
+évite la copie finale. Sa zéro-valeur est utilisable (`var b strings.Builder`) — l'illustration directe
 du principe vu en leçon 2. Pour 3 concaténations, `+` est parfaitement bien ; le problème
 est la **boucle**.
 
@@ -146,8 +149,10 @@ string(65)         // "A" — conversion d'un entier en rune, souvent une ERREUR
 strconv.Itoa(65)   // "65" — ce que l'on voulait presque toujours
 ```
 
-Ces conversions **allouent et copient**. Convertir en `[]rune` pour compter des caractères
-alloue 4 octets par caractère ; `utf8.RuneCountInString` fait le même travail sans rien allouer.
+En règle générale, ces conversions **allouent et copient** ; un `[]rune` occupe 4 octets par
+rune. Le compilateur évite l'allocation dans quelques cas reconnus — `len([]rune(s))`,
+`m[string(b)]` —, mais ce sont des optimisations, pas une garantie du langage. Pour compter
+des runes, `utf8.RuneCountInString` dit ce qu'il fait et n'alloue jamais.
 
 ## Exemple
 
@@ -213,27 +218,27 @@ func main() {
 3. **Inverser une chaîne octet par octet** : ça corrompt tout texte non ASCII. Il faut passer par `[]rune`.
 4. **Concaténer avec `+` dans une boucle** : quadratique. Utiliser `strings.Builder`.
 5. **`string(42)`** → `"*"` et non `"42"`. `go vet` signale ce cas précis, écouter l'avertissement.
-6. **Comparer avec `ToLower(a) == ToLower(b)`** : deux allocations et une sémantique Unicode discutable. `strings.EqualFold`.
+6. **Comparer avec `ToLower(a) == ToLower(b)`** : jusqu'à deux allocations et une sémantique Unicode discutable. `strings.EqualFold`.
 7. **Découper avec `strings.Split` quand on attend deux parties** : `Split` ne dit pas si le séparateur était présent, et retourne un slice à gérer. `strings.Cut` est plus sûr.
 8. **Croire qu'une rune est un caractère visible.** Vrai à 99 %, faux pour les accents combinants et les emoji composés.
 
 ## Bonnes pratiques Go
 
 - `for … range` pour parcourir du texte ; l'indexation par octets uniquement pour du binaire.
-- `utf8.RuneCountInString(s)` plutôt que `len([]rune(s))` : même résultat, zéro allocation.
+- `utf8.RuneCountInString(s)` plutôt que `len([]rune(s))` : même résultat, intention explicite, zéro allocation garantie.
 - `strings.Builder` dès qu'il y a une boucle de construction ; `strings.Join` quand les morceaux existent déjà.
 - `strings.Cut` / `strings.CutLast` (1.27) plutôt que `Index` + découpage manuel.
 - `%q` pour déboguer une chaîne, `%v` pour l'afficher à l'utilisateur.
-- Ne pas convertir en `[]byte` ou `[]rune` « pour voir » : chaque conversion alloue.
+- Ne pas convertir en `[]byte` ou `[]rune` « pour voir » : en général, chaque conversion alloue.
 - Pour des données binaires, utiliser `[]byte` de bout en bout ; `string` est pour du **texte**.
 
 ## Ce que je dois retenir
 
-- Une `string` est une **suite d'octets UTF-8, immuable**. `len` compte les octets.
+- Une `string` est une **suite d'octets immuable**, en principe du texte UTF-8. `len` compte les octets.
 - `s[i]` donne un `byte` ; `for i, r := range s` donne des **runes**, avec `i` en octets.
 - `byte` = `uint8` (donnée brute), `rune` = `int32` (point de code Unicode).
 - La concaténation en boucle est **quadratique** : `strings.Builder`.
-- Les conversions `[]byte(s)` et `[]rune(s)` **allouent et copient**.
+- Les conversions `[]byte(s)` et `[]rune(s)` **allouent et copient**, sauf optimisation du compilateur.
 - `string(nombre)` n'est pas `strconv.Itoa(nombre)`.
 
 🧵 **Fil rouge :** cette leçon ajoute une ligne au tableau *[Copié ou partagé ?](../../ressources/copie-ou-partage.md)* — c'est le moment de le relire.

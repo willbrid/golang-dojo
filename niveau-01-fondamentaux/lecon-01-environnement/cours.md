@@ -28,8 +28,9 @@ où Python en écrit une — c'est un choix assumé, pas un oubli.
 > instructions machine **avant** l'exécution, dans un fichier exécutable. Python ou
 > JavaScript sont *interprétés* : un programme lit le code et l'exécute au vol, il doit
 > donc être installé sur la machine cible. Conséquence pratique énorme : un binaire Go
-> compilé se copie sur un serveur nu et fonctionne — **aucun runtime, aucune dépendance à
-> installer**. C'est la raison n°1 pour laquelle Go domine dans les conteneurs et le
+> compilé se copie sur un serveur nu et fonctionne — **aucun runtime Go à installer**. (Une
+> nuance : si cgo est actif, un programme qui utilise le réseau peut dépendre de la
+> bibliothèque C du système ; `CGO_ENABLED=0` l'évite, niveau 12.) C'est la raison n°1 pour laquelle Go domine dans les conteneurs et le
 > DevOps : Docker, Kubernetes et Terraform sont écrits en Go.
 >
 > *Statiquement typé* signifie que le type de chaque variable est connu et vérifié à la
@@ -46,7 +47,8 @@ MODULE   = une unité de versionnement et de dépendances. Un dépôt git, en g�
            Exemple : github.com/willbrid/golang-dojo
 
   PACKAGE = un répertoire. Tous les fichiers .go d'un même répertoire appartiennent
-            au même package. C'est l'unité de compilation et de visibilité.
+            au même package (seule exception : les tests « package xxx_test »,
+            niveau 5). C'est l'unité de compilation et de visibilité.
             Exemple : le package « calc » dans le répertoire calc/
 
     FICHIER = un simple découpage de confort. Aucune importance sémantique : couper un
@@ -120,7 +122,7 @@ go run . Willbrid   # → Bonjour, Willbrid !
 | `func greeting(name string) string` | Le **nom vient avant le type** (`name string`, pas `string name`). C'est l'inverse du C/Java, et c'est délibéré : ça se lit de gauche à droite. Le `string` final est le type de retour. |
 | `fmt.Sprintf` | Construit une chaîne formatée et la **retourne** (le `S` = *String*). `fmt.Printf` l'écrirait sur la sortie standard. `%s` est un verbe de formatage remplacé par la valeur. |
 | `func main()` | Signature imposée : **aucun paramètre, aucune valeur de retour**. On ne reçoit pas `argv` en paramètre comme en C — on lit `os.Args`. Le programme s'arrête quand `main` retourne. |
-| `args := os.Args[1:]` | `:=` est la **déclaration courte** : elle déclare la variable *et* déduit son type. Utilisable uniquement dans une fonction. `[1:]` est un **slice** : « du 1ᵉʳ élément jusqu'à la fin ». |
+| `args := os.Args[1:]` | `:=` est la **déclaration courte** : elle déclare la variable *et* déduit son type. Utilisable uniquement dans une fonction. `[1:]` est un **découpage** : « de l'indice 1 (le deuxième élément) jusqu'à la fin ». |
 | `len(args)` | Fonction intégrée (*builtin*). Pas de méthode `.length` : `len()` est universelle. |
 | minuscule vs majuscule | `greeting` → **non exporté**, invisible hors du package. `Println` → **exporté**. En Go, la casse de la première lettre *est* le modificateur de visibilité : il n'existe pas de mot-clé `public`/`private`. |
 
@@ -132,7 +134,7 @@ go build                  # compile et produit un binaire dans le répertoire co
 go build -o bin/hello .   # …à l'emplacement choisi.
 go fmt ./...              # reformate selon LE style Go officiel. Non négociable.
 go vet ./...              # analyse statique : bugs probables que le compilateur laisse passer.
-go test ./...             # exécute les tests (niveau 3).
+go test ./...             # exécute les tests (niveau 5).
 go doc fmt.Sprintf        # documentation dans le terminal.
 go mod tidy               # synchronise go.mod avec les imports réellement utilisés.
 ```
@@ -159,18 +161,23 @@ module exemple.com/hello
 go 1.27
 ```
 
+- La valeur que `go mod init` écrit sur la ligne `go` dépend du Go installé : il peut s'agir de
+  la version complète (`go 1.27.5`), et Go 1.26 écrit même `go 1.25.0`, une version plus
+  ancienne que la sienne. Pour fixer celle de cette formation : `go mod edit -go=1.27`.
 - La ligne `module` définit le **chemin d'import racine**. Convention : l'URL du dépôt
   sans `https://`. Elle n'a pas besoin d'exister réellement tant que le module n'est pas
   publié, mais autant prendre l'habitude.
 - La ligne `go 1.27` n'est **pas** « la version qui compile ». C'est la version du
   **langage** demandée : elle active les fonctionnalités de 1.27 et sert de contrat de
   compatibilité. Un Go 1.28 compilera ce module en respectant la sémantique 1.27.
+  Depuis Go 1.21, c'est aussi la version **minimale** requise : une chaîne d'outils plus
+  ancienne refuse de compiler le module (ou télécharge une version suffisante).
 
 ## Erreurs fréquentes
 
-1. **Créer un fichier `.go` sans `go.mod`** → `go: cannot find main module`. Réflexe : toujours `go mod init <chemin>` d'abord.
+1. **Lancer `go build` ou `go run .` sans `go.mod`** → `go: go.mod file not found in current directory or any parent directory`. (`go run main.go`, avec un nom de fichier, fonctionne.) Réflexe : toujours `go mod init <chemin>` d'abord.
 2. **Importer un package sans l'utiliser** → `"os" imported and not used`. Ce n'est pas un avertissement, c'est une **erreur bloquante**. Idem pour une variable locale déclarée et jamais lue.
-3. **Croire que `go run .` produit un binaire.** Non : il compile dans un répertoire temporaire et jette le résultat. C'est `go build` qui produit un fichier.
+3. **Croire que `go run .` laisse un binaire dans le répertoire.** Non : il compile hors du répertoire courant et exécute le résultat (conservé dans le cache de compilation depuis Go 1.24, pour accélérer les relances). C'est `go build` qui produit un fichier.
 4. **Mettre l'accolade ouvrante à la ligne suivante :**
    ```go
    func main()

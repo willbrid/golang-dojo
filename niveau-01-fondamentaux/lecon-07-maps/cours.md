@@ -17,7 +17,7 @@ m1 := make(map[string]int)    // vide et utilisable
 m2 := make(map[string]int, 100) // avec une taille estimée : évite des réallocations
 m3 := map[string]int{         // littéral
 	"alice": 30,
-	"bob":   25,             // virgule finale OBLIGATOIRE
+	"bob":   25,             // virgule OBLIGATOIRE quand } est à la ligne suivante
 }
 ```
 
@@ -79,7 +79,7 @@ clear(m)               // Go 1.21+ : vide la map en gardant sa capacité
 
 ```go
 for k, v := range m {
-	fmt.Println(k, v)     // ordre différent à CHAQUE exécution
+	fmt.Println(k, v)     // ordre imprévisible, qui peut changer à CHAQUE parcours
 }
 ```
 
@@ -130,16 +130,16 @@ Au niveau 2 s'ajouteront les **structs** (comparables si tous leurs champs le so
 dynamique n'est pas comparable).
 
 Une subtilité à connaître dès maintenant : `NaN` comme clé flottante est pathologique,
-puisque `NaN != NaN` — la valeur devient irrécupérable. Ne jamais utiliser de flottants en
-clés.
+puisque `NaN != NaN` — l'entrée ne peut plus être ni lue ni supprimée par sa clé (seuls
+`range` et `clear` l'atteignent). Éviter les flottants en clés.
 
 ### Ce qu'une map n'est pas
 
 - **Pas ordonnée**, ni par insertion ni par clé.
 - **Pas sûre en concurrence.** Deux goroutines qui écrivent simultanément déclenchent
   `fatal error: concurrent map writes` — une erreur fatale non récupérable, pas une panique
-  ordinaire. Le runtime détecte volontairement ce cas. Solutions au niveau 4 : `sync.Mutex`
-  ou `sync.Map`.
+  ordinaire. Le runtime détecte ce cas **quand il le peut**, sans garantie. Solutions au niveau 6 :
+  `sync.Mutex` ou `sync.Map`.
 - **Pas adressable** : `&m["k"]` ne compile pas, et `m["k"].Field = 1` non plus quand la
   valeur est une struct. Il faut lire, modifier, réécrire — ou stocker des pointeurs
   (`map[string]*User`).

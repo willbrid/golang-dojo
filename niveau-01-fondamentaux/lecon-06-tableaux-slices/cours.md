@@ -59,8 +59,8 @@ var s4 []int                         // nil          len=0 cap=0
 
 Le slice `nil` mérite une note : il est **parfaitement utilisable**. `len(nil slice)` vaut
 0, `range` dessus ne fait rien, `append` fonctionne. `var s []int` est donc l'idiome
-préféré à `s := []int{}` — même comportement, aucune allocation. Seule différence
-observable : `s == nil` est vrai pour l'un, faux pour l'autre (et l'encodage JSON produit
+préféré à `s := []int{}` — même comportement, moins à lire. (Ni l'un ni l'autre n'alloue de
+tableau.) Seule différence observable : `s == nil` est vrai pour l'un, faux pour l'autre (et l'encodage JSON produit
 `null` au lieu de `[]`).
 
 ### Découper : `s[low:high]`
@@ -105,7 +105,7 @@ copie les éléments**, et retourne un slice pointant vers ce nouveau tableau.
 D'où l'obligation absolue de réaffecter :
 
 ```go
-append(s, 1)         // ← INUTILE, le résultat est jeté ; go vet le signale
+append(s, 1)         // ← ERREUR de compilation : append(s, 1) … is not used
 s = append(s, 1)     // ← correct
 ```
 
@@ -170,7 +170,7 @@ slices.BinarySearch(s, v)      slices.Compact(s)   // retire les doublons ADJACE
 
 Avant Go 1.21 il fallait tout écrire à la main ou passer par `sort.Slice`. Beaucoup de code
 et de tutoriels en ligne datent d'avant : **connaître `slices` est un marqueur de code
-moderne**. On y reviendra au niveau 2 (ces fonctions sont génériques).
+moderne**. On y reviendra au niveau 3 (ces fonctions sont génériques).
 
 ## Exemple
 
@@ -264,13 +264,13 @@ func main() {
 
 ## Erreurs fréquentes
 
-1. **Oublier `s = append(s, x)`.** Le résultat est perdu. `go vet` le détecte.
+1. **Oublier `s = append(s, x)`.** `append(s, x)` seul ne compile pas ; affecter le résultat à une **autre** variable (`t := append(s, x)`) compile, et laisse `s` à son ancienne longueur.
 2. **Croire qu'un sous-slice copie.** Il partage. Toujours.
 3. **`append` sur un sous-slice** qui écrase les éléments suivants de l'original. Parade : `s[a:b:b]`.
 4. **`copy(dst, src)` avec `dst` non alloué** : copie 0 élément, silencieusement.
 5. **Retourner `data[:n]` d'un gros buffer** : empêche le GC de libérer le reste.
 6. **Comparer deux slices avec `==`** : ne compile pas (sauf contre `nil`). Utiliser `slices.Equal`.
-7. **`s := []int{}` par réflexe** : préférer `var s []int`, qui n'alloue rien.
+7. **`s := []int{}` par réflexe** : préférer `var s []int`, la forme recommandée par les *Go Code Review Comments* — sauf si l'on tient au `[]` en JSON.
 8. **Modifier un slice pendant un `range`** : la longueur est figée au début de la boucle.
 9. **Utiliser un tableau `[N]int` en paramètre de fonction** : copie complète à chaque appel. Passer un slice.
 

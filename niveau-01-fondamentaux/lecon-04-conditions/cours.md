@@ -79,8 +79,8 @@ func process(u *User) error {
 }
 ```
 
-La règle, formulée dans *Effective Go* : **le chemin heureux reste aligné à gauche**, les
-cas d'erreur sortent immédiatement. On lit la fonction en diagonale sans dérouler
+La règle, énoncée par *Effective Go* et les *Go Code Review Comments* : **le chemin heureux
+reste aligné à gauche**, les cas d'erreur sortent immédiatement. On lit la fonction en diagonale sans dérouler
 mentalement une pile de `else`. Un `else` après un `return` est presque toujours du bruit —
 c'est l'une des remarques les plus fréquentes en revue de code Go.
 
@@ -139,8 +139,8 @@ personnalisés — et il existe une forme spéciale, le **switch de type**
 
 ### `goto` : il existe, on ne s'en sert pas
 
-Go possède `goto`, restreint à la fonction courante et interdit de sauter par-dessus une
-déclaration de variable. En pratique, on ne le rencontre presque que dans du code généré et
+Go possède `goto`, restreint à la fonction courante, avec interdiction de sauter par-dessus
+une déclaration de variable ou à l'intérieur d'un autre bloc. En pratique, on ne le rencontre presque que dans du code généré et
 dans quelques boucles très chaudes de la bibliothèque standard. Le connaître suffit ; les
 labels sur les boucles (leçon 5) couvrent les besoins légitimes.
 
@@ -223,6 +223,11 @@ func triangle(a, b, c int) string {
 }
 
 func main() {
+	if len(os.Args) < 2 { // sans ce test, os.Args[1] paniquerait
+		fmt.Fprintln(os.Stderr, "usage : go run . <note>")
+		os.Exit(2)
+	}
+
 	if g, err := grade(os.Args[1]); err != nil {
 		fmt.Fprintf(os.Stderr, "refusé : %v\n", err)
 		os.Exit(1)
@@ -282,8 +287,8 @@ func main() {
 - `if` sans parenthèses, accolades obligatoires, condition **strictement booléenne**.
 - L'instruction d'initialisation (`if v, ok := …; ok`) limite la portée : idiome n°1 de Go.
 - **Early return** : les erreurs sortent tôt, le cas normal reste à gauche, pas d'`else`.
-- `switch` **n'a pas** de `break` implicite à écrire ; plusieurs valeurs par cas ; il
-  fonctionne sans expression.
+- Dans un `switch`, le `break` est **implicite** : rien à écrire. Plusieurs valeurs par cas ;
+  il fonctionne sans expression.
 - Les cas d'un `switch` sans expression sont évalués **dans l'ordre**.
 
 ➡️ [Exercices](exercices.md)
