@@ -22,10 +22,14 @@ Mesuré, somme du champ `Price` de 10 000 livres :
 
 | Méthode | Temps | Rapport |
 |---|---|---|
-| boucle directe, dans une fonction | 13,5 µs | 1 |
-| générique `SumBy(books, func(b Book) float64 { return b.Price })` | 13,5 µs | 1 |
-| réflexion, index du champ calculé une fois (`FieldByIndex`) | ≈ 105 µs | ≈ 8 |
-| réflexion, `FieldByName("Price")` à chaque élément | ≈ 680 µs | ≈ 50 |
+| boucle directe, dans une fonction | ≈ 13 µs | 1 |
+| générique, fonction qui reçoit un **pointeur** (`func(b *Book) float64`) | ≈ 13 µs | 1 |
+| générique, fonction qui reçoit une **copie** (`func(b Book) float64`) | ≈ 28 µs | ≈ 2 |
+| réflexion, index du champ calculé une fois (`FieldByIndex`) | ≈ 105 à 135 µs | ≈ 8 à 10 |
+| réflexion, `FieldByName("Price")` à chaque élément | ≈ 680 à 770 µs | ≈ 50 à 60 |
+
+(La ligne « copie » dépend de la taille de la struct, ici 72 octets : c'est la copie à chaque tour qui
+coûte, pas le générique.)
 
 Et, pour produire les destinations d'un `Scan` (leçon N8 L2) d'une struct de 5 champs :
 
@@ -46,11 +50,103 @@ D'où vient le coût :
 - **l'absence d'optimisation** : pas d'*inlining* ni de suppression des vérifications de bornes à
   travers un code réflexif.
 
-Remarque de méthode : une première mesure, avec la boucle « directe » écrite dans le corps du
-benchmark sur une variable **globale**, donnait 30 µs — plus lent que la version générique. Placée dans
-une fonction qui reçoit la slice en paramètre, elle tombe à 13,5 µs. Un benchmark mesure le code **tel
-qu'il est compilé** ; écrire le code mesuré comme il le serait en vrai, dans une fonction. Le niveau 11
-revient sur ces pièges.
+Remarque de méthode : la même boucle « directe », écrite **entre les accolades** de `for b.Loop()`, prend
+≈ 27 µs, deux fois plus que dans une fonction. La documentation de `testing.B.Loop` l'explique : les
+variables affectées dans le corps de cette boucle sont gardées en vie, pour que le compilateur ne supprime
+pas le code mesuré. Ici la somme est affectée 10 000 fois par tour, et la précaution coûte plus que
+l'addition. Le corps d'une fonction **appelée** depuis la boucle n'est pas concerné. Un benchmark mesure le
+code **tel qu'il est compilé** ; écrire le code mesuré comme il le serait en vrai, dans une fonction. Le
+niveau 11 revient sur ces pièges.
+
+Le programme mesure lui-même, avec `testing.Benchmark`, et n'affiche que des comparaisons larges : les durées exactes changent d'une machine à l'autre.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"flag"
+	"fmt"
+	"reflect"
+	"testing"
+)
+
+type Book struct {
+	ID            int64
+	Title, Author string
+	Price         float64
+}
+
+func direct(bs []Book) (s float64) {
+	for i := range bs {
+		s += bs[i].Price
+	}
+	return s
+}
+
+func byIndex(bs []Book) (s float64) {
+	f, _ := reflect.TypeFor[Book]().FieldByName("Price") // une seule recherche
+	v := reflect.ValueOf(bs)
+	for i := range v.Len() {
+		s += v.Index(i).FieldByIndex(f.Index).Float()
+	}
+	return s
+}
+
+func byName(bs []Book) (s float64) {
+	v := reflect.ValueOf(bs)
+	for i := range v.Len() {
+		s += v.Index(i).FieldByName("Price").Float() // une recherche par élément
+	}
+	return s
+}
+
+var (
+	sink    float64
+	sinkAny any
+)
+
+func measure(f func([]Book) float64, bs []Book) float64 {
+	r := testing.Benchmark(func(b *testing.B) {
+		for b.Loop() {
+			sink = f(bs)
+		}
+	})
+	return float64(r.NsPerOp())
+}
+
+func main() {
+	testing.Init() // enregistre les options de test, dont la durée des mesures
+	if err := flag.Set("test.benchtime", "200ms"); err != nil {
+		panic(err)
+	}
+	books := make([]Book, 10_000)
+	for i := range books {
+		books[i].Price = float64(i % 10)
+	}
+	fmt.Println("mêmes sommes :", direct(books) == byIndex(books) && direct(books) == byName(books))
+
+	d, i, n := measure(direct, books), measure(byIndex, books), measure(byName, books)
+	fmt.Println("par index, au moins 3 fois plus lent que direct :", i > 3*d)
+	fmt.Println("par nom, au moins 3 fois plus lent que par index :", n > 3*i)
+
+	// Interface() range la valeur dans un any : une copie allouée pour une struct.
+	v := reflect.ValueOf(books).Index(0)
+	fmt.Println("allocations, Float()             :", testing.AllocsPerRun(100, func() { sink = v.Field(3).Float() }))
+	fmt.Println("allocations, Interface() (struct) :", testing.AllocsPerRun(100, func() { sinkAny = v.Interface() }))
+}
+```
+
+Sortie :
+
+```
+mêmes sommes : true
+par index, au moins 3 fois plus lent que direct : true
+par nom, au moins 3 fois plus lent que par index : true
+allocations, Float()             : 0
+allocations, Interface() (struct) : 1
+```
 
 ### Alternative 1 : les génériques
 
@@ -67,11 +163,89 @@ func SumBy[T any](xs []T, f func(T) float64) float64 {
 }
 ```
 
-Vérifié à la compilation, aussi rapide que le code direct (mesuré), lisible. Ce que les génériques **ne
-savent pas** faire : parcourir les champs d'un type, lire ses balises, se brancher sur sa structure. Dès
+Vérifié à la compilation, lisible, et sans le coût de la réflexion. Une réserve, visible dans le tableau :
+`f(x)` reçoit une **copie** de l'élément. Pour de grosses structs, une variante qui passe l'adresse
+(`f func(*T) float64`, appelée avec `f(&xs[i])`) retrouve le temps de la boucle directe.
+
+Ce que les génériques **ne savent pas** faire : parcourir les champs d'un type, lire ses balises, se brancher sur sa structure. Dès
 que le code dépend de la **forme** du type (`Book` a cinq champs, dont `CreatedAt` qui s'appelle
 `created_at` en base), il faut soit de la réflexion à l'exécution, soit de la génération de code à la
 compilation.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"cmp"
+	"fmt"
+	"reflect"
+	"slices"
+)
+
+type Book struct {
+	Title string
+	Price float64
+}
+
+// AVANT : any et réflexion. Tout est accepté à la compilation.
+func sumByField(xs any, field string) float64 {
+	v, s := reflect.ValueOf(xs), 0.0
+	for i := range v.Len() {
+		s += v.Index(i).FieldByName(field).Float()
+	}
+	return s
+}
+
+// MAINTENANT : la fonction dit où est la donnée.
+func SumBy[T any](xs []T, f func(T) float64) float64 {
+	s := 0.0
+	for _, x := range xs {
+		s += f(x)
+	}
+	return s
+}
+
+// Variante sans copie des éléments, pour les grosses structs.
+func SumByPtr[T any](xs []T, f func(*T) float64) float64 {
+	s := 0.0
+	for i := range xs {
+		s += f(&xs[i])
+	}
+	return s
+}
+
+func MaxBy[T any, K cmp.Ordered](xs []T, key func(T) K) T {
+	return slices.MaxFunc(xs, func(a, b T) int { return cmp.Compare(key(a), key(b)) })
+}
+
+func main() {
+	books := []Book{{"Nana", 8.5}, {"Germinal", 12}, {"La Curée", 9.5}}
+	fmt.Println(sumByField(books, "Price"), SumBy(books, func(b Book) float64 { return b.Price }),
+		SumByPtr(books, func(b *Book) float64 { return b.Price }))
+	fmt.Println(MaxBy(books, func(b Book) float64 { return b.Price }), MaxBy(books, func(b Book) string { return b.Title }))
+
+	// Une faute de frappe : panique d'un côté, refus du compilateur de l'autre.
+	func() {
+		defer func() { fmt.Println("panique :", recover()) }()
+		sumByField(books, "Prix")
+	}()
+	// SumBy(books, func(b Book) float64 { return b.Prix }) // ERREUR : b.Prix undefined (type Book has no field or method Prix)
+
+	// La limite : dans une fonction générique, T n'a pas de champs. Il faut les demander à l'appelant (f), ou réfléchir.
+	fmt.Println(SumBy([]string{"a", "bcd"}, func(s string) float64 { return float64(len(s)) }))
+}
+```
+
+Sortie :
+
+```
+30 30 30
+{Germinal 12} {Nana 8.5}
+panique : reflect: call of reflect.Value.Float on zero Value
+4
+```
 
 ### Alternative 2 : générer le code
 
@@ -98,6 +272,124 @@ Conventions de l'outillage Go :
 C'est la technique de `stringer` (méthodes `String()` pour les constantes), de `sqlc` (N8 L8), des
 générateurs de code Protobuf et gRPC (N7 L12).
 
+Un petit générateur complet, qui lit un source **en mémoire** et affiche ce qu'il produit : une méthode `Diff` qui nomme les champs modifiés. Un vrai générateur lirait le fichier et écrirait le résultat à côté, comme `dbgen` plus bas.
+
+`ast.IsGenerated` applique la règle officielle : une ligne de la forme `^// Code generated .* DO NOT EDIT\.$`, avant la clause `package`. Un mot de travers, et le fichier passe pour écrit à la main.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"go/ast"
+	"go/format"
+	"go/parser"
+	"go/token"
+	"text/template"
+)
+
+const source = `package shop
+
+type Book struct {
+	Title, Author string
+	Price         float64
+	stock         int
+}
+`
+
+var tmpl = template.Must(template.New("diff").Parse(`// Code generated by diffgen; DO NOT EDIT.
+
+package {{.Package}}
+
+// Diff rend le nom des champs exportés qui diffèrent.
+func (x {{.Type}}) Diff(y {{.Type}}) []string {
+var out []string
+{{range .Fields}}if x.{{.}} != y.{{.}} { out = append(out, "{{.}}") }
+{{end}}return out
+}
+`))
+
+func generate(src, typeName string) ([]byte, error) {
+	f, err := parser.ParseFile(token.NewFileSet(), "book.go", src, parser.SkipObjectResolution)
+	if err != nil {
+		return nil, err
+	}
+	var fields []string
+	for n := range ast.Preorder(f) { // itérateur sur tous les nœuds (Go 1.23)
+		ts, ok := n.(*ast.TypeSpec)
+		if !ok || ts.Name.Name != typeName {
+			continue
+		}
+		st, ok := ts.Type.(*ast.StructType)
+		if !ok {
+			return nil, fmt.Errorf("%s n'est pas une struct", typeName)
+		}
+		for _, fl := range st.Fields.List {
+			for _, name := range fl.Names { // « Title, Author string » : un champ de l'AST, deux noms
+				if name.IsExported() {
+					fields = append(fields, name.Name)
+				}
+			}
+		}
+	}
+	if len(fields) == 0 {
+		return nil, fmt.Errorf("type %s introuvable, ou sans champ exporté", typeName)
+	}
+	var buf bytes.Buffer
+	data := map[string]any{"Package": f.Name.Name, "Type": typeName, "Fields": fields}
+	if err := tmpl.Execute(&buf, data); err != nil {
+		return nil, err
+	}
+	return format.Source(buf.Bytes())
+}
+
+func isGenerated(src string) bool {
+	f, err := parser.ParseFile(token.NewFileSet(), "x.go", src, parser.ParseComments)
+	return err == nil && ast.IsGenerated(f)
+}
+
+func main() {
+	code, err := generate(source, "Book")
+	if err != nil {
+		panic(err)
+	}
+	fmt.Print(string(code))
+	fmt.Println("---")
+	_, err = generate(source, "Author")
+	fmt.Println(err)
+	fmt.Println("reconnu comme généré :", isGenerated(string(code)), isGenerated("// Generated by diffgen, do not edit\n\npackage shop\n"))
+}
+```
+
+Sortie :
+
+```
+// Code generated by diffgen; DO NOT EDIT.
+
+package shop
+
+// Diff rend le nom des champs exportés qui diffèrent.
+func (x Book) Diff(y Book) []string {
+	var out []string
+	if x.Title != y.Title {
+		out = append(out, "Title")
+	}
+	if x.Author != y.Author {
+		out = append(out, "Author")
+	}
+	if x.Price != y.Price {
+		out = append(out, "Price")
+	}
+	return out
+}
+---
+type Author introuvable, ou sans champ exporté
+reconnu comme généré : true false
+```
+
 ### Choisir
 
 | Situation | Outil |
@@ -111,6 +403,87 @@ générateurs de code Protobuf et gRPC (N7 L12).
 Coûts cachés à mettre dans la balance : la réflexion déplace les erreurs de la compilation vers
 l'exécution ; la génération ajoute une étape de construction et un outil à maintenir ; les génériques
 peuvent rendre les signatures difficiles à lire s'ils sont empilés.
+
+Un même besoin, « décrire une valeur », avec quatre outils. Chacun est le bon… pour une situation différente.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"reflect"
+	"strings"
+)
+
+type Book struct {
+	Title string
+	Price float64
+}
+type Shelf struct{ Count int }
+
+// 1. Interface : chaque type sait se décrire.
+type Describer interface{ Describe() string }
+
+func (b Book) Describe() string { return "livre " + b.Title }
+
+// 2. switch de types : une liste courte et fermée.
+func describeScalar(v any) string {
+	switch v := v.(type) {
+	case int:
+		return fmt.Sprint("entier ", v)
+	case string:
+		return "texte " + v
+	default:
+		return fmt.Sprintf("non géré : %T", v)
+	}
+}
+
+// 3. Générique : même algorithme pour tout T, la description d'un élément vient de l'appelant.
+func DescribeAll[T any](xs []T, f func(T) string) string {
+	var parts []string
+	for _, x := range xs {
+		parts = append(parts, f(x))
+	}
+	return strings.Join(parts, " + ")
+}
+
+// 4. Réflexion : un type jamais vu, dont on lit la forme.
+func describeAny(v any) string {
+	rv := reflect.ValueOf(v)
+	if rv.Kind() != reflect.Struct {
+		return fmt.Sprint(v)
+	}
+	var parts []string
+	for f, fv := range rv.Fields() { // Go 1.26
+		if f.IsExported() {
+			parts = append(parts, fmt.Sprintf("%s=%v", f.Name, fv))
+		}
+	}
+	return rv.Type().Name() + "{" + strings.Join(parts, ", ") + "}"
+}
+
+func main() {
+	b := Book{"Nana", 8.5}
+	var d Describer = b
+	fmt.Println("interface :", d.Describe())
+	// d = Shelf{} // ERREUR : Shelf does not implement Describer (missing method Describe)
+	fmt.Println("switch    :", describeScalar(3), "|", describeScalar("x"), "|", describeScalar(b))
+	fmt.Println("générique :", DescribeAll([]Book{b, {"Germinal", 12}}, Book.Describe))
+	fmt.Println("réflexion :", describeAny(b), "|", describeAny(Shelf{4}))
+	// 5. La génération écrirait le corps de Describe à la place du développeur : voir la section précédente.
+}
+```
+
+Sortie :
+
+```
+interface : livre Nana
+switch    : entier 3 | texte x | non géré : main.Book
+générique : livre Nana + livre Germinal
+réflexion : Book{Title=Nana, Price=8.5} | Shelf{Count=4}
+```
 
 ## Exemple
 
@@ -390,8 +763,83 @@ BenchmarkScanDest/reflexion-cache-8    176.4  ns/op     80 B/op    1 allocs/op
 5. **Un générateur qui produit du code mal formé** sans `format.Source` pour le signaler.
 6. **Optimiser la réflexion sans mesure** : souvent le coût est ailleurs (réseau, base, analyse de texte,
    comme dans le décodeur CSV de la leçon 2).
-7. **Écrire le code mesuré directement dans le corps du benchmark** sur des globales : la mesure ne
-   représente pas le code réel.
+7. **Écrire une boucle serrée directement dans le corps de `for b.Loop()`** : les variables affectées y sont
+   gardées en vie, et la mesure ne représente pas le code réel. L'écrire dans une fonction.
+
+Les erreurs 1 et 2, côte à côte avec leur correction.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"reflect"
+	"slices"
+	"sync"
+	"testing"
+)
+
+// 1. FAUTE : de la réflexion pour un algorithme que les génériques expriment.
+func containsReflect(xs, x any) bool {
+	v := reflect.ValueOf(xs)
+	for i := range v.Len() {
+		if reflect.DeepEqual(v.Index(i).Interface(), x) {
+			return true
+		}
+	}
+	return false
+}
+
+type Book struct {
+	ID    int64  `db:"id"`
+	Title string `db:"title"`
+}
+
+// 2. FAUTE : le type est réanalysé à chaque appel.
+func columns(t reflect.Type) []string {
+	var out []string
+	for f := range t.Fields() {
+		if c, ok := f.Tag.Lookup("db"); ok {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+var cache sync.Map // reflect.Type → []string
+
+func columnsCached(t reflect.Type) []string {
+	if c, ok := cache.Load(t); ok {
+		return c.([]string)
+	}
+	c, _ := cache.LoadOrStore(t, columns(t))
+	return c.([]string)
+}
+
+func main() {
+	ids := []int64{1, 2, 3}
+	fmt.Println("réflexion :", containsReflect(ids, 2), "(2 est un int, pas un int64 : faux, sans un mot)")
+	fmt.Println("générique :", slices.Contains(ids, 2)) // 2 devient un int64 à la compilation
+	// slices.Contains(ids, "2") // ERREUR : cannot use "2"
+
+	t := reflect.TypeFor[Book]()
+	fmt.Println(columns(t), slices.Equal(columns(t), columnsCached(t)))
+	fmt.Println("sans cache, alloue à chaque appel :", testing.AllocsPerRun(100, func() { columns(t) }) > 0)
+	fmt.Println("avec cache, allocations           :", testing.AllocsPerRun(100, func() { columnsCached(t) }))
+}
+```
+
+Sortie :
+
+```
+réflexion : false (2 est un int, pas un int64 : faux, sans un mot)
+générique : true
+[id title] true
+sans cache, alloue à chaque appel : true
+avec cache, allocations           : 0
+```
 
 ## Bonnes pratiques Go
 
@@ -401,12 +849,85 @@ BenchmarkScanDest/reflexion-cache-8    176.4  ns/op     80 B/op    1 allocs/op
 - Un test qui compare la sortie générée à une référence (réflexive ou écrite à la main).
 - Mesurer (N5 L6) avant et après ; ne garder que ce qui change la mesure de façon significative.
 
+Quand la réflexion est nécessaire, la concentrer dans la **préparation** : le champ est cherché et vérifié une fois, et le reste du programme ne voit qu'une fonction typée.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"reflect"
+)
+
+type Book struct {
+	Title string  `col:"title"`
+	Price float64 `col:"price"`
+}
+
+// Getter cherche UNE FOIS le champ de T marqué col:"name" et vérifie son type.
+func Getter[T, V any](name string) (func(*T) V, error) {
+	t := reflect.TypeFor[T]()
+	if t.Kind() != reflect.Struct {
+		return nil, fmt.Errorf("%s n'est pas une struct", t)
+	}
+	for f := range t.Fields() {
+		if f.Tag.Get("col") != name || !f.IsExported() {
+			continue
+		}
+		if want := reflect.TypeFor[V](); f.Type != want {
+			return nil, fmt.Errorf("colonne %q : %s, pas %s", name, f.Type, want)
+		}
+		i := f.Index[0]
+		return func(x *T) V { // accès par index
+			v, _ := reflect.TypeAssert[V](reflect.ValueOf(x).Elem().Field(i))
+			return v
+		}, nil
+	}
+	return nil, fmt.Errorf("%s n'a pas de colonne %q", t, name)
+}
+
+func main() {
+	price, err := Getter[Book, float64]("price")
+	if err != nil {
+		panic(err)
+	}
+	books := []Book{{"Nana", 8.5}, {"Germinal", 12}}
+	total := 0.0
+	for i := range books {
+		total += price(&books[i]) // aucune erreur possible ici
+	}
+	fmt.Println("total :", total)
+
+	// Comparer à une référence écrite à la main : le test qui protège du décalage.
+	for i := range books {
+		fmt.Println(books[i].Title, price(&books[i]) == books[i].Price)
+	}
+
+	_, err = Getter[Book, float64]("prix")
+	fmt.Println(err)
+	_, err = Getter[Book, int]("price")
+	fmt.Println(err)
+}
+```
+
+Sortie :
+
+```
+total : 20.5
+Nana true
+Germinal true
+main.Book n'a pas de colonne "prix"
+colonne "price" : float64, pas int
+```
+
 ## Ce que je dois retenir
 
 - La réflexion coûte de ×8 à ×50 (et plus) par rapport au code direct ; l'essentiel du coût est
   l'analyse du type, que le cache supprime.
-- Génériques : même code, types différents, coût nul à l'exécution — mais aucun accès à la structure du
-  type.
+- Génériques : même code, types différents, sans le coût de la réflexion (attention seulement aux copies
+  de grosses structs) — mais aucun accès à la structure du type.
 - Génération : le travail de la réflexion fait une fois, avant la compilation ; code ordinaire, vérifié,
   rapide.
 - `go generate` n'est pas lancé par `go build` : le code généré est versionné et vérifié en CI.
