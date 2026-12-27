@@ -26,8 +26,10 @@ qui ne change pas ? Que donne `==` entre la valeur relue et la même valeur `.UT
 
 **E5 — Un tableau PostgreSQL.**
 Ajouter à la table une colonne `authors text[] NOT NULL DEFAULT '{}'`. L'écrire avec un `[]string` en
-paramètre, et la relire : d'abord dans un `[]string` directement (message ?), puis avec
-`pgtype.NewMap().SQLScanner`. Quand préférer `text[]` à `jsonb` ?
+paramètre, et la relire : d'abord dans un `[]string` directement, puis avec
+`pgtype.NewMap().SQLScanner`. Lancer le programme avec la dernière version de pgx, puis après
+`go get github.com/jackc/pgx/v5@v5.10.0` : qu'est-ce qui change, et avec quel message ? Quand préférer
+`text[]` à `jsonb` ?
 
 ---
 

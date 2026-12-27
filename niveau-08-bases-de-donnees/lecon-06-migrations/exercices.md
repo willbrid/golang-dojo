@@ -48,7 +48,8 @@ défaut constant, avec défaut `now()` (volatile ou non ?), `ALTER COLUMN … TY
 4. Ajouter `SET lock_timeout` automatiquement avant chaque migration (valeur configurable), et un
    réessai du migrateur entier (3 fois, attente croissante) sur `55P03`.
 5. Tests : avec `fstest.MapFS`, une migration normale, une `no-transaction`, une qui échoue, une
-   relance après échec.
+   relance après échec, et trois instances qui démarrent ensemble avec un `CREATE INDEX CONCURRENTLY`
+   à appliquer (que devient le verrou `pg_advisory_lock` de l'exemple dans ce cas ?).
 
 ---
 

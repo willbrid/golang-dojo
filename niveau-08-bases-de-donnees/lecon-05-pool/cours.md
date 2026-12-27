@@ -27,6 +27,82 @@ Quand une requête a besoin d'une connexion, le pool :
 Quand la requête rend la connexion (fin du `Scan`, `rows.Close()`, `Commit`…), le pool la garde
 inactive, ou la **ferme** s'il en a déjà assez en réserve (`MaxIdleConns`) ou si elle est trop vieille.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"log"
+	"os"
+	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+)
+
+func show(step string, db *sql.DB) {
+	s := db.Stats()
+	fmt.Printf("%-42s ouvertes=%d utilisées=%d inactives=%d attentes=%d\n",
+		step, s.OpenConnections, s.InUse, s.Idle, s.WaitCount)
+}
+
+func must[T any](v T, err error) T {
+	if err != nil {
+		log.Fatal(err)
+	}
+	return v
+}
+
+func main() {
+	ctx := context.Background()
+	db := must(sql.Open("pgx", os.Getenv("DATABASE_URL")))
+	defer db.Close()
+	db.SetMaxOpenConns(2)
+	db.SetMaxIdleConns(1)
+
+	c1 := must(db.Conn(ctx))
+	show("1. aucune inactive → ouverture", db)
+	c2 := must(db.Conn(ctx))
+	show("2. plafond pas atteint → ouverture", db)
+
+	// 3. Plafond atteint : attente, jusqu'à la fin du contexte…
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	_, err := db.Conn(short)
+	show(fmt.Sprintf("3. attente, puis %v", err), db)
+
+	// … ou jusqu'à ce qu'une connexion soit rendue.
+	time.AfterFunc(50*time.Millisecond, func() { c1.Close() })
+	c3 := must(db.Conn(ctx))
+	show("3. attente, puis connexion rendue", db)
+
+	c2.Close()
+	show("4. rendue → gardée (réserve vide)", db)
+	c3.Close()
+	show("5. rendue → fermée (réserve pleine : 1)", db)
+	fmt.Println("fermées faute de place :", db.Stats().MaxIdleClosed)
+
+	must(db.ExecContext(ctx, `SELECT 1`))
+	show("6. l'inactive est réutilisée", db)
+}
+```
+
+Sortie :
+
+```
+1. aucune inactive → ouverture             ouvertes=1 utilisées=1 inactives=0 attentes=0
+2. plafond pas atteint → ouverture         ouvertes=2 utilisées=2 inactives=0 attentes=0
+3. attente, puis context deadline exceeded ouvertes=2 utilisées=2 inactives=0 attentes=1
+3. attente, puis connexion rendue          ouvertes=2 utilisées=2 inactives=0 attentes=2
+4. rendue → gardée (réserve vide)          ouvertes=2 utilisées=1 inactives=1 attentes=2
+5. rendue → fermée (réserve pleine : 1)    ouvertes=1 utilisées=0 inactives=1 attentes=2
+fermées faute de place : 1
+6. l'inactive est réutilisée               ouvertes=1 utilisées=0 inactives=1 attentes=2
+```
+
 ### Les quatre réglages
 
 | Réglage | Défaut | Rôle |
@@ -58,6 +134,108 @@ Les deux valeurs par défaut sont mauvaises pour un service :
 charge après l'ajout d'un réplica, suit un changement d'adresse DNS ou une bascule de base, et libère la
 mémoire que chaque processus serveur PostgreSQL accumule.
 
+Ce programme isole chaque réglage. Les durées sont minuscules pour rendre l'effet visible : ce ne sont pas des valeurs à copier.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"log"
+	"os"
+	"sync"
+	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+)
+
+func open(ctx context.Context, set func(*sql.DB)) *sql.DB {
+	db, err := sql.Open("pgx", os.Getenv("DATABASE_URL"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	set(db)
+	if err := db.PingContext(ctx); err != nil {
+		log.Fatal(err)
+	}
+	return db
+}
+
+// burst lance n requêtes simultanées.
+func burst(ctx context.Context, db *sql.DB, n int) {
+	var wg sync.WaitGroup
+	for range n {
+		wg.Go(func() {
+			if _, err := db.ExecContext(ctx, `SELECT pg_sleep(0.05)`); err != nil {
+				log.Fatal(err)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func pid(ctx context.Context, db *sql.DB) (n int) {
+	if err := db.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&n); err != nil {
+		log.Fatal(err)
+	}
+	return n
+}
+
+func main() {
+	ctx := context.Background()
+
+	db := open(ctx, func(*sql.DB) {})
+	burst(ctx, db, 8)
+	s := db.Stats()
+	fmt.Printf("défauts        : plafond=%d (0 = illimité) gardées=%d fermées=%d\n",
+		s.MaxOpenConnections, s.Idle, s.MaxIdleClosed)
+	db.Close()
+
+	db = open(ctx, func(db *sql.DB) { db.SetMaxOpenConns(4) })
+	burst(ctx, db, 8)
+	s = db.Stats()
+	fmt.Printf("MaxOpenConns 4 : gardées=%d fermées=%d ont attendu=%d\n", s.Idle, s.MaxIdleClosed, s.WaitCount)
+	db.Close()
+
+	db = open(ctx, func(db *sql.DB) { db.SetMaxOpenConns(4); db.SetMaxIdleConns(4) })
+	burst(ctx, db, 8)
+	s = db.Stats()
+	fmt.Printf("MaxIdleConns 4 : gardées=%d fermées=%d\n", s.Idle, s.MaxIdleClosed)
+	db.Close()
+
+	// Lifetime : l'âge. La connexion trop vieille est remplacée, même si elle sert souvent.
+	db = open(ctx, func(db *sql.DB) { db.SetConnMaxLifetime(100 * time.Millisecond) })
+	before := pid(ctx, db)
+	same := pid(ctx, db) == before
+	time.Sleep(150 * time.Millisecond)
+	fmt.Printf("MaxLifetime    : tout de suite, même connexion=%t ; après 150 ms, même connexion=%t\n",
+		same, pid(ctx, db) == before)
+	db.Close()
+
+	// IdleTime : l'inactivité. Un nettoyeur interne passe au plus une fois par seconde.
+	db = open(ctx, func(db *sql.DB) { db.SetConnMaxIdleTime(100 * time.Millisecond) })
+	fmt.Print("MaxIdleTime    : ouvertes=", db.Stats().OpenConnections)
+	time.Sleep(1500 * time.Millisecond)
+	s = db.Stats()
+	fmt.Println(" ; après 1,5 s sans requête : ouvertes =", s.OpenConnections, "fermées par le délai =", s.MaxIdleTimeClosed)
+	db.Close()
+}
+```
+
+Sortie :
+
+```
+défauts        : plafond=0 (0 = illimité) gardées=2 fermées=6
+MaxOpenConns 4 : gardées=2 fermées=2 ont attendu=4
+MaxIdleConns 4 : gardées=4 fermées=0
+MaxLifetime    : tout de suite, même connexion=true ; après 150 ms, même connexion=false
+MaxIdleTime    : ouvertes=1 ; après 1,5 s sans requête : ouvertes = 0 fermées par le délai = 1
+```
+
 ### Dimensionner
 
 Trois contraintes :
@@ -80,6 +258,71 @@ en lisant les statistiques. Avec pgx natif (`pgxpool`), les réglages s'appellen
 le plus grand de 4 et du nombre de processeurs), `MinConns`, `MaxConnLifetime` (1 h) et
 `MaxConnIdleTime` (30 min), et se passent dans le DSN (`pool_max_conns=20`) ou par `pgxpool.Config`.
 
+Les trois contraintes, en calcul, avec les nombres du texte. `SHOW` lit les limites réelles du serveur.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"log"
+	"os"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+)
+
+// busy : nombre moyen de connexions occupées = débit × durée moyenne d'une requête.
+func busy(queriesPerSecond, avgMillis float64) float64 { return queriesPerSecond * avgMillis / 1000 }
+
+// maxPerInstance : la part de chaque instance, une fois la marge retirée.
+func maxPerInstance(maxConnections, margin, instances int) int {
+	return (maxConnections - margin) / instances
+}
+
+func main() {
+	ctx := context.Background()
+	db, err := sql.Open("pgx", os.Getenv("DATABASE_URL"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+
+	var maxConns, reserved int
+	err = db.QueryRowContext(ctx, `SELECT current_setting('max_connections')::int,
+		current_setting('superuser_reserved_connections')::int`).Scan(&maxConns, &reserved)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("serveur : max_connections =", maxConns, "dont réservées =", reserved)
+
+	fmt.Println("500 requêtes/s de 4 ms   → occupées en moyenne :", busy(500, 4))
+	fmt.Println("500 requêtes/s de 100 ms → occupées en moyenne :", busy(500, 100)) // une requête lente change tout
+
+	const margin = 10 // administration, migrations, outils (réservées comprises)
+	for _, instances := range []int{2, 4, 10, 20} {
+		n := maxPerInstance(maxConns, margin, instances)
+		fmt.Printf("%2d instances → MaxOpenConns ≤ %2d (20 chacune ferait %d : %s)\n", instances, n, 20*instances,
+			map[bool]string{true: "possible", false: "trop"}[20*instances <= maxConns-margin])
+	}
+}
+```
+
+Sortie :
+
+```
+serveur : max_connections = 100 dont réservées = 3
+500 requêtes/s de 4 ms   → occupées en moyenne : 2
+500 requêtes/s de 100 ms → occupées en moyenne : 50
+ 2 instances → MaxOpenConns ≤ 45 (20 chacune ferait 40 : possible)
+ 4 instances → MaxOpenConns ≤ 22 (20 chacune ferait 80 : possible)
+10 instances → MaxOpenConns ≤  9 (20 chacune ferait 200 : trop)
+20 instances → MaxOpenConns ≤  4 (20 chacune ferait 400 : trop)
+```
+
 ### Lire `db.Stats()`
 
 | Champ | Lecture |
@@ -98,6 +341,98 @@ Les compteurs sont **cumulatifs** : on les exporte comme métriques (niveau 12) 
   base (index manquant, leçon 8), pas dans le pool. L'agrandir aggraverait les choses ;
 - `InUse` qui augmente et ne redescend jamais, même la nuit → une fuite.
 
+Les compteurs sont cumulatifs. On prend donc deux relevés, et on compare. Deux situations donnent le même symptôme (`InUse` au plafond, attentes) ; `pg_stat_activity` les distingue.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"log"
+	"os"
+	"sync"
+	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+)
+
+// observe relève les compteurs avant et après load, et l'état vu par le serveur pendant.
+func observe(ctx context.Context, admin *sql.DB, name string, load func(db *sql.DB)) {
+	db, err := sql.Open("pgx", os.Getenv("DATABASE_URL")+"&application_name=l5_"+name)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(3)
+	db.SetMaxIdleConns(3)
+
+	before := db.Stats()
+	done := make(chan struct{})
+	go func() { defer close(done); load(db) }()
+	time.Sleep(200 * time.Millisecond)
+
+	during := db.Stats()
+	var active, idle int
+	err = admin.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE state = 'active'),
+			count(*) FILTER (WHERE state <> 'active')
+		FROM pg_stat_activity WHERE application_name = $1`, "l5_"+name).Scan(&active, &idle)
+	if err != nil {
+		log.Fatal(err)
+	}
+	<-done
+	after := db.Stats()
+	fmt.Printf("%-8s InUse=%d/%d | serveur : %d actives, %d sans travail | nouvelles attentes=%d, attente > 100 ms : %t\n",
+		name, during.InUse, during.MaxOpenConnections, active, idle,
+		after.WaitCount-before.WaitCount, after.WaitDuration-before.WaitDuration > 100*time.Millisecond)
+}
+
+func main() {
+	ctx := context.Background()
+	admin, err := sql.Open("pgx", os.Getenv("DATABASE_URL"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer admin.Close()
+
+	// La base travaille : des requêtes lentes occupent le pool.
+	observe(ctx, admin, "saturee", func(db *sql.DB) {
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Go(func() { db.ExecContext(ctx, `SELECT pg_sleep(0.4)`) })
+		}
+		wg.Wait()
+	})
+
+	// La base ne fait rien : le programme garde des connexions sans s'en servir.
+	observe(ctx, admin, "retenue", func(db *sql.DB) {
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Go(func() {
+				conn, err := db.Conn(ctx)
+				if err != nil {
+					log.Fatal(err)
+				}
+				defer conn.Close()
+				conn.ExecContext(ctx, `SELECT 1`)
+				time.Sleep(400 * time.Millisecond) // un calcul, un appel HTTP…
+			})
+		}
+		wg.Wait()
+	})
+}
+```
+
+Sortie :
+
+```
+saturee  InUse=3/3 | serveur : 3 actives, 0 sans travail | nouvelles attentes=3, attente > 100 ms : true
+retenue  InUse=3/3 | serveur : 0 actives, 3 sans travail | nouvelles attentes=3, attente > 100 ms : true
+```
+
 ### Ce qui retient une connexion
 
 - un `*sql.Rows` non fermé (lu partiellement, `return` anticipé) ;
@@ -112,6 +447,88 @@ dans un handler HTTP, le contexte de la requête se termine quand le handler ren
 `context.Background()`, rien ne vient le libérer : la connexion est perdue pour toujours. Ce filet ne
 remplace pas `defer rows.Close()` : pendant que la requête HTTP dure, la connexion est retenue, et
 sous charge, cela suffit à saturer le pool.
+
+Écrire les quatre fuites est l'exercice E2. Voici l'autre moitié : les quatre formes **correctes**, et le moment exact où chacune rend sa connexion.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"log"
+	"os"
+	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+)
+
+func check(err error) {
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+func main() {
+	ctx := context.Background()
+	db, err := sql.Open("pgx", os.Getenv("DATABASE_URL"))
+	check(err)
+	defer db.Close()
+	inUse := func() int { return db.Stats().InUse }
+
+	rows, err := db.QueryContext(ctx, `SELECT generate_series(1, 3)`)
+	check(err)
+	during := inUse()
+	for rows.Next() {
+	}
+	check(rows.Err())
+	fmt.Println("Rows   : pendant", during, "| lu jusqu'au bout, avant Close", inUse()) // fermé par le dernier Next
+	check(rows.Close())
+
+	var n int
+	row := db.QueryRowContext(ctx, `SELECT 1`)
+	during = inUse()
+	check(row.Scan(&n))
+	fmt.Println("Row    : pendant", during, "| après Scan", inUse())
+
+	tx, err := db.BeginTx(ctx, nil)
+	check(err)
+	_, err = tx.ExecContext(ctx, `SELECT 1`)
+	check(err)
+	during = inUse() // entre deux instructions, la connexion reste retenue
+	check(tx.Commit())
+	fmt.Println("Tx     : pendant", during, "| après Commit", inUse())
+
+	conn, err := db.Conn(ctx)
+	check(err)
+	during = inUse()
+	check(conn.Close())
+	fmt.Println("Conn   : pendant", during, "| après Close", inUse())
+
+	// Le filet : la fin du contexte ferme un Rows oublié. La fermeture est asynchrone.
+	req, cancel := context.WithCancel(ctx)
+	forgotten, err := db.QueryContext(req, `SELECT generate_series(1, 100000)`)
+	check(err)
+	forgotten.Next()
+	during = inUse()
+	cancel()
+	time.Sleep(50 * time.Millisecond)
+	fmt.Println("oubli  : pendant", during, "| après annulation du contexte", inUse(), "| Err :", forgotten.Err())
+}
+```
+
+Sortie :
+
+```
+Rows   : pendant 1 | lu jusqu'au bout, avant Close 0
+Row    : pendant 1 | après Scan 0
+Tx     : pendant 1 | après Commit 0
+Conn   : pendant 1 | après Close 0
+oubli  : pendant 1 | après annulation du contexte 0 | Err : context canceled
+```
 
 ## Exemple
 
@@ -266,6 +683,65 @@ correct : après 20 appels                ouvertes=5 utilisées=0 attentes=0
 7. **`context.Background()` dans le code de requête** : le filet de l'annulation disparaît.
 8. **Ne pas exporter `db.Stats()`** : la saturation n'est visible qu'au moment de la panne.
 
+Les erreurs 6 et 3 ensemble : pool épuisé par une fuite. Sans délai, l'appelant attendrait pour toujours ; agrandir le pool ne fait que retarder l'échec.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"log"
+	"os"
+	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+)
+
+// job oublie une connexion une fois sur dix, par exemple sur un chemin d'erreur rare.
+func job(db *sql.DB, i int) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond) // 6. toujours un délai
+	defer cancel()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	if i%10 == 9 {
+		return nil // conn.Close() oublié ; un « defer conn.Close() » couvrirait ce chemin
+	}
+	defer conn.Close()
+	return conn.PingContext(ctx)
+}
+
+func main() {
+	for _, size := range []int{3, 6, 12} {
+		db, err := sql.Open("pgx", os.Getenv("DATABASE_URL"))
+		if err != nil {
+			log.Fatal(err)
+		}
+		db.SetMaxOpenConns(size)
+		for i := 0; ; i++ {
+			if err := job(db, i); err != nil {
+				fmt.Printf("pool de %2d : bloqué au bout de %3d tâches (%v)\n", size, i, err)
+				break
+			}
+		}
+		db.Close()
+	}
+}
+```
+
+Sortie :
+
+```
+pool de  3 : bloqué au bout de  30 tâches (context deadline exceeded)
+pool de  6 : bloqué au bout de  60 tâches (context deadline exceeded)
+pool de 12 : bloqué au bout de 120 tâches (context deadline exceeded)
+```
+
 ## Bonnes pratiques Go
 
 - Régler les quatre valeurs explicitement, depuis la configuration (niveau 12).
@@ -274,6 +750,89 @@ correct : après 20 appels                ouvertes=5 utilisées=0 attentes=0
 - Chaque requête porte le contexte de son appelant, avec un délai.
 - Exporter `db.Stats()` en métriques ; alerter sur `WaitDuration`.
 - Dans les tests, vérifier `db.Stats().InUse == 0` à la fin (exercice intermédiaire).
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"expvar"
+	"fmt"
+	"log"
+	"os"
+	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+)
+
+// PoolConfig vient de la configuration du service, pas de constantes dispersées.
+type PoolConfig struct {
+	Instances       int // nombre d'instances déployées
+	MaxOpen         int
+	ConnMaxLifetime time.Duration
+	ConnMaxIdleTime time.Duration
+}
+
+// openPool applique les quatre réglages, et refuse une configuration qui dépasse le serveur.
+func openPool(ctx context.Context, dsn string, c PoolConfig) (*sql.DB, error) {
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(c.MaxOpen)
+	db.SetMaxIdleConns(c.MaxOpen) // réserve = plafond
+	db.SetConnMaxLifetime(c.ConnMaxLifetime)
+	db.SetConnMaxIdleTime(c.ConnMaxIdleTime)
+
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var limit int
+	err = db.QueryRowContext(ctx, `SELECT current_setting('max_connections')::int`).Scan(&limit)
+	if err == nil && c.Instances*c.MaxOpen > limit*8/10 {
+		err = fmt.Errorf("%d instances × %d connexions : plus de 80 %% de max_connections (%d)", c.Instances, c.MaxOpen, limit)
+	}
+	if err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
+	return db, nil
+}
+
+func main() {
+	ctx := context.Background()
+	dsn := os.Getenv("DATABASE_URL")
+	cfg := PoolConfig{Instances: 10, MaxOpen: 20, ConnMaxLifetime: 30 * time.Minute, ConnMaxIdleTime: 5 * time.Minute}
+	_, err := openPool(ctx, dsn, cfg)
+	fmt.Println("refusée :", err)
+
+	cfg.MaxOpen = 8
+	db, err := openPool(ctx, dsn, cfg)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+
+	// Exporter les statistiques : expvar les relit à chaque consultation (/debug/vars en HTTP).
+	expvar.Publish("db", expvar.Func(func() any {
+		s := db.Stats()
+		return map[string]any{"open": s.OpenConnections, "in_use": s.InUse, "wait_count": s.WaitCount,
+			"wait_ms": s.WaitDuration.Milliseconds()}
+	}))
+	fmt.Println("métriques :", expvar.Get("db"))
+	fmt.Println("aucune connexion retenue :", db.Stats().InUse == 0)
+}
+```
+
+Sortie :
+
+```
+refusée : 10 instances × 20 connexions : plus de 80 % de max_connections (100)
+métriques : {"in_use":0,"open":1,"wait_count":0,"wait_ms":0}
+aucune connexion retenue : true
+```
 
 ## Ce que je dois retenir
 

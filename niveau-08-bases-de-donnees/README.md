@@ -33,6 +33,11 @@ go mod init exemple
 go get github.com/jackc/pgx/v5
 ```
 
+Chaque section des cours se termine par un **programme complet**. Pour l'exécuter : le copier dans
+`main.go`, dans un module créé comme ci-dessus, puis `go run .` avec `DATABASE_URL` définie. Les
+sorties affichées viennent de PostgreSQL 17 et de pgx v5.14.1. Les programmes créent leurs propres
+tables (`l1_…`, `l2_…`) dans la base `dojo` et les suppriment.
+
 > `sslmode=disable` est réservé à une base **locale**. En production, la connexion est chiffrée
 > (`sslmode=verify-full`, N7 L11).
 
