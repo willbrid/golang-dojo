@@ -373,9 +373,9 @@ Esquisse du calcul par intervalle (les compteurs de `Stats` sont cumulatifs) :
 
 ```go
 type PoolSample struct {
-	Waits       int64         `json:"waits"`        // requêtes ayant attendu pendant l'intervalle
-	AvgWait     time.Duration `json:"avg_wait_ns"`  // attente moyenne de ces requêtes
-	Utilization float64       `json:"utilization"`  // InUse / MaxOpenConnections
+	Waits       int64         `json:"waits"`       // requêtes ayant attendu pendant l'intervalle
+	AvgWait     time.Duration `json:"avg_wait_ns"` // attente moyenne de ces requêtes
+	Utilization float64       `json:"utilization"` // InUse / MaxOpenConnections
 }
 
 func sample(prev, cur sql.DBStats) PoolSample {

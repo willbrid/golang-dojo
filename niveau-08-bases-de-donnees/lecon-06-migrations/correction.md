@@ -189,7 +189,7 @@ func migrateOnce(ctx context.Context, db *sql.DB, ms []Migration, lockTimeout ti
 		return 0, err
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, lockID); err != nil {
+	if err := lock(ctx, conn); err != nil {
 		return 0, err
 	}
 	defer conn.ExecContext(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock($1)`, lockID)
@@ -218,6 +218,24 @@ func migrateOnce(ctx context.Context, db *sql.DB, ms []Migration, lockTimeout ti
 		applied++
 	}
 	return applied, nil
+}
+
+// lock prend le verrou consultatif en SONDANT, au lieu d'attendre dans pg_advisory_lock : une
+// session bloquée dans ce SELECT garde un instantané ouvert, que CREATE INDEX CONCURRENTLY attend
+// à son tour. Avec deux instances, c'est un interblocage (40P01).
+func lock(ctx context.Context, conn *sql.Conn) error {
+	for {
+		var ok bool
+		err := conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, lockID).Scan(&ok)
+		if err != nil || ok {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }
 
 const record = `INSERT INTO schema_migrations (version, name, checksum) VALUES ($1, $2, $3)`
@@ -327,6 +345,7 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -405,6 +424,36 @@ func TestNoTxIndexAndInvalidIndexRecovery(t *testing.T) {
 	st, err := Status(ctx, db, ms)
 	if err != nil || len(st) != 2 || !strings.Contains(st[1], "appliquée le") {
 		t.Fatalf("status : %q %v", st, err)
+	}
+}
+
+// Trois instances démarrent ensemble, avec un index CONCURRENTLY à créer.
+func TestConcurrentInstancesNoTx(t *testing.T) {
+	db := openTest(t)
+	ms, err := Load(fstest.MapFS{
+		"0001_books.sql": file(`CREATE TABLE m_books (id int PRIMARY KEY, isbn text);
+			INSERT INTO m_books SELECT g, g::text FROM generate_series(1, 200000) g;`),
+		"0002_isbn_idx.sql": file(noTxMarker + `
+			DROP INDEX CONCURRENTLY IF EXISTS m_books_isbn;
+			` + splitMarker + `
+			CREATE INDEX CONCURRENTLY m_books_isbn ON m_books (isbn)`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	var applied [3]int
+	for i := range applied {
+		wg.Go(func() {
+			var err error
+			if applied[i], err = Migrate(t.Context(), db, ms, Options{}); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if n := applied[0] + applied[1] + applied[2]; n != 2 {
+		t.Fatalf("%d migrations appliquées en tout, attendu 2", n)
 	}
 }
 
@@ -500,6 +549,13 @@ D'où le découpage explicite sur `-- migrate:split`. Découper automatiquement 
 **Enregistrement après coup.** Une migration hors transaction est enregistrée **après** ses
 instructions : un arrêt entre les deux la fera rejouer. Toute migration `no-transaction` doit donc être
 rejouable (`IF EXISTS`, `IF NOT EXISTS`, suppression préalable), comme la version corrigée.
+
+**Un piège de plus — le verrou consultatif et `CONCURRENTLY`.** `CREATE INDEX CONCURRENTLY` attend la fin
+des transactions qui ont un instantané plus ancien. Une seconde instance bloquée dans
+`SELECT pg_advisory_lock(…)` en a un, et elle attend justement la première. Mesuré, trois instances avec
+le verrou de l'exemple du cours : `ERROR: deadlock detected (SQLSTATE 40P01)`. D'où la fonction `lock`,
+qui essaie `pg_try_advisory_lock` toutes les 100 ms : entre deux essais, la session ne retient rien
+(`TestConcurrentInstancesNoTx`).
 
 **Point 4 — `lock_timeout` et réessai.** `SET` n'accepte pas de paramètre `$1` (c'est une commande
 utilitaire, pas une requête) : la valeur est formatée par le programme, à partir d'un `time.Duration`, et

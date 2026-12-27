@@ -306,8 +306,8 @@ compare le SQL produit vérifie la syntaxe ; seul un test contre la base vérifi
 
 ```go
 const byAuthor = "author = ?"
-sqlq.Select("id").From("books").Where(byAuthor, a)                  // compile : constante
-sqlq.Select("id").From("books").Where("title = '" + s + "'")        // refusé :
+sqlq.Select("id").From("books").Where(byAuthor, a)           // compile : constante
+sqlq.Select("id").From("books").Where("title = '" + s + "'") // refusé :
 // cannot use "title = '" + s + "'" (value of type string) as sqlq.fragment value in argument to …Where
 ```
 

@@ -66,14 +66,16 @@ la lecture (dans `scan…`), `Equal` pour comparer, RFC 3339 en UTC dans les API
 
 ## E5 — Un tableau PostgreSQL
 
-L'écriture d'un `[]string` en paramètre fonctionne. La lecture directe échoue :
+L'écriture d'un `[]string` en paramètre fonctionne. La lecture directe dépend de la version du pilote
+(voir le cours). Avec Go 1.27 et pgx v5.13.0 ou plus récent, elle fonctionne aussi : `[Camus Sartre]`.
+Avec pgx v5.10.0, elle échoue :
 
 ```
 sql: Scan error on column index 0, name "authors": unsupported Scan, storing driver.Value type string into type *[]string
 ```
 
-(pgx rend le texte brut `{Camus,Sartre}` à `database/sql`, qui ne sait pas le découper.) Avec
-`pgtype.NewMap().SQLScanner(&authors)`, on obtient `[Camus Sartre]`.
+(Cette version rend le texte brut `{Camus,Sartre}` à `database/sql`, qui ne sait pas le découper.) Avec
+`pgtype.NewMap().SQLScanner(&authors)`, on obtient `[Camus Sartre]` avec les deux versions.
 
 `text[]` quand c'est une **liste de valeurs simples** qu'on veut interroger avec les opérateurs de
 tableau (`'Camus' = ANY(authors)`) et indexer (GIN) ; `jsonb` quand la structure est **imbriquée** ou

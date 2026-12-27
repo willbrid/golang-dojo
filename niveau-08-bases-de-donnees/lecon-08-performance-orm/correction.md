@@ -126,15 +126,20 @@ func Parse(r io.Reader) ([]Row, []LineError, error) {
 	}
 	var rows []Row
 	var bad []LineError
-	for line := 2; ; line++ {
+	for {
 		rec, err := cr.Read()
 		if errors.Is(err, io.EOF) {
 			break
 		}
-		if err != nil {
-			bad = append(bad, LineError{line, err})
+		if pe, ok := errors.AsType[*csv.ParseError](err); ok {
+			bad = append(bad, LineError{pe.StartLine, pe.Err})
 			continue
 		}
+		if err != nil {
+			return nil, nil, err // erreur de lecture du flux : inutile de continuer
+		}
+		// La ligne du FICHIER, même si un champ entre guillemets contient des sauts de ligne.
+		line, _ := cr.FieldPos(0)
 		year, err := strconv.ParseInt(rec[3], 10, 32)
 		switch {
 		case len(rec[0]) != 13:
@@ -218,6 +223,7 @@ func ImportUnnest(ctx context.Context, db Beginner, rows []Row, batch int) error
 package catalog
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strings"
@@ -243,6 +249,11 @@ func TestParseErrors(t *testing.T) {
 		t.Fatalf("bad = %v, err = %v", bad, err)
 	}
 	t.Log(bad)
+	// Un titre sur deux lignes (permis entre guillemets) décale la suite d'une ligne.
+	_, bad, err = Parse(strings.NewReader(csvFile(1, "9780000000009,\"Deux\nlignes\",X,2000\n123,Court,X,2000\n")))
+	if err != nil || len(bad) != 1 || bad[0].Line != 5 {
+		t.Fatalf("champ sur deux lignes : bad = %v, err = %v", bad, err)
+	}
 }
 
 func connect(t *testing.T) *pgx.Conn {
@@ -255,7 +266,7 @@ func connect(t *testing.T) *pgx.Conn {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { conn.Close(t.Context()) })
+	t.Cleanup(func() { conn.Close(context.Background()) }) // pas t.Context() : déjà annulé (leçon 7)
 	if _, err := conn.Exec(t.Context(), `DROP TABLE IF EXISTS catalog; `+Schema); err != nil {
 		t.Fatal(err)
 	}
@@ -334,6 +345,8 @@ Points de conception :
   écriture inutile ni déclenchement de *trigger*.
 - **Doublons dans le fichier** : sans `DISTINCT ON`, PostgreSQL refuse de mettre à jour deux fois la
   même ligne dans une instruction (`ON CONFLICT DO UPDATE command cannot affect row a second time`).
+  Si les deux lignes diffèrent, celle qui est gardée n'est **pas** déterminée par `ORDER BY isbn` seul :
+  pour garder la dernière du fichier, copier aussi le numéro de ligne et trier `ORDER BY isbn, line DESC`.
 
 **Point 5 — la table temporaire.** Le piège de la leçon 1 venait de **plusieurs appels au pool** : la
 table était créée sur une connexion et utilisée sur une autre. Ici, tout se passe **dans une

@@ -173,16 +173,20 @@ import (
 )
 
 type reviews struct {
-	mu   *sync.Mutex
+	mu   sync.Mutex
 	list []book.Review
 }
 
 func (r *reviews) Add(_ context.Context, rv book.Review) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.list = append(r.list, rv)
 	return nil
 }
 
 func (r *reviews) ListByBook(_ context.Context, id int64) ([]book.Review, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	var out []book.Review
 	for _, rv := range r.list {
 		if rv.BookID == id {
@@ -193,7 +197,8 @@ func (r *reviews) ListByBook(_ context.Context, id int64) ([]book.Review, error)
 }
 
 // Store en mémoire. WithinTx travaille sur des COPIES, et ne les publie qu'en cas de succès :
-// c'est l'annulation la plus simple (copie, puis remplacement).
+// c'est l'annulation la plus simple (copie, puis remplacement). Limite : une écriture faite hors
+// de WithinTx pendant que fn s'exécute est perdue au remplacement. Suffisant pour des tests.
 type Store struct {
 	txMu    sync.Mutex // une « transaction » à la fois
 	books   *Repo
@@ -201,7 +206,7 @@ type Store struct {
 }
 
 func NewStore(now func() time.Time) *Store {
-	return &Store{books: New(now), reviews: &reviews{mu: new(sync.Mutex)}}
+	return &Store{books: New(now), reviews: &reviews{}}
 }
 
 func (s *Store) Books() book.Repository         { return s.books }
@@ -213,14 +218,18 @@ func (s *Store) WithinTx(ctx context.Context, fn func(book.Repository, book.Revi
 	s.books.mu.Lock()
 	draftBooks := &Repo{books: slices.Clone(s.books.books), now: s.books.now}
 	s.books.mu.Unlock()
-	draftReviews := &reviews{mu: new(sync.Mutex), list: slices.Clone(s.reviews.list)}
+	s.reviews.mu.Lock()
+	draftReviews := &reviews{list: slices.Clone(s.reviews.list)}
+	s.reviews.mu.Unlock()
 	if err := fn(draftBooks, draftReviews); err != nil {
 		return err // les brouillons sont abandonnés : rien n'a changé
 	}
 	s.books.mu.Lock()
 	s.books.books = draftBooks.books
 	s.books.mu.Unlock()
+	s.reviews.mu.Lock()
 	s.reviews.list = draftReviews.list
+	s.reviews.mu.Unlock()
 	return nil
 }
 ```
