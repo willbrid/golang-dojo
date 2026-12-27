@@ -151,10 +151,14 @@ Mesuré avec pgx et `database/sql` :
 | `numeric` | `string`, ou un type décimal | dans un `float64` : `12345678901234567890.123456789` devient `1.2345678901234567e+19`. **Jamais** de `float64` pour de l'argent (N4 L3). |
 | `timestamptz` | `time.Time` | rendu dans le fuseau **local de la machine** ; comparer et stocker en UTC (`.UTC()`). |
 | `timestamp` (sans fuseau) | `time.Time` | rendu en UTC, mais l'instant réel est ambigu : préférer `timestamptz` partout. |
-| `jsonb` | `[]byte`, `string`, ou un type `Scanner` | pas directement dans une `map` ni une struct. |
-| `text[]` | pas avec `database/sql` seul | `unsupported Scan … into type *[]string` ; voir ci-dessous. |
+| `jsonb` | `[]byte`, `string`, ou un type `Scanner` | directement dans une `map` ou une struct : selon la version du pilote, voir ci-dessous. |
+| `text[]` | `[]string`, selon la version du pilote | sinon `unsupported Scan … into type *[]string` ; voir ci-dessous. |
 
-Pour les tableaux PostgreSQL, pgx fournit un adaptateur qui fait le pont :
+Les deux dernières lignes dépendent du pilote. Go 1.27 a ajouté à `database/sql/driver` l'interface
+`RowsColumnScanner`, qui laisse un pilote écrire lui-même dans la destination. Mesuré avec Go 1.27 : pgx
+v5.13.0 l'utilise, et `Scan(&tags)` remplit un `[]string` (comme une `map` ou une struct depuis du
+`jsonb`) ; pgx v5.10.0 ne le fait pas et rend `unsupported Scan`. Avec un pilote ou un Go plus ancien,
+pgx fournit pour les tableaux un adaptateur qui fait le pont :
 
 ```go
 import "github.com/jackc/pgx/v5/pgtype"
