@@ -6,7 +6,7 @@ Neuf projets de difficulté croissante. Chacun suit le même déroulé :
 2. **Contraintes** — ce qui est imposé, y compris les difficultés glissées exprès.
 3. **Architecture suggérée** — une piste, pas une obligation : concevoir d'abord sa propre solution.
 4. **Tests à écrire** — la liste minimale, à compléter.
-5. **Revue de code** — verdict sur les quatre axes de qualité.
+5. **Revue de code** — verdict sur les quatre axes de qualité (six pour le projet final).
 
 | Ordre | # | Projet | Après le niveau | Compétences visées |
 |---|---|---|---|---|
