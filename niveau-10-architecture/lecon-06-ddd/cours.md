@@ -30,6 +30,90 @@ quelqu'un qui ne lit pas le Go**.
 (Le code reste en anglais, par convention de l'écosystème ; ce qui compte est la correspondance un
 pour un des termes.)
 
+La phrase de l'expert : « on ne peut pas prêter un livre de la réserve, sauf à un chercheur, et alors pour trois jours seulement ». Première version : juste, et illisible pour lui. Seconde : il peut la relire.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"time"
+)
+
+// AVANT : des mots techniques, des codes. Où est la phrase du bibliothécaire ?
+func updateStatus(itemType, userType int, now time.Time) (time.Time, bool) {
+	if itemType == 2 && userType != 7 {
+		return time.Time{}, false
+	}
+	if itemType == 2 {
+		return now.Add(72 * time.Hour), true
+	}
+	return now.Add(504 * time.Hour), true
+}
+
+// APRÈS : les mots du métier.
+type Shelf string
+
+const (
+	OpenShelves  Shelf = "libre accès"
+	ClosedStacks Shelf = "réserve"
+)
+
+type Reader struct {
+	Name       string
+	Researcher bool
+}
+
+const (
+	usualLoan      = 21 * 24 * time.Hour
+	researcherLoan = 3 * 24 * time.Hour
+)
+
+var ErrClosedStacks = errors.New("livre de la réserve : prêt aux chercheurs seulement")
+
+// LendTo rend la date de retour.
+func LendTo(r Reader, from Shelf, now time.Time) (time.Time, error) {
+	switch {
+	case from == OpenShelves:
+		return now.Add(usualLoan), nil
+	case r.Researcher:
+		return now.Add(researcherLoan), nil
+	default:
+		return time.Time{}, ErrClosedStacks
+	}
+}
+
+func main() {
+	now := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+	_, ok := updateStatus(2, 1, now)
+	fmt.Println(ok, "← refusé, mais pourquoi ?")
+
+	for _, r := range []Reader{{"ada", true}, {"bob", false}} {
+		for _, s := range []Shelf{OpenShelves, ClosedStacks} {
+			due, err := LendTo(r, s, now)
+			if err != nil {
+				fmt.Printf("%s, %s : %v\n", r.Name, s, err)
+				continue
+			}
+			fmt.Printf("%s, %s : à rendre le %s\n", r.Name, s, due.Format(time.DateOnly))
+		}
+	}
+}
+```
+
+Sortie :
+
+```
+false ← refusé, mais pourquoi ?
+ada, libre accès : à rendre le 2026-03-22
+ada, réserve : à rendre le 2026-03-04
+bob, libre accès : à rendre le 2026-03-22
+bob, réserve : livre de la réserve : prêt aux chercheurs seulement
+```
+
 ### Objets valeur et entités
 
 | | Objet **valeur** | **Entité** |
@@ -45,6 +129,106 @@ un `CopyID` **non** — il ne s'obtient que par `ParseCopyID`, qui valide (le ch
 revérifier. Une seule exception, que Go n'interdit pas : la valeur zéro `CopyID{}`, à traiter comme
 « absent ». `Money` empêche d'additionner des euros avec un nombre de jours, et de calculer en
 `float64` (N4 L3).
+
+Une période de prêt, objet valeur : comparable, immuable, valide par construction. Attention avec `time.Time` : `==` compare aussi le fuseau et l'horloge monotone (N4 L2) ; le constructeur **normalise** pour que l'égalité par valeur ait un sens.
+
+#### Programme complet
+
+```go
+// Fichier : lending/lending.go
+package lending
+
+import (
+	"errors"
+	"time"
+)
+
+var ErrPeriod = errors.New("la fin doit suivre le début")
+
+// Period : une VALEUR. Champs non exportés, aucune méthode ne modifie le récepteur.
+type Period struct{ from, to time.Time }
+
+func NewPeriod(from, to time.Time) (Period, error) {
+	from, to = from.UTC().Round(0), to.UTC().Round(0) // Round(0) retire l'horloge monotone
+	if !to.After(from) {
+		return Period{}, ErrPeriod
+	}
+	return Period{from, to}, nil
+}
+
+func (p Period) Contains(t time.Time) bool { return !t.Before(p.from) && t.Before(p.to) }
+func (p Period) Overlaps(o Period) bool    { return p.from.Before(o.to) && o.from.Before(p.to) }
+
+// Extend rend une NOUVELLE période.
+func (p Period) Extend(d time.Duration) (Period, error) { return NewPeriod(p.from, p.to.Add(d)) }
+func (p Period) String() string {
+	return p.from.Format(time.DateOnly) + " → " + p.to.Format(time.DateOnly)
+}
+
+// Loan : une ENTITÉ. Son identité survit aux changements ; ses champs changent par ses méthodes.
+type Loan struct {
+	id     string
+	period Period
+}
+
+func NewLoan(id string, p Period) *Loan { return &Loan{id, p} }
+func (l *Loan) ID() string              { return l.id }
+func (l *Loan) Period() Period          { return l.period }
+func (l *Loan) SameAs(o *Loan) bool     { return l.id == o.id }
+func (l *Loan) Renew(d time.Duration) error {
+	p, err := l.period.Extend(d)
+	if err != nil {
+		return err
+	}
+	l.period = p
+	return nil
+}
+```
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"fmt"
+	"time"
+
+	"exemple/lending"
+)
+
+func main() {
+	const day = 24 * time.Hour
+	start := time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC)
+	p, _ := lending.NewPeriod(start, start.Add(21*day))
+	paris := start.In(time.FixedZone("Paris", 3600))
+	q, _ := lending.NewPeriod(paris, paris.Add(21*day))
+	fmt.Println("valeurs égales :", p == q, "| dates brutes == :", start == paris)
+
+	longer, _ := p.Extend(7 * day)
+	fmt.Println(p, "|", longer, "| p inchangée")
+	_, err := p.Extend(-30 * day)
+	fmt.Println(err)
+	fmt.Println(p.Contains(start), p.Contains(start.Add(21*day)), p.Overlaps(longer))
+
+	a, b := lending.NewLoan("L1", p), lending.NewLoan("L1", p) // deux chargements du même prêt
+	fmt.Println("après prolongation :", b.Renew(7*day), a.Period() == b.Period(), "| même entité :", a.SameAs(b))
+
+	// lending.Period{from: start} // ERREUR : cannot refer to unexported field from in struct literal of type lending.Period
+	var zero lending.Period // la valeur zéro reste constructible : à traiter comme « absente »
+	fmt.Println(zero == lending.Period{}, zero.Contains(start))
+}
+```
+
+Sortie :
+
+```
+valeurs égales : true | dates brutes == : false
+2026-03-01 → 2026-03-22 | 2026-03-01 → 2026-03-29 | p inchangée
+la fin doit suivre le début
+true false true
+après prolongation : <nil> false | même entité : true
+true false
+```
 
 ### L'agrégat
 
@@ -71,6 +255,110 @@ emprunteur » couvre l'exemplaire **et** l'adhérent). Règle pratique : un agr�
 autour d'un invariant qui doit être **immédiatement** vrai ; les règles entre agrégats acceptent souvent
 une cohérence **à terme**, par événements (leçon 8).
 
+Un autre agrégat : un panier de réservations. L'invariant porte sur l'**ensemble** (au plus 3 titres, sans doublon, plus rien après validation) ; aucun élément ne peut donc le garantir seul. Remarquer que `Titles` rend une copie : rendre la slice interne ouvrirait une porte de derrière.
+
+#### Programme complet
+
+```go
+// Fichier : basket/basket.go
+package basket
+
+import (
+	"errors"
+	"slices"
+)
+
+var (
+	ErrFull      = errors.New("3 titres au plus")
+	ErrDuplicate = errors.New("titre déjà présent")
+	ErrConfirmed = errors.New("panier déjà validé")
+	ErrEmpty     = errors.New("panier vide")
+)
+
+// Basket est la racine : tout passe par elle.
+type Basket struct {
+	memberID  string // un AUTRE agrégat : son identifiant, pas un pointeur
+	lines     []line
+	confirmed bool
+}
+
+type line struct{ title string } // interne : invisible du reste du programme
+
+func New(memberID string) *Basket { return &Basket{memberID: memberID} }
+
+func (b *Basket) Add(title string) error {
+	switch {
+	case b.confirmed:
+		return ErrConfirmed
+	case len(b.lines) >= 3:
+		return ErrFull
+	case slices.Contains(b.lines, line{title}):
+		return ErrDuplicate
+	}
+	b.lines = append(b.lines, line{title})
+	return nil
+}
+
+func (b *Basket) Confirm() error {
+	if b.confirmed {
+		return ErrConfirmed
+	}
+	if len(b.lines) == 0 {
+		return ErrEmpty
+	}
+	b.confirmed = true
+	return nil
+}
+
+func (b *Basket) MemberID() string { return b.memberID }
+
+// Titles rend une COPIE.
+func (b *Basket) Titles() []string {
+	out := make([]string, len(b.lines))
+	for i, l := range b.lines {
+		out[i] = l.title
+	}
+	return out
+}
+```
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"fmt"
+
+	"exemple/basket"
+)
+
+func main() {
+	b := basket.New("ada")
+	fmt.Println("valider vide :", b.Confirm())
+	for _, t := range []string{"Nana", "Nana", "Germinal", "La Curée", "L'Argent"} {
+		fmt.Println(t, ":", b.Add(t))
+	}
+	ts := b.Titles()
+	ts[0] = "pirate" // ne modifie que la copie
+	fmt.Println(b.Titles())
+	fmt.Println("valider :", b.Confirm(), "| ajouter ensuite :", b.Add("X"))
+	// b.lines = nil // ERREUR : b.lines undefined (cannot refer to unexported field lines)
+}
+```
+
+Sortie :
+
+```
+valider vide : panier vide
+Nana : <nil>
+Nana : titre déjà présent
+Germinal : <nil>
+La Curée : <nil>
+L'Argent : 3 titres au plus
+[Nana Germinal La Curée]
+valider : <nil> | ajouter ensuite : panier déjà validé
+```
+
 ### Les événements de domaine
 
 Quand quelque chose d'important arrive (« exemplaire rendu avec 28 jours de retard »), l'agrégat
@@ -79,6 +367,102 @@ pas lui-même (il ne connaît ni courriel ni file de messages) : le service les 
 (`PullEvents`), les enregistre avec l'agrégat dans la même transaction, et ils seront publiés plus tard
 (leçon 8, *outbox*). D'autres parties du système réagissent : notifier l'adhérent, mettre à jour des
 statistiques, débloquer une réservation.
+
+Les événements sont ici des **types**, un par fait : plus précis qu'un nom et un texte. Le service enregistre l'état et les événements ensemble, et ne vide la liste qu'après un enregistrement réussi.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"time"
+)
+
+// Des faits, au passé. Une interface scellée (méthode non exportée) en ferme la liste au paquet.
+type Event interface{ isEvent() }
+
+type LateReturn struct {
+	Member, Copy string
+	Days         int
+}
+type MemberSuspended struct {
+	Member string
+	Until  time.Time
+}
+
+func (LateReturn) isEvent()      {}
+func (MemberSuspended) isEvent() {}
+
+type Member struct {
+	id     string
+	late   int // retours en retard
+	events []Event
+}
+
+func (m *Member) ReturnLate(copyID string, days int, now time.Time) {
+	m.late++
+	m.events = append(m.events, LateReturn{m.id, copyID, days})
+	if m.late == 2 {
+		m.events = append(m.events, MemberSuspended{m.id, now.AddDate(0, 1, 0)})
+	}
+}
+
+// Store écrit l'état ET les événements, ou rien : une transaction (leçon 8 : l'outbox).
+type Store struct {
+	late   map[string]int
+	outbox []Event
+	broken bool
+}
+
+func (s *Store) Save(m *Member) error {
+	if s.broken {
+		return errors.New("base injoignable")
+	}
+	s.late[m.id] = m.late
+	s.outbox = append(s.outbox, m.events...)
+	m.events = nil // seulement après succès
+	return nil
+}
+
+func handle(e Event) string { // un abonné : il réagit à ce qui le concerne
+	switch e := e.(type) {
+	case LateReturn:
+		return fmt.Sprintf("statistiques : %s, %d jours", e.Copy, e.Days)
+	case MemberSuspended:
+		return fmt.Sprintf("courriel à %s : suspension jusqu'au %s", e.Member, e.Until.Format(time.DateOnly))
+	default:
+		return fmt.Sprintf("ignoré : %T", e)
+	}
+}
+
+func main() {
+	now := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	st := &Store{late: map[string]int{}, broken: true}
+	ada := &Member{id: "ada"}
+	ada.ReturnLate("EX-1", 4, now)
+	fmt.Println(st.Save(ada), "→ conservés :", len(ada.events), "publiés :", len(st.outbox))
+
+	st.broken = false
+	ada.ReturnLate("EX-2", 9, now)
+	fmt.Println(st.Save(ada), "→ conservés :", len(ada.events), "publiés :", len(st.outbox))
+	for _, e := range st.outbox {
+		fmt.Println(" ", handle(e))
+	}
+}
+```
+
+Sortie :
+
+```
+base injoignable → conservés : 1 publiés : 0
+<nil> → conservés : 0 publiés : 3
+  statistiques : EX-1, 4 jours
+  statistiques : EX-2, 9 jours
+  courriel à ada : suspension jusqu'au 2026-04-01
+```
 
 ### Les contextes bornés
 
@@ -92,6 +476,94 @@ identifiants (« l'exemplaire EX-1 est un exemplaire de l'œuvre ISBN 978… »)
 partageant des structs ou des tables. En Go, un contexte borné correspond naturellement à un paquet (ou un
 groupe de paquets) — et c'est la base du **monolithe modulaire** de la leçon 7.
 
+Le mot « livre » dans deux paquets, avec deux sens et deux types. Le seul lien est l'ISBN. (Le défi de la leçon va plus loin : réaction au retrait d'une œuvre, et test d'indépendance.)
+
+#### Programme complet
+
+```go
+// Fichier : catalog/catalog.go
+// Package catalog : ici, un livre est une ŒUVRE.
+package catalog
+
+import "fmt"
+
+type Book struct {
+	ISBN    string
+	Title   string
+	Authors []string
+}
+
+func (b Book) Notice() string { return fmt.Sprintf("%s, par %s", b.Title, b.Authors[0]) }
+```
+
+```go
+// Fichier : shelving/shelving.go
+// Package shelving : ici, un livre est un OBJET, avec un poids et une place.
+package shelving
+
+import "errors"
+
+type Book struct {
+	ISBN  string // la référence vers l'autre contexte : une valeur, pas un type importé
+	Grams int
+}
+
+var ErrTooHeavy = errors.New("étagère surchargée")
+
+type Shelf struct {
+	Max   int
+	books []Book
+}
+
+func (s *Shelf) Put(b Book) error {
+	total := b.Grams
+	for _, x := range s.books {
+		total += x.Grams
+	}
+	if total > s.Max {
+		return ErrTooHeavy
+	}
+	s.books = append(s.books, b)
+	return nil
+}
+```
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"fmt"
+
+	"exemple/catalog"
+	"exemple/shelving"
+)
+
+func main() {
+	work := catalog.Book{ISBN: "9782070360420", Title: "La Peste", Authors: []string{"Albert Camus"}}
+	fmt.Println(work.Notice())
+
+	s := &shelving.Shelf{Max: 500}
+	for range 3 { // trois exemplaires de la même œuvre
+		fmt.Println(s.Put(shelving.Book{ISBN: work.ISBN, Grams: 200}))
+	}
+	// s.Put(work) // ERREUR : cannot use work (variable of struct type catalog.Book) as shelving.Book value in argument to s.Put
+}
+```
+
+Sortie :
+
+```
+$ go run .
+La Peste, par Albert Camus
+<nil>
+<nil>
+étagère surchargée
+$ go list -f '{{.ImportPath}} → {{join .Imports " "}}' ./catalog ./shelving
+exemple/catalog → fmt
+exemple/shelving → errors
+```
+
 ### Quand ne pas le faire
 
 - **Un domaine pauvre** (CRUD, administration de données, intégration technique) : agrégats et objets
@@ -104,6 +576,73 @@ groupe de paquets) — et c'est la base du **monolithe modulaire** de la leçon 
 
 La partie la plus rentable, presque toujours : le langage du métier dans le code, des objets valeur pour
 les quelques notions qui ont des règles, et des invariants protégés par la visibilité du paquet.
+
+Où mettre un objet valeur ? Là où il y a une règle. Un commentaire n'en a pas : une `string` suffit.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// Un ISBN-13 a une vraie règle (sa clé de contrôle) : il mérite un type.
+type ISBN struct{ digits string }
+
+func ParseISBN(s string) (ISBN, error) {
+	d := strings.NewReplacer("-", "", " ", "").Replace(s)
+	if len(d) != 13 {
+		return ISBN{}, errors.New("ISBN : 13 chiffres attendus")
+	}
+	sum := 0
+	for i := range len(d) {
+		if d[i] < '0' || d[i] > '9' {
+			return ISBN{}, errors.New("ISBN : chiffres seulement")
+		}
+		n := int(d[i] - '0')
+		if i%2 == 1 {
+			n *= 3
+		}
+		sum += n
+	}
+	if sum%10 != 0 {
+		return ISBN{}, errors.New("ISBN : clé de contrôle fausse")
+	}
+	return ISBN{d}, nil
+}
+
+func (i ISBN) String() string { return i.digits }
+
+// Un avis de lecteur : aucune règle sur le texte. « type Comment struct{ v string } » n'apporterait rien.
+type Review struct {
+	Book    ISBN
+	Comment string
+}
+
+func main() {
+	for _, s := range []string{"978-2-07-036042-0", "978-2-07-036042-1", "42", "978-2-07-O36042-0"} {
+		id, err := ParseISBN(s)
+		if err != nil {
+			fmt.Println(s, ":", err)
+			continue
+		}
+		fmt.Printf("%+v\n", Review{id, "à lire"})
+	}
+}
+```
+
+Sortie :
+
+```
+{Book:9782070360420 Comment:à lire}
+978-2-07-036042-1 : ISBN : clé de contrôle fausse
+42 : ISBN : 13 chiffres attendus
+978-2-07-O36042-0 : ISBN : chiffres seulement
+```
 
 ## Exemple
 
@@ -127,8 +666,8 @@ type CopyID struct{ v string }
 
 func ParseCopyID(s string) (CopyID, error) {
 	s = strings.TrimSpace(s)
-	if len(s) < 3 || !strings.HasPrefix(s, "EX-") {
-		return CopyID{}, fmt.Errorf("cote d'exemplaire %q invalide (EX-…)", s)
+	if num, ok := strings.CutPrefix(s, "EX-"); !ok || num == "" {
+		return CopyID{}, fmt.Errorf("cote d'exemplaire %q : %w (EX-…)", s, ErrInvalid)
 	}
 	return CopyID{s}, nil
 }
@@ -141,7 +680,14 @@ type Money struct{ cents int64 }
 func Cents(c int64) Money                { return Money{c} }
 func (m Money) Add(o Money) Money        { return Money{m.cents + o.cents} }
 func (m Money) GreaterThan(o Money) bool { return m.cents > o.cents }
-func (m Money) String() string           { return fmt.Sprintf("%d,%02d €", m.cents/100, m.cents%100) }
+
+func (m Money) String() string {
+	c, sign := m.cents, ""
+	if c < 0 { // sans ce cas, -5 centimes s'écrirait « 0,-5 € »
+		c, sign = -c, "-"
+	}
+	return fmt.Sprintf("%s%d,%02d €", sign, c/100, c%100)
+}
 
 var ErrInvalid = errors.New("valeur invalide")
 ```
@@ -169,9 +715,10 @@ const (
 	MaxRenewals = 1
 )
 
+// Non exportées : une VARIABLE exportée serait modifiable par n'importe quel paquet.
 var (
-	FinePerDay = Cents(20)  // 0,20 € par jour entamé
-	FineLimit  = Cents(500) // au-delà de 5 €, plus d'emprunt
+	finePerDay = Cents(20)  // 0,20 € par jour entamé
+	fineLimit  = Cents(500) // au-delà de 5 €, plus d'emprunt
 )
 
 // loan : ENTITÉ interne à l'agrégat (identité : la cote de l'exemplaire). Invisible de l'extérieur.
@@ -219,7 +766,7 @@ func (m *Member) Borrow(c CopyID, now time.Time) error {
 	if len(m.loans) >= MaxLoans {
 		return ErrTooManyLoans
 	}
-	if m.fines.GreaterThan(FineLimit) {
+	if m.fines.GreaterThan(fineLimit) {
 		return fmt.Errorf("%w (%s)", ErrUnpaidFines, m.fines)
 	}
 	m.loans = append(m.loans, loan{copy: c, due: now.Add(LoanPeriod)})
@@ -237,7 +784,7 @@ func (m *Member) Return(c CopyID, now time.Time) (Money, error) {
 		fine := Cents(0)
 		if late := now.Sub(l.due); late > 0 {
 			days := int64((late + 24*time.Hour - 1) / (24 * time.Hour))
-			fine = Money{days * FinePerDay.cents}
+			fine = Money{days * finePerDay.cents}
 			m.fines = m.fines.Add(fine)
 		}
 		m.record("ExemplaireRendu", now, fmt.Sprintf("%s pénalité=%s", c, fine))
@@ -307,7 +854,7 @@ func Example() {
 	}
 	fmt.Println("événements restants :", len(ada.PullEvents()))
 	// Output:
-	// valeur : cote d'exemplaire "42" invalide (EX-…)
+	// valeur : cote d'exemplaire "42" : valeur invalide (EX-…)
 	// emprunt EX-1 : <nil>
 	// emprunt EX-2 : <nil>
 	// emprunt EX-3 : <nil>
@@ -351,6 +898,59 @@ func Example() {
 7. **Un seul modèle** pour des contextes où les mots n'ont pas le même sens.
 8. **Tout le vocabulaire DDD** appliqué à un domaine sans règles.
 
+Les erreurs 2 et 3 : un agrégat aux champs exportés, et de l'argent en `float64`.
+
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+// FAUTE : tout est exporté. La règle existe, et rien n'oblige à passer par elle.
+type OpenMember struct {
+	Loans []string
+	Fines float64
+}
+
+func (m *OpenMember) Borrow(b string) bool {
+	if len(m.Loans) >= 3 || m.Fines > 0.30 {
+		return false
+	}
+	m.Loans = append(m.Loans, b)
+	return true
+}
+
+type Cents int64
+
+func main() {
+	m := &OpenMember{Loans: []string{"a", "b", "c"}}
+	fmt.Println("par la méthode :", m.Borrow("d"))
+	m.Loans = append(m.Loans, "d") // n'importe quel paquet peut écrire cette ligne
+	fmt.Println("en direct      :", len(m.Loans), "emprunts")
+
+	n := &OpenMember{}
+	for range 3 {
+		n.Fines += 0.10 // trois pénalités de 10 centimes : le seuil de 30 n'est pas DÉPASSÉ
+	}
+	fmt.Println(n.Fines, "→ emprunt accepté :", n.Borrow("a"))
+	var c Cents
+	for range 3 {
+		c += 10
+	}
+	fmt.Println(c, "→ seuil dépassé :", c > 30)
+}
+```
+
+Sortie :
+
+```
+par la méthode : false
+en direct      : 4 emprunts
+0.30000000000000004 → emprunt accepté : false
+30 → seuil dépassé : false
+```
+
 ## Bonnes pratiques Go
 
 - Le langage du métier dans les noms de types, méthodes et erreurs.
@@ -360,6 +960,85 @@ func Example() {
 - Un agrégat chargé et enregistré entier, dans une transaction.
 - Événements de domaine enregistrés par l'agrégat, récupérés et publiés par le service.
 - Un contexte borné par paquet (ou groupe de paquets) ; échanges par identifiants et événements.
+
+Un agrégat testé de l'extérieur, comme le verrait un autre paquet, avec une séquence d'opérations **quelconque** : après chacune, l'invariant doit tenir.
+
+#### Programme complet
+
+```go
+// Fichier : quota.go
+// Package quota : un crédit d'heures de salle de travail, 10 au plus par semaine.
+package quota
+
+import "errors"
+
+var ErrQuota = errors.New("quota dépassé")
+
+type Quota struct{ used int }
+
+const Max = 10
+
+func (q *Quota) Book(hours int) error {
+	if hours < 1 {
+		return errors.New("au moins une heure")
+	}
+	if hours > Max-q.used { // et non q.used+hours > Max : aucun débordement possible
+		return ErrQuota
+	}
+	q.used += hours
+	return nil
+}
+
+func (q *Quota) Cancel(hours int) error {
+	if hours < 1 || hours > q.used {
+		return errors.New("annulation impossible")
+	}
+	q.used -= hours
+	return nil
+}
+
+func (q *Quota) Left() int { return Max - q.used }
+```
+
+```go
+// Fichier : quota_test.go
+package quota_test
+
+import (
+	"math"
+	"math/rand/v2"
+	"testing"
+
+	"exemple"
+)
+
+func TestInvariant(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2)) // graine fixe : un échec se rejoue
+	q := &quota.Quota{}
+	values := []int{math.MinInt, -1, 0, 1, 3, 7, 10, 11, math.MaxInt}
+	for step := range 10_000 {
+		h := values[r.IntN(len(values))]
+		if r.IntN(2) == 0 {
+			q.Book(h)
+		} else {
+			q.Cancel(h)
+		}
+		if left := q.Left(); left < 0 || left > quota.Max {
+			t.Fatalf("étape %d, valeur %d : reste %d", step, h, left)
+		}
+	}
+}
+```
+
+Sortie :
+
+```
+$ go test -v .
+=== RUN   TestInvariant
+--- PASS: TestInvariant (0.00s)
+PASS
+ok  	exemple	(cached)
+```
 
 ## Ce que je dois retenir
 

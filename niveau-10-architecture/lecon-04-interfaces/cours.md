@@ -42,6 +42,86 @@ La bibliothèque standard en est l'illustration : `io.Reader` (une méthode), `i
 `fmt.Stringer` (une), `sort.Interface` (trois), `http.Handler` (une). Les interfaces plus grandes s'y
 **composent** à partir des petites (`io.ReadWriteCloser`).
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+)
+
+// Le fournisseur : une struct, trois méthodes, aucune interface. Il ignore qui l'utilise.
+type Catalog struct{ titles map[string]string }
+
+func (c *Catalog) Title(isbn string) (string, bool) { t, ok := c.titles[isbn]; return t, ok }
+func (c *Catalog) Add(isbn, title string)           { c.titles[isbn] = title }
+func (c *Catalog) Len() int                         { return len(c.titles) }
+
+// Un premier consommateur : il lit un titre, rien d'autre. Sa signature le garantit.
+type titler interface {
+	Title(isbn string) (string, bool)
+}
+
+func Label(t titler, isbn string) string {
+	if title, ok := t.Title(isbn); ok {
+		return isbn + " « " + title + " »"
+	}
+	return isbn + " (inconnu)"
+}
+
+// Un second : il n'écrit que. Il pourrait remplir n'importe quoi.
+type adder interface{ Add(isbn, title string) }
+
+func Import(a adder, r io.Reader) error {
+	b, err := io.ReadAll(r) // io.Reader : la petite interface la plus utilisée de la bibliothèque standard
+	if err != nil {
+		return err
+	}
+	for line := range strings.Lines(string(b)) {
+		isbn, title, ok := strings.Cut(strings.TrimSpace(line), ";")
+		if !ok {
+			return errors.New("ligne invalide : " + line)
+		}
+		a.Add(isbn, title)
+	}
+	return nil
+}
+
+// Composer quand une fonction a réellement besoin des deux.
+type titleAdder interface {
+	titler
+	adder
+}
+
+func AddIfMissing(c titleAdder, isbn, title string) bool {
+	if _, ok := c.Title(isbn); ok {
+		return false
+	}
+	c.Add(isbn, title)
+	return true
+}
+
+func main() {
+	c := &Catalog{titles: map[string]string{}}
+	fmt.Println(Import(c, strings.NewReader("1;Nana\n2;Germinal\n")))
+	fmt.Println(Label(c, "1"), "|", Label(c, "9"))
+	fmt.Println(AddIfMissing(c, "1", "Autre"), AddIfMissing(c, "3", "La Curée"), c.Len())
+	// var t titler = c; t.Add("4", "x") // ERREUR : t.Add undefined (type titler has no field or method Add)
+}
+```
+
+Sortie :
+
+```
+<nil>
+1 « Nana » | 9 (inconnu)
+false true 3
+```
+
 ### Accepter des interfaces, rendre des structs
 
 - **En paramètre**, une interface : la fonction accepte toute implémentation (le vrai stockage, un faux,
@@ -52,8 +132,86 @@ La bibliothèque standard en est l'illustration : `io.Reader` (une méthode), `i
   implémentations tierces, et force un `StoreInterface` côté fournisseur.
 
 Exceptions légitimes au retour d'interface : `error` ; une fabrique qui choisit **réellement** entre
-plusieurs implémentations (`crypto/sha256.New` rend un `hash.Hash`) ; masquer volontairement une
-implémentation non exportée.
+plusieurs implémentations (`net.Dial` rend un `net.Conn` : TCP, UDP ou socket Unix selon son premier
+argument) ; masquer volontairement une implémentation interchangeable (`crypto/sha256.New` rend un
+`hash.Hash`).
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"hash"
+	"hash/fnv"
+	"io"
+	"strings"
+)
+
+// Rend une struct : l'appelant voit Total ET Write.
+type CountingWriter struct {
+	w     io.Writer // accepte une interface : fichier, tampon, connexion…
+	total int
+}
+
+func NewCountingWriter(w io.Writer) *CountingWriter { return &CountingWriter{w: w} }
+
+func (c *CountingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.total += n
+	return n, err
+}
+func (c *CountingWriter) Total() int { return c.total }
+
+// Rend une interface sans raison : Total existe toujours, mais n'est plus accessible.
+func NewHidden(w io.Writer) io.Writer { return NewCountingWriter(w) }
+
+// Fabrique légitime : le type rendu dépend vraiment de l'argument.
+func newHash(bits int) (hash.Hash, error) {
+	switch bits {
+	case 32:
+		return fnv.New32a(), nil
+	case 64:
+		return fnv.New64a(), nil
+	default:
+		return nil, fmt.Errorf("%d bits : non géré", bits)
+	}
+}
+
+func main() {
+	var buf bytes.Buffer
+	cw := NewCountingWriter(&buf)
+	io.Copy(cw, strings.NewReader("La Peste")) // io.Copy ne demande qu'un io.Writer
+	fmt.Fprintf(cw, " (%d)", 1947)
+	fmt.Println(cw.Total(), buf.String())
+
+	h := NewHidden(&buf)
+	fmt.Fprint(h, "!")
+	// h.Total() // ERREUR : h.Total undefined (type io.Writer has no field or method Total)
+	fmt.Println(h.(*CountingWriter).Total(), "(au prix d'une assertion de type)")
+
+	for _, bits := range []int{32, 64, 7} {
+		d, err := newHash(bits)
+		if err != nil {
+			fmt.Println(err)
+			continue
+		}
+		fmt.Printf("%T, %d octets\n", d, d.Size())
+	}
+}
+```
+
+Sortie :
+
+```
+15 La Peste (1947)
+1 (au prix d'une assertion de type)
+*fnv.sum32a, 4 octets
+*fnv.sum64a, 8 octets
+7 bits : non géré
+```
 
 ### Découvrir, ne pas prévoir
 
@@ -69,6 +227,73 @@ Signes de **pollution par les interfaces** :
 - des interfaces de dix méthodes dont chaque consommateur n'utilise que deux ;
 - des faux de test générés de 300 lignes pour simuler ces interfaces.
 
+Un type écrit sans interface. Le jour où un second besoin apparaît, on ajoute l'interface **à côté du consommateur** : ni le type existant ni ses utilisateurs ne changent.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+)
+
+// JOUR 1 : une struct, utilisée directement. Aucune interface.
+type EmailSender struct{ from string }
+
+func (e EmailSender) Send(to, msg string) error {
+	fmt.Printf("  courriel de %s à %s : %s\n", e.from, to, msg)
+	return nil
+}
+
+// JOUR 90 : il faut aussi des SMS. L'interface naît ici, avec ce que les deux ont VRAIMENT en commun.
+type SMSSender struct{ credit int }
+
+func (s *SMSSender) Send(to, msg string) error {
+	if s.credit == 0 {
+		return errors.New("crédit SMS épuisé")
+	}
+	s.credit--
+	fmt.Printf("  SMS à %s : %s\n", to, msg)
+	return nil
+}
+
+type sender interface{ Send(to, msg string) error }
+
+// notifyAll essaie chaque moyen dans l'ordre, jusqu'au premier qui marche.
+func notifyAll(to, msg string, senders ...sender) error {
+	var errs []error
+	for _, s := range senders {
+		err := s.Send(to, msg)
+		if err == nil {
+			return nil
+		}
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+func main() {
+	mail := EmailSender{"biblio@example.org"} // inchangé depuis le jour 1
+	sms := &SMSSender{credit: 1}
+	for range 2 {
+		fmt.Println(notifyAll("ada", "retard", sms, mail))
+	}
+	fmt.Println(notifyAll("bob", "retard", sms))
+}
+```
+
+Sortie :
+
+```
+  SMS à ada : retard
+<nil>
+  courriel de biblio@example.org à ada : retard
+<nil>
+crédit SMS épuisé
+```
+
 ### Des faux minimaux
 
 Pour une interface d'une méthode, l'**adaptateur fonction** donne un faux en une ligne, comme
@@ -81,6 +306,88 @@ func (f overdueFunc) Overdue(ctx context.Context, now time.Time) ([]Loan, error)
 ```
 
 Pour plusieurs méthodes, une petite struct avec des champs (N5 L3).
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"time"
+)
+
+type rateSource interface {
+	Rate(day time.Time) (float64, error)
+}
+
+func Penalty(src rateSource, due, now time.Time) (float64, error) {
+	if !now.After(due) {
+		return 0, nil
+	}
+	r, err := src.Rate(now)
+	if err != nil {
+		return 0, fmt.Errorf("tarif : %w", err)
+	}
+	return r * float64(int(now.Sub(due).Hours()/24)+1), nil
+}
+
+// 1. L'adaptateur fonction : une méthode, donc un type fonction.
+type rateFunc func(time.Time) (float64, error)
+
+func (f rateFunc) Rate(d time.Time) (float64, error) { return f(d) }
+
+// 2. Plusieurs méthodes : une struct à champs fonctions, dont les absents ont un défaut SÛR.
+type mailbox interface {
+	Send(to, msg string) error
+	Unread(to string) int
+}
+type fakeMailbox struct {
+	SendFunc func(to, msg string) error
+	sent     []string
+}
+
+func (f *fakeMailbox) Send(to, msg string) error {
+	f.sent = append(f.sent, to)
+	if f.SendFunc != nil {
+		return f.SendFunc(to, msg)
+	}
+	return nil
+}
+func (f *fakeMailbox) Unread(string) int { return len(f.sent) }
+
+func main() {
+	due := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	fixed := rateFunc(func(time.Time) (float64, error) { return 0.25, nil })
+	fmt.Println(Penalty(fixed, due, due.Add(50*time.Hour)))
+	down := rateFunc(func(time.Time) (float64, error) { return 0, errors.New("service indisponible") })
+	fmt.Println(Penalty(down, due, due.Add(time.Hour)))
+	fmt.Println(Penalty(nil, due, due)) // à l'heure : la source n'est même pas consultée
+
+	fb := &fakeMailbox{}
+	var mb mailbox = fb
+	fmt.Println(mb.Send("ada", "x"), mb.Unread("ada"), fb.sent)
+
+	// Le même patron, dans net/http.
+	var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) })
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	fmt.Println(rec.Code)
+}
+```
+
+Sortie :
+
+```
+0.75 <nil>
+0 tarif : service indisponible
+0 <nil>
+<nil> 1 [ada]
+418
+```
 
 ### Le piège du faux partiel
 
@@ -95,6 +402,79 @@ type partialFake struct{ FatStore } // l'interface embarquée vaut nil
 pointeur nil, **panique** en plein test, loin de la cause (mesuré dans l'exemple). C'est le symptôme d'une
 interface trop grosse : la vraie correction est de la réduire, pas de la simuler partiellement.
 
+Quand la grosse interface vient d'un paquet qu'on ne peut pas modifier, on définit la petite chez soi : la grosse valeur la satisfait déjà.
+
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+// Imposée par un paquet extérieur.
+type BigAPI interface {
+	User(id int) (string, error)
+	Delete(id int) error
+	Search(q string) ([]int, error)
+}
+
+type partial struct{ BigAPI } // nil
+
+func (partial) User(int) (string, error) { return "ada", nil }
+
+// AVANT : la signature ment, Greeting dit avoir besoin de tout.
+func GreetingBig(api BigAPI, id int) (string, error) {
+	name, err := api.User(id)
+	if err != nil {
+		return "", err
+	}
+	ids, err := api.Search(name) // ajouté un an plus tard : tous les faux partiels explosent
+	return fmt.Sprintf("bonjour %s (%d homonyme)", name, len(ids)), err
+}
+
+// APRÈS : ce dont on a besoin, et le compilateur le fait respecter dans les faux.
+type directory interface {
+	User(id int) (string, error)
+	Search(q string) ([]int, error)
+}
+
+func Greeting(d directory, id int) (string, error) {
+	name, err := d.User(id)
+	if err != nil {
+		return "", err
+	}
+	ids, err := d.Search(name)
+	return fmt.Sprintf("bonjour %s (%d homonyme)", name, len(ids)), err
+}
+
+type onlyUser struct{}
+
+func (onlyUser) User(int) (string, error) { return "ada", nil }
+
+type fake struct{ onlyUser }
+
+func (fake) Search(string) ([]int, error) { return []int{4}, nil }
+
+func main() {
+	func() {
+		defer func() { fmt.Println("à l'exécution :", recover()) }()
+		GreetingBig(partial{}, 1)
+	}()
+	// Greeting(onlyUser{}, 1) // ERREUR : onlyUser does not implement directory (missing method Search)
+	fmt.Println(Greeting(fake{}, 1))
+
+	var api BigAPI        // la vraie implémentation, d'où qu'elle vienne…
+	var _ directory = api // …satisfait la petite interface sans adaptation : BigAPI a toutes ses méthodes
+}
+```
+
+Sortie :
+
+```
+à l'exécution : runtime error: invalid memory address or nil pointer dereference
+bonjour ada (1 homonyme) <nil>
+```
+
 ### Vérifier à la compilation
 
 ```go
@@ -105,6 +485,53 @@ Cette ligne ne fait rien à l'exécution, mais échoue à la **compilation** si 
 l'interface (méthode renommée, signature changée). Utile quand la conformité n'est vérifiée nulle part
 ailleurs (un type utilisé seulement par réflexion, ou par un autre module).
 
+Le cas où cette ligne est précieuse : les méthodes **facultatives**, cherchées par assertion de type. Si la signature est fausse, rien n'échoue ; le comportement attendu n'a simplement pas lieu.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+)
+
+type Price int // centimes
+
+// MarshalJSON a la bonne signature : encoding/json la trouve.
+func (p Price) MarshalJSON() ([]byte, error) { return fmt.Appendf(nil, `"%d.%02d"`, p/100, p%100), nil }
+
+type Weight int
+
+// Presque la bonne méthode : MarshalJson n'est pas MarshalJSON. Aucune erreur, aucun effet.
+func (w Weight) MarshalJson() ([]byte, error) { return fmt.Appendf(nil, `"%d g"`, w), nil }
+
+var _ json.Marshaler = Price(0)
+
+// var _ json.Marshaler = Weight(0) // ERREUR : (missing method MarshalJSON)
+
+// Avec un récepteur pointeur, c'est le pointeur qu'il faut vérifier.
+type Counter struct{ n int }
+
+func (c *Counter) String() string { return fmt.Sprint("n=", c.n) }
+
+var _ fmt.Stringer = (*Counter)(nil) // un nil typé : rien n'est alloué
+
+func main() {
+	b, err := json.Marshal(map[string]any{"price": Price(850), "weight": Weight(300)})
+	fmt.Println(string(b), err)
+	fmt.Println(&Counter{3}, Counter{3}) // Counter{3} n'a pas String : format par défaut
+}
+```
+
+Sortie :
+
+```
+{"price":"8.50","weight":300} <nil>
+n=3 {3}
+```
+
 ### Quand ne pas le faire
 
 - **Pas d'interface du tout** quand il n'y a qu'une implémentation, aucun test qui veuille la remplacer
@@ -112,6 +539,57 @@ ailleurs (un type utilisé seulement par réflexion, ou par un autre module).
 - **Pas une interface par consommateur** si dix fonctions d'un même paquet ont besoin des mêmes trois
   méthodes : une interface partagée **dans ce paquet** suffit.
 - **Pas d'interface pour une fonction pure** ou un calcul : on ne le remplace jamais en test.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+)
+
+// Un calcul : une fonction. « type ScoreCalculator interface{ Score(…) } » n'aurait qu'une implémentation.
+func Score(title, query string) int {
+	return strings.Count(strings.ToLower(title), strings.ToLower(query))
+}
+
+// Une struct sans substitut possible ni souhaité : on l'utilise telle quelle, même dans les tests.
+type Index struct{ titles []string }
+
+func (x *Index) Add(t string) { x.titles = append(x.titles, t) }
+
+func (x *Index) Search(q string) []string {
+	var out []string
+	for _, t := range x.titles {
+		if Score(t, q) > 0 {
+			out = append(out, t)
+		}
+	}
+	slices.SortStableFunc(out, func(a, b string) int { return Score(b, q) - Score(a, q) })
+	return out
+}
+
+type Library struct{ index *Index } // pas de « Indexer » : la vraie Index est rapide et sans effet extérieur
+
+func (l *Library) Find(q string) string { return strings.Join(l.index.Search(q), ", ") }
+
+func main() {
+	x := &Index{}
+	for _, t := range []string{"Vol de nuit", "Nana", "Nuit et nuit"} {
+		x.Add(t)
+	}
+	fmt.Println((&Library{x}).Find("nuit"))
+}
+```
+
+Sortie :
+
+```
+Nuit et nuit, Vol de nuit
+```
 
 ## Exemple
 
@@ -298,6 +776,67 @@ faux partiel, CountByMember : panique : runtime error: invalid memory address or
 6. **Des interfaces de dix méthodes** dont chaque consommateur utilise deux.
 7. **Oublier qu'une fonction suffit** pour une dépendance d'une seule opération.
 
+Deux conséquences d'une interface rendue par un constructeur (erreur 3) : la valeur nil qui n'est pas nil (N2 L4), et la méthode facultative qui disparaît.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+)
+
+type Store interface{ Get(k string) string }
+
+type fileStore struct{ path string }
+
+func (f *fileStore) Get(k string) string { return f.path + "/" + k }
+func (f *fileStore) Flush() error        { return nil }
+
+// FAUTE : variable concrète nil, rendue comme interface. L'appelant qui teste « s != nil » se trompe.
+func openBad(path string) Store {
+	var s *fileStore
+	if path != "" {
+		s = &fileStore{path}
+	}
+	return s
+}
+
+// CORRIGÉ : la struct, et une erreur pour dire l'échec.
+func open(path string) (*fileStore, error) {
+	if path == "" {
+		return nil, errors.New("chemin vide")
+	}
+	return &fileStore{path}, nil
+}
+
+func main() {
+	s := openBad("")
+	fmt.Println("s == nil :", s == nil)
+	func() {
+		defer func() { fmt.Println("s.Get :", recover() != nil, "(panique)") }()
+		s.Get("a")
+	}()
+
+	fs, err := open("")
+	fmt.Println(fs == nil, err)
+	fs, _ = open("/data")
+	fmt.Println(fs.Get("a"), fs.Flush()) // Flush est accessible ; il ne l'est pas sur un Store
+	// openBad("/data").Flush() // ERREUR : openBad("/data").Flush undefined (type Store has no field or method Flush)
+}
+```
+
+Sortie :
+
+```
+s == nil : false
+s.Get : true (panique)
+true chemin vide
+/data/a <nil>
+```
+
 ## Bonnes pratiques Go
 
 - L'interface est déclarée par le consommateur, avec les méthodes qu'il appelle.
@@ -306,6 +845,82 @@ faux partiel, CountByMember : panique : runtime error: invalid memory address or
 - Extraire une interface au moment où un besoin réel apparaît.
 - Adaptateur fonction pour les interfaces d'une méthode ; petites structs sinon.
 - `var _ I = (*T)(nil)` quand la conformité n'est vérifiée nulle part ailleurs.
+
+Tout ensemble : une dépendance d'une opération (une fonction), une petite interface côté consommateur, une composition, une struct rendue.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
+type getter interface {
+	Get(key string) (string, error)
+}
+type setter interface{ Set(key, value string) error }
+type getSetter interface {
+	getter
+	setter
+}
+
+// Memory est concrète, et ne sait rien des interfaces ci-dessus.
+type Memory struct{ m map[string]string }
+
+var ErrMissing = errors.New("clé absente")
+
+func NewMemory() *Memory { return &Memory{m: map[string]string{}} }
+
+func (s *Memory) Get(k string) (string, error) {
+	v, ok := s.m[k]
+	if !ok {
+		return "", fmt.Errorf("%q : %w", k, ErrMissing)
+	}
+	return v, nil
+}
+func (s *Memory) Set(k, v string) error { s.m[k] = v; return nil }
+
+// Show ne lit que : getter. Sans import d'un stockage, sans droit d'écrire.
+func Show(g getter, keys ...string) string {
+	var parts []string
+	for _, k := range keys {
+		v, err := g.Get(k)
+		if errors.Is(err, ErrMissing) {
+			v = "?"
+		} else if err != nil {
+			v = "erreur"
+		}
+		parts = append(parts, k+"="+v)
+	}
+	return strings.Join(parts, " ")
+}
+
+// Rewrite a besoin des deux opérations, et d'une transformation : une simple fonction.
+func Rewrite(s getSetter, key string, f func(string) string) error {
+	v, err := s.Get(key)
+	if err != nil {
+		return err
+	}
+	return s.Set(key, f(v))
+}
+
+func main() {
+	m := NewMemory()
+	fmt.Println(m.Set("livre", "nana"), Rewrite(m, "livre", strings.ToUpper), Rewrite(m, "auteur", strings.ToUpper))
+	fmt.Println(Show(m, "livre", "auteur"))
+}
+```
+
+Sortie :
+
+```
+<nil> <nil> "auteur" : clé absente
+livre=NANA auteur=?
+```
 
 ## Ce que je dois retenir
 
