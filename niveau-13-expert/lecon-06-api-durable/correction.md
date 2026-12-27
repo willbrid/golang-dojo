@@ -130,13 +130,17 @@ client2/client.go:16:23: cannot use n (variable of type int) as int64 value in a
 | 2 | méthode ajoutée à une struct | compatible | oui | rien, sauf une struct incluse dans une autre qui définissait déjà une méthode de ce nom |
 | 3 | `MaxItems` 100 → 200 | incompatible | **oui** | la taille d'un tableau `[lib.MaxItems]int`, compilée chez le client, et tout comportement qui en dépend |
 | 4 | champ non exporté `[]string` ajouté | incompatible : « old is comparable, new is not » | non | `==` et l'usage comme clé de map : un champ **invisible** a cassé le client |
-| 5 | alias vers un autre paquet | incompatible | **oui** | les clients qui implémentent des méthodes sur ce type, ou en dépendent par son chemin ; pas ce client-ci |
+| 5 | alias vers un autre paquet | incompatible | **oui** | rien ici : le type a les mêmes champs, et l'ancien nom reste utilisable. Seul est touché le code qui dépend du **nom complet** du type (`%T`, `reflect`), ou qui liste les deux types dans un même `switch` |
 | 6 | `int` → `int64` | incompatible | non | tout appelant qui passe une variable `int` |
 
-**`apidiff` a vu les six.** C'est le compilateur qui en a manqué trois (1, 3, 5) : le client compile, mais le
-programme ne fait plus la même chose. D'où la règle : **compiler les clients ne suffit pas** à prouver la
-compatibilité. Le changement 4 est le plus traître pour l'auteur : il ajoute un champ **privé**, ce qui semble
-ne regarder personne, et il casse tous ceux qui comparaient des valeurs.
+**`apidiff` a classé les six**, dont cinq incompatibles. Le client compile malgré trois d'entre eux (1, 3, 5) :
+- pour 1 et 3, le programme ne fait plus la même chose. D'où la règle : **compiler les clients ne suffit pas** à
+  prouver la compatibilité ;
+- pour 5, `apidiff` est plus sévère que la pratique : un alias est justement le moyen prévu par le langage pour
+  déplacer un type d'un paquet à un autre sans casser les utilisateurs.
+
+Le changement 4 est le plus traître pour l'auteur : il ajoute un champ **privé**, ce qui semble ne regarder
+personne, et il casse tous ceux qui comparaient des valeurs.
 
 ## E2 — Prévoir les paramètres futurs
 
@@ -154,7 +158,7 @@ import (
 // comportement d'avant (d'où les « 0 = défaut » ci-dessous).
 type Options struct {
 	Timeout time.Duration // 0 : 10 s
-	Retries int           // 0 : aucun réessai ; -1 n'a pas de sens et est refusé
+	Retries int           // 0 : aucun réessai ; une valeur négative n'a pas de sens, et vaut 0
 	Logger  *slog.Logger  // nil : aucun journal
 }
 
@@ -167,6 +171,7 @@ func NewClient(addr string, o Options) *Client {
 	if o.Timeout == 0 {
 		o.Timeout = 10 * time.Second
 	}
+	o.Retries = max(o.Retries, 0)
 	if o.Logger == nil {
 		o.Logger = slog.New(slog.DiscardHandler)
 	}
@@ -247,7 +252,7 @@ Avec les options fonctionnelles, les valeurs par défaut sont posées **avant** 
 - **La struct** est plus simple, se lit d'un coup d'œil, et s'affiche bien dans la documentation. C'est le
   choix par défaut quand la valeur zéro de chaque champ peut signifier « par défaut ».
 - **Les options fonctionnelles** valent leur poids quand une valeur nulle est significative, ou quand une
-  option a une logique (valider, combiner) : par exemple `grpc.Dial(addr, opts...)`.
+  option a une logique (valider, combiner) : par exemple `grpc.NewClient(addr, opts...)`.
 
 ## E3 — Migrer une constante et un type
 
@@ -355,6 +360,8 @@ rc=0
   ensuite au module courant. Les deux versions ont le même chemin de module : on ne peut pas les charger
   ensemble, d'où le passage par un fichier.
 - **Un chemin de module changé** (`/v2`) est le signe d'une version majeure assumée : le script laisse passer.
+- **Une version `v0.x`** ne promet aucune compatibilité (N2 L9). Le script la traite comme une v1 : c'est un
+  choix strict, à assouplir si le module est encore en construction.
 
 ## E5 — Renommer un champ JSON sans casser
 
@@ -509,7 +516,7 @@ La v1 (`release/geo`, devenue v1.2.0) est réécrite **par-dessus** la v2 :
 
 ```go
 // Fichier : release/geo/geo.go
-// Package geo : la version v1.1.0, compatible avec v1.0.0.
+// Package geo : la version v1.2.0, compatible avec v1.1.0 et implémentée par la v2.
 package geo
 
 import (
@@ -874,6 +881,8 @@ type de total changé       : 2 violation(s)
   données, rejouées en millisecondes dans la CI du **serveur**, avant tout déploiement.
 - **Contre `apidiff`** : `apidiff` compare deux versions d'une API **Go**, sur les types et les signatures.
   Les contrats vérifient un format **sur le fil**, dont le compilateur ne sait rien.
+- **Les limites de cet outil** : un chemin pointé ne sait pas entrer dans un tableau (`items.0.id` serait déclaré
+  absent), et le code de statut n'est pas vérifié. Un contrat plus complet le déclarerait.
 - **Qui maintient les contrats ?** Chaque **client** maintient le sien, dans son dépôt, et le publie (dans un
   dépôt partagé ou un service de contrats). Le serveur ne peut pas deviner ce que ses clients utilisent. C'est
   tout l'intérêt de la méthode. Un contrat que personne ne met à jour finit par protéger des champs que plus
@@ -891,8 +900,8 @@ type de total changé       : 2 violation(s)
    `==` et les clés de map si le champ rend la struct non comparable (E1, changement 4).
 4. Une interface séparée qu'un type **peut** implémenter pour offrir une capacité de plus, et que le code
    découvre par assertion de type : `io.WriterTo`, `io.ReaderFrom`, `http.Flusher`.
-5. Un paragraphe `Deprecated:` dans le commentaire de documentation, avec le remplacement. `go doc`, `gopls`
-   et `staticcheck` (SA1019) le signalent.
+5. Un paragraphe `Deprecated:` dans le commentaire de documentation, avec le remplacement. `gopls` et
+   `staticcheck` (SA1019) signalent les usages ; `go doc` affiche le paragraphe avec le reste du commentaire.
 6. Il permet à `go fix` de remplacer chaque appel (ou usage d'une constante, d'un alias) par le corps de la
    fonction dépréciée, quand ce corps n'est qu'une délégation exprimable chez l'appelant.
 7. Avec un nouveau chemin de module, terminé par `/v2` (`module example.com/api/v2`), une étiquette

@@ -40,8 +40,8 @@ func Ranges(s string) ([]int, error) {
 		if b-a > 1000 {
 			return nil, errors.New("plage trop grande")
 		}
-		for v := a; v <= b; v++ {
-			out = append(out, v)
+		for i := range b - a + 1 { // au plus 1 001 tours, même si b est le plus grand entier
+			out = append(out, a+i)
 		}
 	}
 	return out, nil
@@ -76,6 +76,9 @@ func TestRanges(t *testing.T) {
 	}
 	if _, err := Ranges("10-0"); err == nil {
 		t.Fatal("plage décroissante acceptée")
+	}
+	if got, err := Ranges("9223372036854775807"); err != nil || len(got) != 1 { // math.MaxInt (64 bits)
+		t.Fatalf("plus grand entier : %d valeurs, %v", len(got), err)
 	}
 }
 
@@ -115,7 +118,10 @@ PASS
 - **Le cas réduit est rejoué** à chaque `go test`, sans `-fuzz` : il fait partie des tests ordinaires, et le
   défaut ne peut pas revenir sans qu'on le voie.
 - **La propriété d'aller-retour** (« reformater puis relire donne le même résultat ») ne trouve rien en
-  8 millions d'exécutions. C'est un résultat, pas un échec : la propriété est vraie pour cette version.
+  8 millions d'exécutions. C'est un résultat, pas un échec, mais ce n'est **pas une preuve**. Une version
+  précédente de ce corrigé écrivait `for v := a; v <= b; v++`. Le même fuzzing la laissait passer, alors qu'elle
+  ne se termine jamais pour `9223372036854775807` : `v++` déborde, et `v <= b` reste vrai. Le fuzzing n'avait
+  pas essayé cette entrée. Les valeurs extrêmes se testent donc à la main (`TestRanges`).
 - **« Le résultat est trié » est faux par conception** : `Ranges("3,1")` renvoie `[3 1]`. Le fuzzing le
   signalerait aussitôt. Ce n'est pas un défaut du code, c'est une question de **spécification** : doit-il
   trier ? Une propriété de fuzzing est une affirmation sur la spécification. Il faut l'écrire en sachant ce
@@ -519,7 +525,11 @@ func New(ttl time.Duration, fixed bool) *Store {
 }
 
 func (s *Store) Login(w http.ResponseWriter, r *http.Request) {
-	body, _ := io.ReadAll(r.Body)
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20)) // 1 Mio au plus
+	if err != nil || len(body) < 32 {                              // sans ce contrôle, body[:32] panique sur un corps court
+		http.Error(w, "corps invalide", http.StatusBadRequest)
+		return
+	}
 	sess := &Session{ID: rand.Text()}
 	if s.Fixed {
 		sess.Token = bytes.Clone(body[:32]) // 32 octets à eux, le corps de 64 Kio peut être libéré
@@ -650,7 +660,11 @@ Les piles des goroutines n'apparaissent pas dans le profil de tas : elles se lis
 
 **3. La correction** :
 - `bytes.Clone(body[:32])`, pour ne garder que 32 octets ;
-- **une seule** goroutine de balayage pour toutes les échéances, au lieu d'une par session.
+- **une seule** goroutine de balayage pour toutes les échéances, au lieu d'une par session. (Elle dure autant
+  que le programme ici ; un vrai service lui donnerait un `Close`.)
+
+L'énoncé cachait aussi deux défauts d'un autre genre, corrigés dans les deux versions : un corps de moins de
+32 octets faisait paniquer `body[:32]`, et `io.ReadAll` lisait un corps sans limite.
 
 Résultat : 0,3 Kio par session (l'identifiant, le jeton, l'entrée de la map) et aucune goroutine
 supplémentaire.

@@ -126,8 +126,9 @@ la ligne, répond, et le rend.
 
 Deux effets s'additionnent :
 - les 4 Kio du `bufio` disparaissent ;
-- la pile de la goroutine est plus petite (2 Kio contre 4), car la fonction n'a plus de `bufio.Reader` dans
-  son cadre.
+- la pile de la goroutine reste à sa taille initiale (2 Kio, contre 4). La chaîne d'appels sous
+  `r.ReadString` est plus profonde, et elle avait obligé la pile à doubler. Vérifié : le même serveur avec un
+  `bufio` et `ReadSlice`, moins profonde, garde aussi une pile de 2 Kio (8,7 Kio par connexion).
 
 Il reste la pile minimale de chaque goroutine, les structures de connexion (`netFD`, côté client **et**
 serveur, puisque le test les réunit) et l'enregistrement auprès du netpoller. Descendre plus bas
@@ -183,12 +184,12 @@ func AppendJSONString(dst []byte, s string) []byte {
 		r, size := utf8.DecodeRuneInString(s[i:])
 		if r == utf8.RuneError && size == 1 { // UTF-8 invalide
 			dst = append(dst, s[start:i]...)
-			dst = append(dst, `�`...)
+			dst = append(dst, "\uFFFD"...) // le caractère U+FFFD tel quel, comme json.Marshal depuis Go 1.27
 			i += size
 			start = i
 			continue
 		}
-		if r == ' ' || r == ' ' {
+		if r == '\u2028' || r == '\u2029' {
 			dst = append(dst, s[start:i]...)
 			dst = append(dst, '\\', 'u', '2', '0', '2', hex[r&0xF])
 			i += size
@@ -391,7 +392,7 @@ import (
 )
 
 func FuzzAppendJSONString(f *testing.F) {
-	for _, s := range []string{"", "abc", `"\`, "a\nb\tc\r\b\f\x00\x1f", "<script>&", "  ", "\xff\xfe", "Ça é 日本"} {
+	for _, s := range []string{"", "abc", `"\`, "a\nb\tc\r\b\f\x00\x1f", "<script>&", "\u2028\u2029", "\xff\xfe", "Ça é 日本"} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, s string) {
@@ -404,7 +405,7 @@ func FuzzAppendJSONString(f *testing.F) {
 
 func TestAppendJSONStringAllocs(t *testing.T) {
 	buf := make([]byte, 0, 256)
-	if n := testing.AllocsPerRun(1000, func() { buf = AppendJSONString(buf[:0], "Ça & <là> ") }); n != 0 {
+	if n := testing.AllocsPerRun(1000, func() { buf = AppendJSONString(buf[:0], "Ça & <là>\u2028") }); n != 0 {
 		t.Fatalf("%v allocations", n)
 	}
 }
@@ -422,11 +423,14 @@ $ go test -v -run Budget ./netx/
 
 - **Le fuzzing** a exécuté 662 760 entrées sans trouver d'écart avec `json.Marshal`. Il est parti des cas
   écrits à la main : guillemets, contrôles, `<>&`, U+2028, UTF-8 invalide, accents. La référence est
-  l'encodeur de la bibliothèque standard, pas une spécification relue de mémoire.
+  l'encodeur de la bibliothèque standard, pas une spécification relue de mémoire. Elle dépend de la version :
+  avant Go 1.27, `json.Marshal` écrivait un octet invalide sous la forme échappée `\ufffd`, et non le
+  caractère lui-même.
 - **`\b` et `\f`** s'écrivent `\b` et `\f`, et non `\u0008` : c'est ce que fait `encoding/json` dans cette
   version de Go. Le test de fuzzing l'aurait signalé si l'on s'était trompé.
 - **`Pooled` passe à 0 allocation et 134 ns**, contre 400 ns et 3 allocations. Le budget du test est abaissé
-  à 0 : il ne pourra plus remonter sans que le test échoue.
+  à 0 : il ne pourra plus remonter sans que le test échoue. (À lancer sans `-race`, qui ajoute ses propres
+  allocations : `Naive` passe alors de 3 à 4.)
 - **`Fast` reste plus rapide (49 ns)** : il n'encode rien du tout. Encoder à l'écriture reste la meilleure
   option quand c'est possible.
 
@@ -673,7 +677,6 @@ package kv
 import (
 	"bufio"
 	"bytes"
-	"io"
 	"net"
 	"sync"
 )
@@ -732,9 +735,7 @@ func (s *Store) Serve(c net.Conn) {
 	for {
 		line, err := r.ReadSlice('\n') // une vue dans le tampon du Reader, sans copie
 		if err != nil {
-			if err != io.EOF {
-				w.Flush()
-			}
+			w.Flush() // même à la fin du flux : le client a pu fermer son côté émission et attendre ses réponses
 			return
 		}
 		s.Handle(line[:len(line)-1], w)
@@ -797,6 +798,22 @@ func TestProtocol(t *testing.T) {
 		if got, _ := r.ReadString('\n'); got != want {
 			t.Fatalf("%q, attendu %q", got, want)
 		}
+	}
+}
+
+// Le client ferme son côté émission après un lot (comme printf … | nc) : aucune réponse ne doit se perdre,
+// même si le lot se termine par une ligne incomplète.
+func TestHalfClose(t *testing.T) {
+	s := NewStore()
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	go s.ListenAndServe(ln)
+	defer ln.Close()
+	c, _ := net.Dial("tcp", ln.Addr().String())
+	defer c.Close()
+	io.WriteString(c, "SET a 1\nGET a\nGE")
+	c.(*net.TCPConn).CloseWrite()
+	if got, err := io.ReadAll(c); string(got) != "OK\nVALUE 1\n" || err != nil {
+		t.Fatalf("%q, %v", got, err)
 	}
 }
 
@@ -903,6 +920,7 @@ func TestThroughput(t *testing.T) {
 $ go test -v ./kv/
 --- PASS: TestBudget (0.00s)
 --- PASS: TestProtocol (0.00s)
+--- PASS: TestHalfClose (0.00s)
 TCP   clients  1  profondeur   1 :     76084 GET/s
 TCP   clients  1  profondeur 100 :   4433100 GET/s
 TCP   clients  8  profondeur   1 :    217405 GET/s
@@ -918,7 +936,10 @@ HTTP  clients 64                 :     49164 GET/s
   tampon du `bufio.Reader`, sans copie. Les `switch string(cmd)` et `m[string(rest)]` n'allouent pas : le
   compilateur reconnaît ces conversions. Seul `SET` alloue, et volontairement : la clé et la valeur sont
   **gardées**, il faut donc les copier hors du tampon, qui sera réutilisé (`bytes.Clone`).
-- **Le pipelining multiplie le débit par 46 à 58** à nombre de clients égal. Sans lui, chaque `GET` coûte un
+- **La fin du flux vide aussi le tampon.** Une première version ne le vidait pas sur `io.EOF`. Un client qui
+  envoie son lot puis ferme son côté émission perdait ses réponses si le lot finissait par une ligne
+  incomplète (`TestHalfClose`).
+- **Le pipelining multiplie le débit par 46 à 59** à nombre de clients égal. Sans lui, chaque `GET` coûte un
   aller-retour complet : un `write` et un `read` de chaque côté, et deux passages par le netpoller. Avec
   100 commandes par lot, ces coûts sont partagés. Le serveur ne vide son tampon de réponses que quand il n'a
   plus rien à lire (`r.Buffered() == 0`) : 100 réponses partent en un seul `write`.
@@ -956,8 +977,8 @@ profondeur 100
 
 ```go
 // Fichier : cmd/conns100k/main.go
-// Commande conns : 10 000 connexions TCP ouvertes et inactives, une goroutine chacune côté serveur.
-// Que coûte une connexion ? Combien de fils système le runtime utilise-t-il ?
+// Commande conns100k : N connexions inactives, depuis K adresses sources locales, avec ou sans
+// IP_BIND_ADDRESS_NO_PORT. Usage : c100k N K [noport].
 package main
 
 import (

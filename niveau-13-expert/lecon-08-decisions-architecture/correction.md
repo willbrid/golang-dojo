@@ -281,10 +281,10 @@ var versions = []struct {
 	{"corrigée", func(d *db) getter { return NewCache(time.Second, d.load) }},
 }
 
-// burst lance n Get simultanés et renvoie le nombre d'erreurs.
 // settle laisse finir les chargements lancés en arrière-plan, avant la fin de la bulle.
 func settle() { time.Sleep(time.Second); synctest.Wait() }
 
+// burst lance n Get simultanés et renvoie le nombre d'erreurs.
 func burst(c getter, n int) (errs int64) {
 	var wg sync.WaitGroup
 	var e atomic.Int64
@@ -830,6 +830,7 @@ import (
 func main() {
 	mode := flag.String("mode", "direct", "direct (option A), batch (option B) ou group (option G)")
 	rate := flag.Int("rate", 1000, "visites par seconde")
+	uniform := flag.Bool("uniform", false, "pages tirées uniformément : aucune page chaude")
 	dur := flag.Duration("d", 5*time.Second, "durée")
 	flag.Parse()
 	ctx := context.Background()
@@ -843,7 +844,7 @@ func main() {
 	}
 	store := visits.PGStore{Pool: pool}
 	var visit func(string) error
-	closeFn := func() {}
+	closeFn := func() error { return nil }
 	switch *mode {
 	case "direct":
 		visit = func(p string) error { return store.Increment(ctx, p) }
@@ -853,12 +854,12 @@ func main() {
 	case "group":
 		gc := visits.NewGroupCounter(store, 5*time.Millisecond, 500)
 		visit = func(p string) error { return gc.Visit(ctx, p) }
-		closeFn = gc.Close
+		closeFn = func() error { gc.Close(); return nil } // l'erreur d'un lot est rendue par Visit
 	default:
 		log.Fatalf("mode inconnu : %s", *mode)
 	}
 
-	// 1 000 pages, très inégalement visitées : la page k reçoit une part proportionnelle à 1/k.
+	// 1 000 pages, très inégalement visitées : la part de la page k est proportionnelle à (k+1)^-1,1.
 	zipf := rand.NewZipf(rand.New(rand.NewPCG(1, 2)), 1.1, 1, 999)
 	var mu sync.Mutex
 	var lat []float64
@@ -872,7 +873,11 @@ func main() {
 			break
 		}
 		time.Sleep(time.Until(planned))
-		page := fmt.Sprintf("/page/%d", zipf.Uint64())
+		k := zipf.Uint64()
+		if *uniform {
+			k = rand.Uint64N(1000)
+		}
+		page := fmt.Sprintf("/page/%d", k)
 		wg.Go(func() {
 			err := visit(page)
 			d := float64(time.Since(planned).Microseconds()) / 1000
@@ -886,7 +891,9 @@ func main() {
 		})
 	}
 	wg.Wait()
-	closeFn() // options B et G : écrire le dernier lot
+	if err := closeFn(); err != nil { // options B et G : écrire le dernier lot
+		log.Fatal(err)
+	}
 	var inDB int64
 	if err := pool.QueryRow(ctx, "SELECT coalesce(sum(n), 0) FROM visits").Scan(&inDB); err != nil {
 		log.Fatal(err)

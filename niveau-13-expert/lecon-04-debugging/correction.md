@@ -184,8 +184,8 @@ $ ls pic.trace
 aucun instantané : pas de pic
 ```
 
-Le maximum passe de **153 ms à 4 ms**. Le verrou n'est plus tenu que pour échanger une référence : 0,3 à
-0,6 µs, au lieu de 150 ms. Le débit gagne 7 %, et l'enregistreur de vol ne se déclenche plus. p50, p99 et
+Le maximum passe de **154 ms à 4 ms**. Le verrou n'est plus tenu que pour échanger une référence : 0,3 à
+0,6 µs, au lieu de 150 ms. Le débit gagne 5 %, et l'enregistreur de vol ne se déclenche plus. p50, p99 et
 p99,9 ne bougent presque pas, ce qui confirme qu'ils ne voyaient pas le défaut.
 
 ## E4 — La latence de l'ordonnanceur
@@ -210,9 +210,10 @@ import (
 
 var sink uint64
 
-// spin calcule sans aucun appel de fonction ni allocation : sans préemption asynchrone, il garderait
-// son fil jusqu'à la fin.
-func spin(d time.Duration) {
+// spin calcule sans relâche. Sa boucle interne (environ 1 000 000 de tours) n'a aucun appel : sans
+// préemption asynchrone, rien ne pourrait l'interrompre avant la fin de ces tours.
+func spin(d time.Duration, done chan<- struct{}) {
+	defer close(done)
 	end := time.Now().Add(d)
 	x := uint64(1)
 	for time.Now().Before(end) {
@@ -227,7 +228,8 @@ func spin(d time.Duration) {
 func TestSchedLatency(t *testing.T) {
 	for _, procs := range []int{1, 8} {
 		prev := runtime.GOMAXPROCS(procs)
-		go spin(2 * time.Second)
+		done := make(chan struct{})
+		go spin(2*time.Second, done)
 		var late []time.Duration
 		for range 1000 {
 			t0 := time.Now()
@@ -238,7 +240,7 @@ func TestSchedLatency(t *testing.T) {
 		fmt.Printf("GOMAXPROCS=%d : retard au réveil p50 %v, p99 %v, max %v\n", procs,
 			late[500].Round(time.Microsecond), late[990].Round(time.Microsecond), late[999].Round(time.Microsecond))
 		runtime.GOMAXPROCS(prev)
-		time.Sleep(2 * time.Second) // laisser finir spin
+		<-done // laisser finir spin
 	}
 }
 ```
@@ -257,8 +259,8 @@ $ go tool trace -pprof=sched sched.trace > sched.pprof && go tool pprof -top sch
 - **Avec un seul processeur logique**, la goroutine qui veut se réveiller toutes les millisecondes attend
   jusqu'à **39 ms**, et 19 ms au p99. Elle ne reprend la main que quand `spin` est **préempté**.
 - **La préemption asynchrone existe** (depuis Go 1.14) : `runtime.asyncPreempt2` apparaît dans le profil
-  d'ordonnancement, **dans** `spin`, une boucle sans appel ni allocation. Sans elle, l'attente durerait les
-  2 s du calcul. Mais elle est grossière : le *runtime* préempte une goroutine qui s'exécute depuis environ
+  d'ordonnancement, **dans** la boucle interne de `spin`, qui ne contient aucun appel. Sans elle, il faudrait
+  attendre qu'une telle boucle se termine d'elle-même. Mais elle est grossière : le *runtime* préempte une goroutine qui s'exécute depuis environ
   10 ms, d'où des retards de 10 à 40 ms.
 - **Avec 8 processeurs logiques**, la goroutine de réponse trouve un processeur libre : 410 µs au pire.
 
@@ -538,8 +540,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"runtime"
 	"runtime/pprof"
 	"runtime/trace"
+	"slices"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -556,6 +561,7 @@ type Snapshot struct {
 	Duration time.Duration `json:"duration"`
 	TraceID  string        `json:"trace_id,omitempty"`
 	Size     int           `json:"size"`
+	Error    string        `json:"error,omitempty"`
 	trace    []byte
 	mutex    []byte
 }
@@ -588,7 +594,13 @@ func Start(o Options) (*Box, func(), error) {
 	if err := fr.Start(); err != nil {
 		return nil, nil, err
 	}
-	return New(fr, o), fr.Stop, nil
+	// Sans ce réglage, le profil de contention est désactivé, donc vide. 1 événement sur 100 suffit.
+	old := runtime.SetMutexProfileFraction(100)
+	stop := func() {
+		fr.Stop()
+		runtime.SetMutexProfileFraction(old)
+	}
+	return New(fr, o), stop, nil
 }
 
 func New(rec Recorder, o Options) *Box {
@@ -625,17 +637,20 @@ func (b *Box) trigger(route string, d time.Duration, traceID string) {
 	b.mu.Unlock()
 
 	var tr, mx bytes.Buffer
-	b.rec.WriteTo(&tr) // hors du verrou : quelques centaines de Kio à copier
+	_, err := b.rec.WriteTo(&tr) // hors du verrou : quelques centaines de Kio à copier
 	if p := pprof.Lookup("mutex"); p != nil {
 		p.WriteTo(&mx, 0)
 	}
 	s := &Snapshot{ID: id, At: now, Route: route, Duration: d, TraceID: traceID, Size: tr.Len(), trace: tr.Bytes(), mutex: mx.Bytes()}
+	if err != nil {
+		s.Error = err.Error() // l'incident reste visible, même sans sa trace
+	}
 
 	b.mu.Lock()
 	b.busy = false
 	b.snaps = append(b.snaps, s)
 	if len(b.snaps) > b.keep {
-		b.snaps = b.snaps[len(b.snaps)-b.keep:]
+		b.snaps = slices.Delete(b.snaps, 0, len(b.snaps)-b.keep) // met à nil les places libérées : la mémoire est rendue
 	}
 	b.mu.Unlock()
 }
@@ -652,6 +667,19 @@ func (b *Box) Snapshots() []Snapshot {
 	return out
 }
 
+// find renvoie un instantané, ou nil. Un Snapshot n'est plus modifié après son ajout : on peut le lire
+// sans le verrou.
+func (b *Box) find(id int) *Snapshot {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, s := range b.snaps {
+		if s.ID == id {
+			return s
+		}
+	}
+	return nil
+}
+
 // Admin : GET /debug/blackbox (liste), GET /debug/blackbox/{id} (trace), …/{id}/mutex (contention).
 // À monter sur l'adresse d'ADMINISTRATION seulement : une trace contient des piles, des noms, des durées.
 func (b *Box) Admin(mux *http.ServeMux) {
@@ -660,18 +688,14 @@ func (b *Box) Admin(mux *http.ServeMux) {
 		json.NewEncoder(w).Encode(b.Snapshots())
 	})
 	get := func(w http.ResponseWriter, r *http.Request, pick func(*Snapshot) []byte, name string) {
-		var id int
-		fmt.Sscan(r.PathValue("id"), &id)
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		for _, s := range b.snaps {
-			if s.ID == id {
-				w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", fmt.Sprintf("blackbox-%d.%s", id, name)))
-				w.Write(pick(s))
-				return
-			}
+		id, err := strconv.Atoi(r.PathValue("id"))
+		s := b.find(id)
+		if err != nil || s == nil {
+			http.NotFound(w, r)
+			return
 		}
-		http.NotFound(w, r)
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", fmt.Sprintf("blackbox-%d.%s", id, name)))
+		w.Write(pick(s)) // hors du verrou : un client lent ne doit pas bloquer les requêtes du service
 	}
 	mux.HandleFunc("GET /debug/blackbox/{id}", func(w http.ResponseWriter, r *http.Request) {
 		get(w, r, func(s *Snapshot) []byte { return s.trace }, "trace")
@@ -692,6 +716,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -761,6 +786,48 @@ func TestRealSnapshot(t *testing.T) {
 	t.Logf("instantané : %d octets, route %s, durée %v", list[0].Size, list[0].Route, list[0].Duration.Round(time.Millisecond))
 }
 
+// blocked est un client de téléchargement qui ne lit rien avant l'ouverture de gate.
+type blocked struct {
+	*httptest.ResponseRecorder
+	gate chan struct{}
+}
+
+func (w blocked) Write(p []byte) (int, error) { <-w.gate; return w.ResponseRecorder.Write(p) }
+
+// Un téléchargement lent ne bloque ni les requêtes du service, ni la prise d'un nouvel instantané.
+func TestSlowDownload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := New(&fakeRec{}, Options{Threshold: time.Millisecond, Keep: 1})
+		h := b.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { time.Sleep(time.Second) }))
+		do := func() { h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil)) }
+		do()
+		admin := http.NewServeMux()
+		b.Admin(admin)
+		gate := make(chan struct{})
+		go admin.ServeHTTP(blocked{httptest.NewRecorder(), gate}, httptest.NewRequest("GET", "/debug/blackbox/1", nil))
+		synctest.Wait() // le téléchargement est bloqué
+		do()
+		if s := b.Snapshots(); len(s) != 1 || s[0].ID != 2 {
+			t.Errorf("%+v", s)
+		}
+		close(gate)
+	})
+}
+
+// Start active le profil de contention, et l'arrêt remet le réglage précédent.
+func TestMutexProfileEnabled(t *testing.T) {
+	before := runtime.SetMutexProfileFraction(-1) // -1 : lire sans modifier
+	_, stop, err := Start(Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	during := runtime.SetMutexProfileFraction(-1)
+	stop()
+	if after := runtime.SetMutexProfileFraction(-1); during != 100 || after != before {
+		t.Fatalf("avant %d, pendant %d, après %d", before, during, after)
+	}
+}
+
 var sink int
 
 // Le surcoût par requête : sans, et avec la boîte noire (enregistreur actif, aucun déclenchement).
@@ -789,6 +856,8 @@ $ go test -race -v ./blackbox/
 --- PASS: TestThresholdAndRate (0.00s)
     blackbox_test.go:75: instantané : 4152 octets, route GET /lent, durée 30ms
 --- PASS: TestRealSnapshot (0.04s)
+--- PASS: TestSlowDownload (0.00s)
+--- PASS: TestMutexProfileEnabled (0.00s)
 $ go test -run XXX -bench Overhead -benchmem -count 5 ./blackbox/      # médianes
 BenchmarkOverhead/sans-8      2.3 ns/op   0 B/op   0 allocs/op
 BenchmarkOverhead/avec-8     84.9 ns/op   0 B/op   0 allocs/op
@@ -806,10 +875,15 @@ BenchmarkOverhead/avec-8     84.9 ns/op   0 B/op   0 allocs/op
   requête réelle (1,8 % de débit dans le cours, pour des requêtes de 1 ms).
 - **Le verrou n'est pas tenu pendant `WriteTo`.** Le drapeau `busy` empêche deux instantanés simultanés (un
   seul `WriteTo` à la fois est permis), sans bloquer les autres requêtes qui franchissent le seuil.
+- **Il ne l'est pas non plus pendant un téléchargement.** Une première version écrivait la réponse sous le
+  verrou : un client lent figeait toute requête qui franchissait le seuil. L'outil de diagnostic devenait la
+  panne (`TestSlowDownload`).
+- **Le profil de contention doit être activé** (`SetMutexProfileFraction`). Il est désactivé par défaut, et la
+  première version enregistrait donc un profil vide, sans aucune erreur.
 
 **6. Les données sensibles.** Une trace contient les **piles** de toutes les goroutines (donc la structure du
 code), les noms de fonctions, les durées, et les étiquettes de profilage. Elle ne contient pas les valeurs des
-variables. Le profil de contention contient des piles. Les métadonnées contiennent la route et l'identifiant de
+variables, sauf celles que le programme y écrit lui-même (`trace.Log`). Le profil de contention contient des piles. Les métadonnées contiennent la route et l'identifiant de
 trace.
 
 C'est moins sensible qu'un vidage mémoire, mais cela renseigne un attaquant sur le code et son comportement. On

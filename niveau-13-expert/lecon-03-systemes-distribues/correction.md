@@ -375,6 +375,10 @@ Il faut une marge qui couvre :
 Pour 10 % de dérive et 200 ms de réseau, `SafeMargin` donne **1,18 s**. Le client doit s'arrêter, ou renouveler,
 quand son horloge indique 8,82 s.
 
+Une astuce supprime le terme du réseau : le client compte à partir de l'instant où il **envoie** la demande,
+et non de celui où il reçoit la réponse. Le bail commence alors, côté service, toujours après ce départ. Il ne
+reste que la dérive : 1 s de marge ici.
+
 Le jeton de clôture reste nécessaire, parce que la marge suppose une dérive et un délai **bornés**. Une pause
 du GC de 3 s, une machine virtuelle suspendue ou une horloge qui saute sortent de toute borne raisonnable. La
 marge réduit la fréquence du problème, le jeton le rend inoffensif.
@@ -589,19 +593,22 @@ func run(t *testing.T, fencing bool) {
 		t.Fatal(err)
 	}
 	defer rows.Close()
-	var prev, maxTok int64
+	var maxTok int64
 	violations := 0
 	for rows.Next() {
 		var tok int64
 		var h string
-		rows.Scan(&tok, &h)
+		if err := rows.Scan(&tok, &h); err != nil {
+			t.Fatal(err)
+		}
 		if tok < maxTok {
 			violations++ // un ancien titulaire a écrit APRÈS le nouveau
 		}
 		maxTok = max(maxTok, tok)
-		prev = tok
 	}
-	_ = prev
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
 	fmt.Printf("jeton=%-5v acceptées %3d, refusées %d, pauses %2d, baux %d, écritures d'un ancien titulaire acceptées : %d\n",
 		fencing, accepted.Load(), fenced.Load(), pauses.Load(), maxTok, violations)
 	if fencing && violations != 0 {
@@ -730,7 +737,8 @@ func Run(seed uint64, d time.Duration, f Faults, fenced bool) []Write {
 		case 2: // délai sans battement ?
 			if !leader[i] && e.at-lastSeen[i] >= 300*time.Millisecond {
 				leader[i] = true
-				term[i] = (maxSeen(term)/n+1)*n + int64(i) // un mandat plus grand que tous ceux connus, propre au nœud
+				// Un mandat plus grand que tous ceux que CE nœud connaît (reçus par battements), et propre à lui.
+				term[i] = (term[i]/n+1)*n + int64(i)
 				push(event{at: e.at, kind: 0, node: i})
 				push(event{at: e.at, kind: 3, node: i})
 			}
@@ -766,14 +774,6 @@ func Run(seed uint64, d time.Duration, f Faults, fenced bool) []Write {
 		}
 	}
 	return writes
-}
-
-func maxSeen(t []int64) int64 {
-	m := t[0]
-	for _, x := range t[1:] {
-		m = max(m, x)
-	}
-	return m
 }
 
 // Violates : la propriété est violée si un nœud écrit de nouveau APRÈS qu'un autre a écrit à sa suite
@@ -913,10 +913,11 @@ panne**, 479 exécutions sur 1 000 violent la propriété.
 
 Le scénario lu dans l'historique :
 - les délais des nœuds 1 et 2 expirent à 2 ms d'écart ;
-- les deux se proclament leaders et écrivent (à 311 et 313 ms) ;
-- leurs battements sont **en vol** pendant 0 à 50 ms ;
-- ils écrivent encore (661 et 663 ms) ;
-- l'un finit par abdiquer.
+- les deux se proclament leaders et écrivent (à 311 et 313 ms), pendant que leurs battements sont encore
+  **en vol** (0 à 50 ms) ;
+- chacun reçoit le battement de l'autre et abdique : plus personne n'est leader ;
+- 300 ms plus tard, les deux délais expirent de nouveau presque ensemble. Les nœuds écrivent à 661 et 663 ms,
+  et le nœud 1 écrit encore à 711 ms, avant d'avoir reçu le battement du nœud 2. C'est la violation (1, 2, 1).
 
 Le protocole est faux dès son démarrage, sans qu'aucune panne ne soit nécessaire. Un test « avec quelques
 pannes » sur une seule exécution aurait pu passer, ou échouer sans qu'on comprenne pourquoi.
@@ -926,7 +927,9 @@ le meilleur test de régression possible : court, sans hasard caché, et il éch
 
 **4. La correction : des mandats numérotés et une clôture.**
 - Chaque nœud qui se proclame leader prend un mandat **plus grand** que tous ceux qu'il connaît, et propre à
-  lui (`(max/3 + 1) × 3 + id`), pour que deux nœuds n'aient jamais le même.
+  lui (`(mandat/3 + 1) × 3 + id`), pour que deux nœuds n'aient jamais le même. Il ne connaît que ce que les
+  battements lui ont appris. Une simulation qui lirait les mandats des autres nœuds donnerait au protocole
+  une information qu'aucun vrai nœud n'a, et ne prouverait rien.
 - Un leader abdique en recevant un mandat **supérieur**.
 - La ressource refuse tout mandat inférieur au plus grand vu.
 

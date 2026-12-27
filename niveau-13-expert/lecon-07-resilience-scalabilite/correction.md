@@ -210,7 +210,7 @@ func (c *Client) Call(rng *rand.Rand) bool {
 			return false
 		}
 		if !c.NoBackoff {
-			time.Sleep(backoff/2 + rand.N(backoff)) // jitter (N10 L9)
+			time.Sleep(backoff/2 + rng.N(backoff)) // jitter (N10 L9), tiré du générateur de la requête
 			backoff *= 2
 		}
 	}
@@ -617,9 +617,13 @@ de pause qui suit, d'où un total servi un peu supérieur à 700 par seconde de 
 - **Il n'augmente pas le débit utile** (579 → 555, dans le bruit de la mesure). La file reste longue d'une
   seconde : chaque requête attend presque tout son délai, et celles qui arrivent au bout de la file passent de
   justesse ou pas du tout. Respecter le délai **évite le gaspillage**, il ne **raccourcit pas la file**.
-- **Le reste du gaspillage** : une requête obtient sa connexion à 995 ms, la réponse part à 1 001 ms, et le
-  client est parti à 1 000 ms. Une marge règle ce cas : refuser de commencer quand il reste moins que la durée
-  du travail (5 ms, ou mieux le p99 mesuré).
+- **Le reste du gaspillage** a deux causes possibles :
+  - une requête obtient sa connexion à 995 ms, la réponse part à 1 001 ms, et le client est parti à 1 000 ms ;
+  - l'en-tête porte une **durée**, que le serveur compte à partir de la réception. Son délai finit donc un peu
+    après celui du client, du temps passé en route et dans les files du noyau.
+
+  Une marge règle ces cas : refuser de commencer quand il reste moins que la durée du travail (5 ms, ou mieux
+  le p99 mesuré).
 - **Avec le contrôle d'admission**, plus rien n'est traité pour rien : la file ne dépasse jamais quelques
   millisecondes. Le délai propagé et le contrôle d'admission sont **complémentaires**. L'un empêche de
   travailler pour un client parti, l'autre empêche la file de grandir.
@@ -663,11 +667,10 @@ func main() {
 	if *sched > 0 {
 		h = schedshed.New(*sched).Wrap(h)
 	}
-	mux := http.NewServeMux()
-	mux.Handle("/", h)
-	mux.Handle("/debug/", http.DefaultServeMux)
-	go func() { log.Fatal(http.ListenAndServe("127.0.0.1:8091", nil)) }() // administration (N12 L9)
-	log.Fatal(http.ListenAndServe(*addr, mux))
+	// pprof s'enregistre sur DefaultServeMux, servi seulement par l'adresse d'administration (N12 L9) :
+	// le serveur public ne l'expose pas.
+	go func() { log.Fatal(http.ListenAndServe("127.0.0.1:8091", nil)) }()
+	log.Fatal(http.ListenAndServe(*addr, h))
 }
 ```
 
@@ -745,6 +748,7 @@ type Shedder struct {
 
 // New démarre la surveillance : toutes les 100 ms, le p99 de la latence d'ordonnancement sur
 // l'intervalle est comparé à target, et la probabilité de refus monte ou descend.
+// La goroutine vit aussi longtemps que le programme : créer un seul Shedder par processus.
 func New(target time.Duration) *Shedder {
 	s := &Shedder{target: target}
 	go s.watch()
@@ -886,6 +890,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	fail, slow := t.rng.Float64() < t.ErrorProb, t.rng.Float64() < t.DelayProb
 	t.mu.Unlock()
 	if fail {
+		closeBody(req)
 		return nil, ErrInjected
 	}
 	if slow {
@@ -894,10 +899,18 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		select {
 		case <-timer.C:
 		case <-req.Context().Done(): // un retard injecté respecte l'annulation, comme un vrai réseau
+			closeBody(req)
 			return nil, req.Context().Err()
 		}
 	}
 	return t.Next.RoundTrip(req)
+}
+
+// closeBody : un RoundTripper doit toujours fermer le corps de la requête, même quand il échoue.
+func closeBody(req *http.Request) {
+	if req.Body != nil {
+		req.Body.Close()
+	}
 }
 ```
 
@@ -1494,8 +1507,10 @@ secondes 9 et 19.
    - **`Target` trop haut** (500 ms) : la limite monte jusqu'à laisser une file d'une demi-seconde. On retrouve
      le service sans protection, avec une latence élevée.
    - **Une requête lente pour une autre raison** (un gros résultat, une pause du GC) fait baisser la limite à
-     tort. La baisse est bornée (une fois par `Target`, ×0,9), mais une requête lente sur cent, au débit de
-     l'exemple, suffit à empêcher la limite de monter. Les limiteurs réels comparent plutôt une latence récente
+     tort. La baisse est bornée (une fois par `Target`, ×0,9), mais une requête lente sur cent suffit à
+     plafonner la limite vers 32, quelle que soit la capacité. À l'équilibre, 100 requêtes ajoutent `100/L` et
+     la requête lente retire `0,1 × L` ; d'où `L² ≈ 1 000`. Une simulation de 200 000 requêtes donne bien une
+     moyenne de 32. Les limiteurs réels comparent plutôt une latence récente
      à une latence de référence (la meilleure observée), ou utilisent un percentile plutôt qu'une requête
      isolée.
    - **Plusieurs instances** ajustent chacune leur limite, sans se coordonner, devant la même base. Elles
@@ -1584,8 +1599,8 @@ $ taskset -c 2-7 ./timeline -phases 500:10s,1200:5s,500:30s -retries 3 -budget 0
   saturent pas le serveur.
 - **Le budget divise les tentatives par 2,8** (1 270 par seconde pendant la pointe) et ramène le p99 des requêtes
   réussies de 490 à 90 ms. Sans budget, une partie des succès n'arrive qu'au troisième ou quatrième essai,
-  après des centaines de millisecondes d'attente. Le taux de succès est un peu plus bas avec le budget (57 % au
-  lieu de 56 à 63 %) : ces succès tardifs ne sont plus tentés.
+  après des centaines de millisecondes d'attente. Le taux de succès, lui, est comparable (57 à 58 % avec le
+  budget, 56 à 63 % sans) : les réessais n'ajoutent pas de capacité.
 - Un client bien écrit respecte aussi `Retry-After`, ce que ce générateur ne fait pas.
 
 5. **Quand le budget devient nécessaire : un refus qui coûte.** Le vrai réseau local ne permet pas de rendre le
@@ -1640,13 +1655,16 @@ func TestCostlyReject(t *testing.T) {
 $ go test -run CostlyReject -v ./overload/
 défi : refus à 5 ms, file de 40, abandon des requêtes expirées
                              0s   5s  10s  15s  20s  25s  30s  35s  40s  45s  50s  55s   tentatives
-C'. 3 réessais              100  100    6    5   78  100  100  100  100  100  100  100       14781
-C'. sans attente            100  100    5    3   77  100  100  100  100  100  100  100       14848
+C'. 3 réessais              100  100    6    4   81  100  100  100  100  100  100  100       14694
+C'. sans attente            100  100    5    3   77  100  100  100  100  100  100  100       14862
 D'. + budget 10 %           100  100   43   99  100  100  100  100  100  100  100  100        8260
 ```
 
-Sans budget, les réessais refusés volent du temps de travail. Pendant la pointe et la fenêtre qui suit, **5 %
-des requêtes seulement réussissent**, et il faut 10 s de plus pour se rétablir. L'attente exponentielle n'y
+(La ligne « sans attente » varie d'un point et de quelques dizaines de tentatives d'une exécution à l'autre : des
+réessais immédiats partent tous au même instant virtuel, et leur ordre n'est pas fixé.)
+
+Sans budget, les réessais refusés volent du temps de travail. Pendant la pointe et la fenêtre qui suit, **3 à
+6 % des requêtes seulement réussissent**, et il faut 10 s de plus pour se rétablir. L'attente exponentielle n'y
 change presque rien (6 % contre 5 %). Avec le budget, le taux de succès revient à 43 % pendant la pointe, et le
 service est sain dès la fenêtre suivante. En pratique, un refus coûte dès qu'il vient **après** une poignée de
 main TLS, une vérification de jeton ou la lecture du corps : c'est là que le budget devient indispensable.

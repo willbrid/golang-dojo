@@ -23,7 +23,7 @@ tests passent toujours) :
 //
 //	I1  open == len(idle) + lent + creating
 //	I2  open <= max
-//	I3  len(waiters) > 0  ⇒  len(idle) == 0
+//	I3  len(waiters) > 0  ⇒  len(idle) == 0 && open == max
 //	I4  une ressource prêtée l'est à un seul appelant à la fois
 //	I5  (extérieur) lent == nombre d'appelants qui tiennent une ressource
 //	C1  closed  ⇒  len(idle) == 0 && len(waiters) == 0
@@ -40,9 +40,12 @@ import (
 
 var ErrClosed = errors.New("pool fermé")
 
+// entry est ce qu'on range dans idle, et ce qu'on remet à un attendant : une ressource, ou (slot)
+// une place déjà comptée dans open et creating, à remplir par l'attendant.
 type entry[T comparable] struct {
 	r    T
 	born time.Time
+	slot bool
 }
 
 type Pool[T comparable] struct {
@@ -78,12 +81,46 @@ func (p *Pool[T]) expired(e entry[T]) bool {
 
 // destroyLocked retire une ressource du compte ; la destruction elle-même se fait hors du verrou.
 func (p *Pool[T]) destroyLocked(e entry[T], later *[]T) {
-	p.open--
 	delete(p.born, e.r) // sinon la map garderait une clé par ressource détruite
 	*later = append(*later, e.r)
-	if p.closed && p.open == 0 {
-		close(p.drained)
+	p.creating++ // la ressource devient une place réservée…
+	p.freeSlotLocked()
+}
+
+// freeSlotLocked rend une place réservée : au plus ancien attendant, sinon elle est supprimée.
+func (p *Pool[T]) freeSlotLocked() {
+	if len(p.waiters) > 0 {
+		w := p.waiters[0]
+		p.waiters = p.waiters[1:]
+		w <- entry[T]{slot: true}
+		return
 	}
+	p.creating--
+	p.open--
+	if p.closed && p.open == 0 {
+		close(p.drained) // une seule fois : après Close, open ne remonte jamais
+	}
+}
+
+// fill crée une ressource dans une place déjà réservée, hors du verrou.
+func (p *Pool[T]) fill(ctx context.Context, trash *[]T) (T, error) {
+	var zero T
+	r, err := p.create(ctx)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err != nil {
+		p.freeSlotLocked()
+		return zero, err
+	}
+	if p.closed { // fermé pendant la création : on ne la prête pas
+		*trash = append(*trash, r)
+		p.freeSlotLocked()
+		return zero, ErrClosed
+	}
+	p.creating--
+	p.born[r] = p.Now()
+	p.lent++
+	return r, nil
 }
 
 func (p *Pool[T]) Get(ctx context.Context) (T, error) {
@@ -114,26 +151,7 @@ func (p *Pool[T]) Get(ctx context.Context) (T, error) {
 		p.open++
 		p.creating++
 		p.mu.Unlock()
-		r, err := p.create(ctx)
-		p.mu.Lock()
-		p.creating--
-		if err != nil {
-			p.open--
-			if p.closed && p.open == 0 {
-				close(p.drained)
-			}
-			p.mu.Unlock()
-			return zero, err
-		}
-		if p.closed { // fermé pendant la création : on ne la prête pas
-			p.destroyLocked(entry[T]{r: r}, &trash)
-			p.mu.Unlock()
-			return zero, ErrClosed
-		}
-		p.born[r] = p.Now()
-		p.lent++
-		p.mu.Unlock()
-		return r, nil
+		return p.fill(ctx, &trash)
 	}
 	w := make(chan entry[T], 1)
 	p.waiters = append(p.waiters, w)
@@ -142,6 +160,9 @@ func (p *Pool[T]) Get(ctx context.Context) (T, error) {
 	case e, ok := <-w:
 		if !ok {
 			return zero, ErrClosed // Close a fermé notre canal
+		}
+		if e.slot {
+			return p.fill(ctx, &trash)
 		}
 		return e.r, nil
 	case <-ctx.Done():
@@ -157,7 +178,10 @@ func (p *Pool[T]) Get(ctx context.Context) (T, error) {
 			return zero, ctx.Err()
 		}
 	}
-	if e, ok := <-w; ok { // servis pendant l'annulation : on rend la ressource
+	switch e, ok := <-w; { // servis pendant l'annulation : on rend ce qu'on a reçu
+	case ok && e.slot:
+		p.freeSlotLocked()
+	case ok:
 		p.putLocked(e, &trash)
 	}
 	return zero, ctx.Err()
@@ -200,13 +224,13 @@ func (p *Pool[T]) Close(ctx context.Context) error {
 			close(w)
 		}
 		p.waiters = nil
+		if p.open == 0 { // rien à détruire ; sinon, la dernière destruction ferme drained
+			close(p.drained)
+		}
 		for _, e := range p.idle {
 			p.destroyLocked(e, &trash)
 		}
 		p.idle = nil
-		if p.open == 0 {
-			close(p.drained)
-		}
 	}
 	p.mu.Unlock()
 	for _, r := range trash {
@@ -230,7 +254,7 @@ func (p *Pool[T]) Check() error {
 		return errors.Join(ErrInvariant, errors.New("I1"))
 	case p.open > p.max:
 		return errors.Join(ErrInvariant, errors.New("I2"))
-	case len(p.waiters) > 0 && len(p.idle) > 0:
+	case len(p.waiters) > 0 && (len(p.idle) > 0 || p.open < p.max):
 		return errors.Join(ErrInvariant, errors.New("I3"))
 	case p.closed && (len(p.idle) > 0 || len(p.waiters) > 0):
 		return errors.Join(ErrInvariant, errors.New("C1"))
@@ -257,6 +281,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -365,6 +390,50 @@ func TestExpiredWhileIdle(t *testing.T) {
 		t.Fatal(err) // B1 détecte une date oubliée pour la ressource détruite
 	}
 }
+
+// Close quand tout est au repos : le cas le plus courant d'un arrêt.
+func TestCloseIdle(t *testing.T) {
+	for _, n := range []int{0, 1, 3} {
+		var destroyed atomic.Int64
+		p := New(3, func(context.Context) (*res, error) { return &res{}, nil }).
+			WithDestroy(func(*res) { destroyed.Add(1) })
+		var held []*res
+		for range n {
+			r, _ := p.Get(context.Background())
+			held = append(held, r)
+		}
+		for _, r := range held {
+			p.Put(r)
+		}
+		for range 2 { // un second Close ne fait rien de plus
+			if err := p.Close(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if destroyed.Load() != int64(n) {
+			t.Fatalf("%d détruites, attendu %d", destroyed.Load(), n)
+		}
+	}
+}
+
+// Une ressource détruite par Put libère une place : l'attendant doit en profiter.
+func TestExpiredWakesWaiter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := New(1, func(context.Context) (*res, error) { return &res{}, nil })
+		p.MaxLifetime = time.Minute
+		r, _ := p.Get(t.Context())
+		time.AfterFunc(2*time.Minute, func() { p.Put(r) }) // trop vieille au retour
+		ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+		defer cancel()
+		r2, err := p.Get(ctx)
+		if err != nil || r2 == r {
+			t.Fatalf("attendant : %v", err)
+		}
+		if err := p.Check(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
 ```
 
 ```
@@ -373,6 +442,8 @@ $ go test -race -v -run 'Close|Lifetime|Born|Expired' ./pool/
 --- PASS: TestMaxLifetime (0.00s)
 --- PASS: TestBornMapBounded (0.00s)
 --- PASS: TestExpiredWhileIdle (0.00s)
+--- PASS: TestCloseIdle (0.00s)
+--- PASS: TestExpiredWakesWaiter (0.00s)
 ```
 
 **E1, les invariants après `Close`.** I1 reste vrai, et c'est lui qui permet de savoir quand tout est
@@ -385,12 +456,16 @@ Il ne peut pas le savoir plus tôt. Une ressource prêtée est entre les mains d
 pas la lui reprendre. D'où le canal `drained`, fermé par la dernière destruction, et le `ctx` de `Close`
 pour ne pas attendre indéfiniment un appelant qui ne rend jamais sa ressource.
 
-Trois points de conception :
+Quatre points de conception :
 
 - **Les attendants sont réveillés** par la **fermeture** de leur canal (`close(w)`). La réception rend alors
   `ok == false`, et `Get` renvoie `ErrClosed`. C'est un signal à tous, sans envoyer de valeur.
 - **Une création en cours** pendant `Close` se termine hors du verrou. Au retour, on constate `closed`, et on
   détruit la ressource au lieu de la prêter. Sans ce cas, `Close` attendrait une ressource prêtée après lui.
+- **`drained` n'est fermé qu'une fois.** Quand toutes les ressources sont libres, c'est la destruction de la
+  dernière qui le ferme. Une version précédente de ce corrigé testait `open == 0` **après** la boucle de
+  destruction, et le refermait : `Close` paniquait (`close of closed channel`) dans le cas le plus courant, un
+  pool au repos. `TestClose` ne le voyait pas, car il garde des ressources prêtées. `TestCloseIdle` le couvre.
 - **La destruction se fait hors du verrou** (la liste `trash`) : fermer une connexion peut prendre du temps,
   et le pool ne doit pas se figer pendant ce temps.
 
@@ -406,6 +481,11 @@ le pool est souvent au repos.
 L'invariant L1 (« jamais une ressource trop vieille **prêtée** ») se vérifie **à la sortie d'`idle`**, pas en
 continu. Une ressource libre devient trop vieille par le seul passage du temps, sans qu'aucune opération ne
 s'exécute.
+
+**Détruire une ressource libère une place.** Si quelqu'un attend, il faut le lui dire, sinon il attend alors
+que le pool pourrait créer. C'est la fenêtre décrite dans le cours pour une création qui échoue, et
+`MaxLifetime` en ouvre une seconde : `Put` qui détruit une ressource trop vieille. Les deux passent par
+`freeSlotLocked`, et `TestExpiredWakesWaiter` vérifie le nouveau chemin.
 
 **Un défaut trouvé en écrivant ce corrigé.** La première version retirait la date de `born` seulement dans
 `Put`. Une ressource détruite par `Get` (expirée en attendant) ou par `Close` gardait sa date : la map
@@ -511,8 +591,7 @@ func pct(d []time.Duration, p float64) time.Duration { return d[int(p*float64(le
 
 func TestFairness(t *testing.T) {
 	cp := New(4, func() int { return 0 })
-	n := 0
-	mp := pool.New(4, func(context.Context) (*int, error) { n++; x := n; return &x, nil })
+	mp := pool.New(4, func(context.Context) (*int, error) { return new(int), nil })
 	for _, tc := range []struct {
 		name string
 		g    getter
@@ -807,11 +886,13 @@ type Batcher[T any] struct {
 
 	mu       sync.RWMutex // Add : RLock pendant l'envoi ; Close : Lock pour basculer closed
 	closed   bool
-	closing  atomic.Bool     // un seul Close
-	stopAdds chan struct{}   // fermé en premier par Close : réveille les Add bloqués
-	quit     chan struct{}   // fermé ensuite, quand plus aucun Add n'est en cours : la boucle vide
-	closeCtx context.Context // écrit par Close AVANT close(quit) : la fermeture le publie à la boucle
-	done     chan error      // erreur finale de la boucle
+	closing  atomic.Bool   // un seul Close
+	stopAdds chan struct{} // fermé en premier par Close : réveille les Add bloqués
+	quit     chan struct{} // fermé ensuite, quand plus aucun Add n'est en cours : la boucle vide
+	done     chan error    // erreur finale de la boucle
+
+	runCtx context.Context // passé à flush ; annulé quand le délai de Close est dépassé
+	cancel context.CancelFunc
 
 	// BuggyClose : Close n'attend pas les Add en cours (voir le corrigé).
 	BuggyClose bool
@@ -820,6 +901,7 @@ type Batcher[T any] struct {
 func New[T any](capacity, batchSize int, interval time.Duration, flush func(context.Context, []T) error) *Batcher[T] {
 	b := &Batcher[T]{in: make(chan T, capacity), flush: flush, size: batchSize, interval: interval,
 		retryWait: time.Millisecond, stopAdds: make(chan struct{}), quit: make(chan struct{}), done: make(chan error, 1)}
+	b.runCtx, b.cancel = context.WithCancel(context.Background())
 	go b.loop()
 	return b
 }
@@ -849,7 +931,8 @@ func (b *Batcher[T]) Add(ctx context.Context, x T) error {
 func (b *Batcher[T]) loop() {
 	var pending []T
 	var timer <-chan time.Time
-	send := func(ctx context.Context) error {
+	send := func() error {
+		ctx := b.runCtx
 		for len(pending) > 0 {
 			n := min(len(pending), b.size)
 			for { // réessayer jusqu'au succès : E1 « exactement une fois » côté regroupeur
@@ -876,11 +959,11 @@ func (b *Batcher[T]) loop() {
 				timer = time.After(b.interval)
 			}
 			pending = append(pending, x)
-			if len(pending) == b.size {
-				send(context.Background())
+			if len(pending) >= b.size {
+				send() // une erreur ici vient de Close ; le dernier send, plus bas, la rend
 			}
 		case <-timer:
-			send(context.Background())
+			send()
 		case <-b.quit:
 			for { // vider ce qui reste dans in : plus aucun Add ne peut y ajouter (voir Close)
 				select {
@@ -891,13 +974,15 @@ func (b *Batcher[T]) loop() {
 				}
 				break
 			}
-			b.done <- send(b.closeCtx)
+			b.done <- send()
 			return
 		}
 	}
 }
 
-// Close cesse d'accepter, écrit tout ce qui a été accepté, et rend la main.
+// Close cesse d'accepter, écrit tout ce qui a été accepté, et rend la main. Si ctx expire avant, le
+// contexte de flush est annulé, y compris pour un lot déjà en cours de réessai, et Close rend l'erreur
+// (flush doit donc respecter son contexte).
 //
 // L'ordre compte : (1) réveiller les Add bloqués ; (2) attendre qu'aucun Add ne soit en cours
 // (Lock) et interdire les suivants ; (3) seulement alors, demander à la boucle de vider in. Un Add
@@ -906,8 +991,10 @@ func (b *Batcher[T]) Close(ctx context.Context) error {
 	if !b.closing.CompareAndSwap(false, true) {
 		return ErrClosed
 	}
+	defer b.cancel()
+	stop := context.AfterFunc(ctx, b.cancel) // le délai de Close vaut pour TOUS les flush restants
+	defer stop()
 	if b.BuggyClose {
-		b.closeCtx = ctx
 		close(b.stopAdds)
 		close(b.quit) // ERREUR : un Add peut encore réussir son envoi après le vidage de la boucle
 		return <-b.done
@@ -916,7 +1003,6 @@ func (b *Batcher[T]) Close(ctx context.Context) error {
 	b.mu.Lock()       // (2) les Add réveillés relâchent RLock
 	b.closed = true
 	b.mu.Unlock()
-	b.closeCtx = ctx
 	close(b.quit) // (3)
 	return <-b.done
 }
@@ -1078,6 +1164,23 @@ func TestCloseUnblocksAdd(t *testing.T) {
 		}
 	})
 }
+
+// Un flush qui échoue toujours : Close rend une erreur à l'expiration de son ctx, sans rester bloqué.
+func TestCloseBounded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		broken := errors.New("base en panne")
+		b := New(4, 1, time.Hour, func(context.Context, []int) error { return broken })
+		b.Add(t.Context(), 1)
+		time.Sleep(time.Second) // le lot est déjà en cours de réessai
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		start := time.Now()
+		err := b.Close(ctx)
+		if d := time.Since(start); d != 5*time.Second || !errors.Is(err, broken) {
+			t.Fatalf("Close en %v : %v", d, err)
+		}
+	})
+}
 ```
 
 ```
@@ -1088,6 +1191,7 @@ BuggyClose=true  éléments acceptés mais jamais écrits, sur 20 essais : 32
 --- PASS: TestInterval (0.00s)
     batch_test.go:149: acceptés 2, refusés 8, écrits 2, Close en 200ms (temps virtuel)
 --- PASS: TestCloseUnblocksAdd (0.00s)
+--- PASS: TestCloseBounded (0.05s)
 ```
 
 **L'invariant extérieur E1** est vérifié au repos, après `Close`. Chaque élément pour lequel `Add` a rendu
@@ -1098,7 +1202,7 @@ compteur d'appels simultanés).
 **La course de `Close`**, la difficulté de l'exercice. Une version naïve (`BuggyClose`) ferme `quit`, et la
 boucle vide `in` puis écrit. Mais un `Add` déjà dans son `select` peut encore réussir `b.in <- x` **après** le
 vidage : l'élément est accepté (`Add` rend `nil`) et ne sera jamais écrit. Mesuré : **32** éléments perdus en
-20 essais, entre 15 et 55 selon les exécutions. `-race` ne voit rien, et seule la vérification au repos de E1
+20 essais, entre 15 et 58 selon les exécutions. `-race` ne voit rien, et seule la vérification au repos de E1
 le révèle, comme pour le pool du cours.
 
 La correction ordonne trois étapes :
@@ -1107,7 +1211,7 @@ La correction ordonne trois étapes :
    pendant leur envoi) et interdit les suivants ;
 3. seulement alors, fermer `quit` : la boucle vide `in`, que plus personne ne peut remplir.
 
-**Deux défauts de ma propre première version**, trouvés par les tests :
+**Trois défauts de ma propre première version** :
 
 - **Un test qui ne testait rien.** `TestCloseUnblocksAdd` « réussissait » parce qu'aucun `Add` n'était
   bloqué : la boucle vidait la file aussitôt. Refait avec un `flush` lent, il a montré le second défaut.
@@ -1116,6 +1220,10 @@ La correction ordonne trois étapes :
   sous `synctest` le test restait bloqué indéfiniment. Une goroutine bloquée sur un `sync.Mutex` n'est pas
   « durablement bloquée » pour `synctest`, qui n'avance donc plus le temps virtuel. La correction réveille
   d'abord, et vérifie la double fermeture par un `atomic.Bool`, sans verrou.
+- **Un `Close(ctx)` qui ignorait `ctx`.** Le contexte de `Close` ne valait que pour le vidage final. Si un lot
+  était déjà en cours de réessai et que `flush` échouait toujours, la boucle ne sortait jamais, et `Close` non
+  plus. Aucun test ne le voyait, car tous les `flush` finissaient par réussir. Un seul contexte sert maintenant
+  à tous les `flush`, et le délai de `Close` l'annule (`TestCloseBounded`).
 
 **P1, le déclenchement par `Interval`**, est vérifié en temps virtuel (`synctest`). Un seul élément, et le lot
 part à exactement 1 s.
