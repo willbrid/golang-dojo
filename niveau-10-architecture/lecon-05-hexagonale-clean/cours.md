@@ -41,6 +41,90 @@ La *clean architecture* dit la même chose avec des cercles concentriques (entit
 adaptateurs d'interface, frameworks) et la même règle. Les différences entre ces écoles sont surtout de
 vocabulaire.
 
+Chaque mot du schéma, sur la plus petite application possible : un cœur, un port de chaque côté, deux adaptateurs de chaque côté.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"strings"
+)
+
+// ----- LE CŒUR -----
+
+// Port d'ENTRÉE : ce que le cœur offre.
+type Converter interface{ ToEuros(francs float64) string }
+
+// Port de SORTIE : ce dont il a besoin.
+type Journal interface{ Record(line string) }
+
+type core struct{ journal Journal }
+
+func NewCore(j Journal) Converter { return &core{j} }
+
+func (c *core) ToEuros(francs float64) string {
+	s := fmt.Sprintf("%.2f €", francs/6.55957) // la règle : le taux officiel, l'arrondi
+	c.journal.Record(fmt.Sprintf("%.2f F → %s", francs, s))
+	return s
+}
+
+// ----- ADAPTATEURS D'ENTRÉE : ils appellent le cœur -----
+
+func fromArgs(c Converter, args []string, out io.Writer) {
+	for _, a := range args {
+		var f float64
+		if _, err := fmt.Sscan(a, &f); err != nil {
+			fmt.Fprintf(out, "%q : nombre attendu\n", a)
+			continue
+		}
+		fmt.Fprintln(out, c.ToEuros(f))
+	}
+}
+
+func fromText(c Converter, text string, out io.Writer) { // une autre porte, le même cœur
+	fromArgs(c, strings.Fields(text), out)
+}
+
+// ----- ADAPTATEURS DE SORTIE : le cœur les appelle -----
+
+type memory struct{ lines []string }
+
+func (m *memory) Record(l string) { m.lines = append(m.lines, l) }
+
+type writer struct{ w io.Writer }
+
+func (w writer) Record(l string) { fmt.Fprintln(w.w, "[journal]", l) }
+
+// ----- L'ASSEMBLAGE -----
+
+func main() {
+	m := &memory{}
+	c := NewCore(m)
+	fromArgs(c, []string{"100", "dix"}, os.Stdout)
+	fromText(c, "6.55957 1000", os.Stdout)
+	fmt.Printf("%q\n", m.lines)
+
+	fromArgs(NewCore(writer{os.Stdout}), []string{"50"}, os.Stdout) // autre sortie, cœur inchangé
+}
+```
+
+Sortie :
+
+```
+15.24 €
+"dix" : nombre attendu
+1.00 €
+152.45 €
+["100.00 F → 15.24 €" "6.56 F → 1.00 €" "1000.00 F → 152.45 €"]
+[journal] 50.00 F → 7.62 €
+7.62 €
+```
+
 ### Ce qui est propre à Go
 
 - Les ports de sortie sont des **interfaces déclarées par le cœur** (côté consommateur, leçon 4). Les
@@ -53,11 +137,88 @@ vocabulaire.
   dépendre directement de la struct de service (leçon 2) : c'est l'écart le plus courant, et le plus
   raisonnable, avec la version « pure » de l'architecture.
 
+L'adaptateur `sms` satisfait le port du cœur **sans l'importer** : `go list` le montre. Et le service est rendu sous forme de struct : pas de port d'entrée, parce que rien ici ne le demande.
+
+#### Programme complet
+
+```go
+// Fichier : core/core.go
+package core
+
+import "fmt"
+
+// Le port de sortie, déclaré par celui qui s'en sert.
+type notifier interface {
+	Notify(member, msg string) error
+}
+
+type Service struct{ notify notifier }
+
+// New rend *Service (une struct) : les adaptateurs d'entrée peuvent en dépendre directement.
+func New(n notifier) *Service { return &Service{n} }
+
+func (s *Service) Lend(member, book string) string {
+	if err := s.notify.Notify(member, "emprunt de "+book); err != nil {
+		return fmt.Sprintf("%s prêté (non notifié : %v)", book, err)
+	}
+	return book + " prêté"
+}
+```
+
+```go
+// Fichier : sms/sms.go
+// Package sms ignore l'existence de core.
+package sms
+
+import "errors"
+
+type Gateway struct{ Credit int }
+
+func (g *Gateway) Notify(to, _ string) error {
+	if g.Credit <= 0 {
+		return errors.New("crédit épuisé pour " + to)
+	}
+	g.Credit--
+	return nil
+}
+```
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"fmt"
+
+	"exemple/core"
+	"exemple/sms"
+)
+
+func main() {
+	svc := core.New(&sms.Gateway{Credit: 1}) // la conformité est vérifiée ICI, par le compilateur
+	fmt.Println(svc.Lend("ada", "Nana"))
+	fmt.Println(svc.Lend("bob", "Germinal"))
+	// core.New(sms.Gateway{Credit: 1}) // ERREUR : method Notify has pointer receiver
+}
+```
+
+Sortie :
+
+```
+$ go run .
+Nana prêté
+Germinal prêté (non notifié : crédit épuisé pour bob)
+$ go list -f '{{.ImportPath}} → {{join .Imports " "}}' ./...
+exemple → exemple/core exemple/sms fmt
+exemple/core → fmt
+exemple/sms → errors
+```
+
 ### Ce que ça coûte
 
-Mesuré sur l'exemple, sans compter les tests : **6 fichiers dans 6 paquets, 156 lignes**, pour une règle
-(« 3 emprunts au plus ») et une notification. La version de la leçon 1 faisait la même chose avec trois
-paquets. Les coûts réels d'une architecture hexagonale appliquée à la lettre :
+Mesuré sur l'exemple, sans compter les tests : **6 fichiers dans 5 paquets, 157 lignes**, pour une règle
+(« 3 emprunts au plus ») et une notification. La leçon 1 appliquait des règles comparables, sans CLI ni
+notification, avec trois paquets. Les coûts réels d'une architecture hexagonale appliquée à la lettre :
 
 | Coût | Manifestation |
 |---|---|
@@ -76,6 +237,101 @@ Et les bénéfices réels :
 | Changer une technologie | Remplacer un fournisseur de courriel, migrer de base : un adaptateur à réécrire. |
 | Frontières claires | Grandes équipes, longue durée de vie. |
 
+Compter vaut mieux que débattre. Ce programme lit un source avec `go/parser` (N9 L4) et repère les interfaces, en séparant celles qui n'ont qu'une implémentation. Il ne regarde que les noms des méthodes : un indicateur, pas une preuve.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"slices"
+	"strings"
+)
+
+const src = `package app
+
+type Members interface { Count(id string) int }
+type Clock interface { Now() int64 }
+type Repo interface { Load(id string) string; Save(s string) }
+
+type pgMembers struct{}
+func (pgMembers) Count(string) int { return 0 }
+type fakeMembers struct{}
+func (fakeMembers) Count(string) int { return 0 }
+type realClock struct{}
+func (realClock) Now() int64 { return 0 }
+type repo struct{}
+func (*repo) Load(string) string { return "" }
+func (*repo) Save(string) {}
+`
+
+func main() {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "app.go", src, 0)
+	if err != nil {
+		panic(err)
+	}
+	ifaces := map[string][]string{}  // interface → méthodes
+	methods := map[string][]string{} // type → méthodes
+	for _, d := range f.Decls {
+		switch d := d.(type) {
+		case *ast.FuncDecl:
+			if d.Recv == nil {
+				continue
+			}
+			t := d.Recv.List[0].Type
+			if star, ok := t.(*ast.StarExpr); ok {
+				t = star.X
+			}
+			if id, ok := t.(*ast.Ident); ok {
+				methods[id.Name] = append(methods[id.Name], d.Name.Name)
+			}
+		case *ast.GenDecl:
+			for _, s := range d.Specs {
+				ts, ok := s.(*ast.TypeSpec)
+				if !ok {
+					continue
+				}
+				if it, ok := ts.Type.(*ast.InterfaceType); ok {
+					for _, m := range it.Methods.List {
+						for _, n := range m.Names {
+							ifaces[ts.Name.Name] = append(ifaces[ts.Name.Name], n.Name)
+						}
+					}
+				}
+			}
+		}
+	}
+	for _, name := range []string{"Members", "Clock", "Repo"} {
+		var impl []string
+		for t, ms := range methods {
+			if !slices.ContainsFunc(ifaces[name], func(m string) bool { return !slices.Contains(ms, m) }) {
+				impl = append(impl, t)
+			}
+		}
+		slices.Sort(impl)
+		note := ""
+		if len(impl) == 1 {
+			note = "← une seule : l'interface sert-elle à un test ? à un découplage ?"
+		}
+		fmt.Printf("%-8s %-24s %s\n", name, strings.Join(impl, ", "), note)
+	}
+}
+```
+
+Sortie :
+
+```
+Members  fakeMembers, pgMembers   
+Clock    realClock                ← une seule : l'interface sert-elle à un test ? à un découplage ?
+Repo     repo                     ← une seule : l'interface sert-elle à un test ? à un découplage ?
+```
+
 ### Quand ne pas le faire
 
 - **Un service CRUD** sans règles : les ports ne protègent rien ; tout le code est de la conversion.
@@ -91,6 +347,92 @@ Le bon usage en Go est presque toujours **partiel** : un domaine sans dépendanc
 interfaces de sortie déclarées par le domaine (là où un test ou une seconde implémentation les
 justifient), des adaptateurs qui dépendent du service concret. C'est l'essentiel du bénéfice pour une
 fraction du coût.
+
+L'usage partiel sur un petit service : une règle pure, une interface de sortie parce qu'un test en a besoin, un handler qui appelle la struct. Un seul fichier.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+)
+
+var ErrTooBig = errors.New("image trop grande")
+
+// La règle : pure, donc ni port ni adaptateur pour la tester.
+func fit(w, h, box int) (int, int, error) {
+	if w > 10_000 || h > 10_000 {
+		return 0, 0, ErrTooBig
+	}
+	if w <= box && h <= box {
+		return w, h, nil // ne jamais agrandir
+	}
+	if w >= h {
+		return box, max(1, h*box/w), nil
+	}
+	return max(1, w*box/h), box, nil
+}
+
+// Le seul accès au monde extérieur, donc la seule interface.
+type sizes interface {
+	Size(id string) (w, h int, err error)
+}
+
+type Service struct{ src sizes }
+
+func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	box, err := strconv.Atoi(r.FormValue("box"))
+	if err != nil || box < 1 {
+		http.Error(w, "box : entier positif", http.StatusBadRequest)
+		return
+	}
+	iw, ih, err := s.src.Size(r.FormValue("id"))
+	if err != nil {
+		http.Error(w, "image inconnue", http.StatusNotFound)
+		return
+	}
+	iw, ih, err = fit(iw, ih, box)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		return
+	}
+	fmt.Fprintf(w, "%dx%d\n", iw, ih)
+}
+
+type table map[string][2]int
+
+func (t table) Size(id string) (int, int, error) {
+	s, ok := t[id]
+	if !ok {
+		return 0, 0, errors.New("absente")
+	}
+	return s[0], s[1], nil
+}
+
+func main() {
+	svc := &Service{table{"a": {4000, 3000}, "b": {20_000, 10}}}
+	for _, q := range []string{"id=a&box=200", "id=b&box=200", "id=c&box=200", "id=a&box=x"} {
+		rec := httptest.NewRecorder()
+		svc.ServeHTTP(rec, httptest.NewRequest("GET", "/fit?"+q, nil))
+		fmt.Printf("%-14s %d %s", q, rec.Code, rec.Body)
+	}
+}
+```
+
+Sortie :
+
+```
+id=a&box=200   200 200x150
+id=b&box=200   422 image trop grande
+id=c&box=200   404 image inconnue
+id=a&box=x     400 box : entier positif
+```
 
 ## Exemple
 
@@ -282,6 +624,7 @@ func Handler(l core.Lending) http.Handler {
 		case err != nil:
 			http.Error(w, "erreur interne", http.StatusInternalServerError)
 		default:
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
 			json.NewEncoder(w).Encode(map[string]any{"due": due})
 		}
@@ -411,6 +754,7 @@ exemple/core             → context errors fmt time
 |---|---|
 | `core.Lending` (port d'entrée) | Ce que le cœur offre ; `New` le rend, la struct `service` reste non exportée. |
 | `core.Members`, `core.Notifier` (ports de sortie) | Déclarés par le cœur, selon ses besoins. |
+| `Loans` puis `AddLoan` | Deux appels, donc pas atomiques : même limite qu'à la leçon 1 si deux demandes arrivent en même temps. Le bon port serait une opération unique ou une transaction (leçon 2). |
 | Échec de notification ignoré | Une règle métier explicite : l'emprunt est fait même si le courriel échoue (la leçon 8 fera mieux). |
 | `memory`, `console` sans import de `core` | Satisfaction implicite des ports : propre à Go. |
 | `httpin`, `cliin` importent `core` | Les adaptateurs d'entrée connaissent le port qu'ils appellent et ses erreurs. |
@@ -429,6 +773,90 @@ exemple/core             → context errors fmt time
 6. **Débattre de vocabulaire** (hexagonale contre oignon contre clean) au lieu de vérifier le sens des
    imports.
 
+Un port qui laisse passer la technologie : il porte le nom d'une interface du cœur, mais ses types viennent du stockage. Le cœur dépend alors de `database/sql`, même « à travers un port ».
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+)
+
+// FAUTE : le port parle SQL. Un stockage en mémoire devrait fabriquer des sql.Null et rendre sql.ErrNoRows.
+type badPort interface {
+	Email(ctx context.Context, tx *sql.Tx, id string) (sql.Null[string], error)
+}
+
+// CORRIGÉ : le port parle métier. L'absence d'adresse et l'adhérent inconnu ont leur nom.
+var (
+	ErrNoMember = errors.New("adhérent inconnu")
+	ErrNoEmail  = errors.New("adresse non renseignée")
+)
+
+type port interface {
+	Email(ctx context.Context, id string) (string, error)
+}
+
+// Le cœur : il décide quoi faire de chaque cas, sans rien savoir de SQL.
+func channel(ctx context.Context, p port, id string) (string, error) {
+	switch email, err := p.Email(ctx, id); {
+	case errors.Is(err, ErrNoEmail):
+		return "courrier postal", nil
+	case err != nil:
+		return "", err
+	default:
+		return "courriel à " + email, nil
+	}
+}
+
+// L'adaptateur : la traduction, à un seul endroit. query tient lieu de db.QueryRowContext(…).Scan(…).
+type sqlAdapter struct {
+	query func(id string) (sql.Null[string], error)
+}
+
+func (a sqlAdapter) Email(_ context.Context, id string) (string, error) {
+	v, err := a.query(id)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return "", ErrNoMember
+	case err != nil:
+		return "", fmt.Errorf("lire l'adresse : %w", err)
+	case !v.Valid:
+		return "", ErrNoEmail
+	}
+	return v.V, nil
+}
+
+func main() {
+	rows := map[string]sql.Null[string]{"ada": {V: "ada@example.org", Valid: true}, "bob": {}}
+	a := sqlAdapter{func(id string) (sql.Null[string], error) {
+		v, ok := rows[id]
+		if !ok {
+			return v, sql.ErrNoRows
+		}
+		return v, nil
+	}}
+	for _, id := range []string{"ada", "bob", "zoé"} {
+		fmt.Print(id, " : ")
+		fmt.Println(channel(context.Background(), a, id))
+	}
+	var _ badPort // déclaré pour la comparaison, jamais implémenté
+}
+```
+
+Sortie :
+
+```
+ada : courriel à ada@example.org <nil>
+bob : courrier postal <nil>
+zoé :  adhérent inconnu
+```
+
 ## Bonnes pratiques Go
 
 - Garder l'essentiel : domaine sans technologie, dépendances vers lui, ports de sortie déclarés par lui.
@@ -437,6 +865,75 @@ exemple/core             → context errors fmt time
 - Organiser par fonctionnalité ; un paquet d'adaptateur par technologie, quand il a du contenu.
 - Vérifier la règle de dépendance avec `go list` (et par un test, leçon 7).
 - Mesurer le coût (fichiers, lignes, conversions) et le comparer aux bénéfices attendus.
+
+Vérifier la règle de dépendance dans un programme : `go list -deps` rend **tout** ce dont dépend le cœur, directement ou non. La leçon 7 en fait un test.
+
+#### Programme complet
+
+```go
+// Fichier : core/core.go
+package core
+
+import (
+	"strings"
+
+	"exemple/text"
+)
+
+func Title(s string) string { return text.Clean(strings.ToUpper(s)) }
+```
+
+```go
+// Fichier : text/text.go
+// Package text a l'air innocent…
+package text
+
+import (
+	"net/url" // …mais tire un paquet réseau
+	"strings"
+)
+
+func Clean(s string) string { return url.PathEscape(strings.TrimSpace(s)) }
+```
+
+```go
+// Fichier : check/main.go
+package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+)
+
+// Ce que le cœur ne doit jamais tirer, même à travers un autre paquet.
+var forbidden = []string{"net/http", "net/url", "database/sql", "os/exec"}
+
+func main() {
+	out, err := exec.Command("go", "list", "-deps", "exemple/core").Output()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	deps := strings.Fields(string(out))
+	fmt.Println("dépend de exemple/text :", slices.Contains(deps, "exemple/text"))
+	for _, f := range forbidden {
+		if slices.Contains(deps, f) {
+			fmt.Println("INTERDIT dans le cœur :", f)
+		}
+	}
+}
+```
+
+Sortie :
+
+```
+$ go run ./check
+dépend de exemple/text : true
+INTERDIT dans le cœur : net/url
+```
 
 ## Ce que je dois retenir
 
