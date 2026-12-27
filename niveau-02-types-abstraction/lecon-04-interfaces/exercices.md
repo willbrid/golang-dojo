@@ -17,7 +17,7 @@ les trois. Expliquer en deux phrases pourquoi c'est possible.
 **E3 — Switch de type.**
 Écrire `Describe(v any) string` qui traite : `nil`, `int`, `float64`, `string`, `[]any`,
 `map[string]any`, `error`, et un cas par défaut affichant le type avec `%T`. Le tester avec
-huit valeurs. *(C'est exactement ce que fait un décodeur JSON — leçon du niveau 5.)*
+huit valeurs. *(C'est exactement ce que fait un décodeur JSON — niveau 4, leçon 6.)*
 
 **E4 — Le piège nil.**
 Reproduire le piège de l'interface nil : une fonction qui retourne `error` à partir d'une
@@ -86,7 +86,7 @@ fonctionnent. *(C'est exactement ce que fait `net/http` avec `http.Flusher`.)*
 déléguer. Il doit satisfaire `Notifier` lui-même, et fonctionner avec n'importe quelle
 implémentation, y compris une autre décoration. Empiler trois décorateurs et vérifier
 l'ordre d'exécution.
-*Ce patron est le fondement des middlewares HTTP du niveau 5 — le reconnaître ici fait
+*Ce patron est le fondement des middlewares HTTP du niveau 7 — le reconnaître ici fait
 gagner une semaine plus tard.*
 
 **c) Question de conception, réponse écrite de 10 à 15 lignes.**

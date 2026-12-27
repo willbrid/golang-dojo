@@ -1,6 +1,6 @@
 # Leçon 10 — Exercices
 
-Code dans `mes-solutions/niveau-01/lecon-08/`.
+Code dans `mes-solutions/niveau-01/lecon-10/`.
 
 ## Exercices faciles
 

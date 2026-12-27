@@ -28,6 +28,45 @@ Une `string` quelconque, elle, peut contenir **n'importe quels octets** : rien n
 qu'une chaîne lue dans un fichier ou sur le réseau soit de l'UTF-8 valide (`utf8.ValidString`
 le vérifie).
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"unicode/utf8"
+)
+
+func main() {
+	s := "héllo"
+	fmt.Println(len(s), s[1])
+	fmt.Printf("%T % x\n", s[1], s) // un byte ; tous les octets en hexadécimal
+
+	// Découper aux mauvais octets coupe une lettre en deux.
+	fmt.Printf("%q %q\n", s[:2], s[:3])
+
+	// N'importe quels octets sont permis ; UTF-8 est une convention, pas une garantie.
+	raw := "\xff\xfe"
+	fmt.Println(len(raw), utf8.ValidString(raw), utf8.ValidString(s))
+
+	// Deux écritures de littéraux : interprétée ("…") et brute (`…`)
+	fmt.Println("a\tb", len("a\tb"))
+	fmt.Println(`a\tb`, len(`a\tb`)) // aucun échappement : 4 octets
+}
+```
+
+Sortie :
+
+```
+6 195
+uint8 68 c3 a9 6c 6c 6f
+"h\xc3" "hé"
+2 false true
+a	b 3
+a\tb 4
+```
+
 ### Immuables
 
 ```go
@@ -40,6 +79,52 @@ C'est ce qui permet de passer des chaînes par valeur sans copier les octets : e
 une `string` est un couple (pointeur vers les octets, longueur). La copier copie ces deux
 mots machine, jamais le contenu. Conséquence : passer une chaîne de 10 Mo à une fonction
 ne coûte rien.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strings"
+	"unsafe"
+)
+
+func shout(s string) string {
+	s = strings.ToUpper(s) // ne change que la copie locale
+	return s
+}
+
+func main() {
+	s := "bonjour"
+	// s[0] = 'B' // ERREUR : cannot assign to s[0] (neither addressable nor a map index expression)
+
+	// « Modifier » = construire une nouvelle chaîne
+	t := "B" + s[1:]
+	fmt.Println(s, t)
+
+	fmt.Println(shout(s), s)
+
+	// Ou passer par un []byte (qui copie), pour de l'ASCII
+	b := []byte(s)
+	b[0] = 'B'
+	fmt.Println(string(b), s)
+
+	// La valeur elle-même est petite, quelle que soit la longueur du texte.
+	long := strings.Repeat("x", 10_000_000)
+	fmt.Println(unsafe.Sizeof(s), unsafe.Sizeof(long), len(long))
+}
+```
+
+Sortie :
+
+```
+bonjour Bonjour
+BONJOUR bonjour
+Bonjour bonjour
+16 16 10000000
+```
 
 ### `byte` vs `rune`
 
@@ -63,6 +148,50 @@ compte deux. Pour du texte affiché à un humain, il faut la notion de *grapheme
 que la bibliothèque standard ne fournit pas. En pratique, ça n'arrive que pour du traitement
 typographique sérieux — mais il faut savoir que le problème existe.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"unicode/utf8"
+)
+
+func main() {
+	fmt.Println('A', 'é', '🙂')                                           // des nombres
+	fmt.Printf("%c %c %U\n", 65, 128578, 'é')                            // %c : le caractère ; %U : U+XXXX
+	fmt.Printf("%T %T\n", "é"[0], 'é')                                   // uint8 et int32
+	fmt.Println(utf8.RuneLen('A'), utf8.RuneLen('é'), utf8.RuneLen('🙂')) // octets nécessaires
+
+	s := "héllo"
+	fmt.Println(len(s), utf8.RuneCountInString(s), len([]rune(s)))
+
+	// Un « caractère » perçu peut compter plusieurs runes.
+	one, two := "é", "e\u0301"
+	fmt.Println(one, two, one == two)
+	fmt.Println(utf8.RuneCountInString(one), utf8.RuneCountInString(two))
+	fmt.Println(utf8.RuneCountInString("🇫🇷"), len("🇫🇷")) // le drapeau : 2 runes, 8 octets
+
+	// Arithmétique sur les runes : ce sont des entiers.
+	fmt.Println(string('a'+2), '7'-'0')
+}
+```
+
+Sortie :
+
+```
+65 233 128578
+A 🙂 U+00E9
+uint8 int32
+1 2 4
+6 5 5
+é é false
+1 2
+2 8
+c 7
+```
+
 ### Parcourir une chaîne : deux boucles, deux résultats
 
 ```go
@@ -85,6 +214,58 @@ l'UTF-8 automatiquement ; c'est presque toujours ce qu'on veut.
 
 Un octet invalide en UTF-8 est remplacé par `utf8.RuneError` (`U+FFFD`, le fameux « � ») —
 `range` ne panique jamais.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"unicode/utf8"
+)
+
+func main() {
+	s := "héllo"
+	for i := 0; i < len(s); i++ {
+		fmt.Printf("%d:%d ", i, s[i])
+	}
+	fmt.Println()
+	for i, r := range s {
+		fmt.Printf("%d:%c ", i, r)
+	}
+	fmt.Println()
+
+	// Le numéro de rune, s'il est nécessaire, se compte à part.
+	n := 0
+	for i := range s {
+		if n == 2 {
+			fmt.Println("la 3e rune commence à l'octet", i)
+		}
+		n++
+	}
+
+	// Un octet invalide donne U+FFFD et avance d'un octet, sans panique.
+	for i, r := range "a\xffb" {
+		fmt.Print(i, ":", r == utf8.RuneError, " ")
+	}
+	fmt.Println()
+
+	// Reculer d'une rune à partir de la fin
+	r, size := utf8.DecodeLastRuneInString("café")
+	fmt.Println(string(r), size)
+}
+```
+
+Sortie :
+
+```
+0:104 1:195 2:169 3:108 4:108 5:111 
+0:h 1:é 3:l 4:l 5:o 
+la 3e rune commence à l'octet 3
+0:false 1:true 2:false 
+é 2
+```
 
 ### Construire des chaînes : `+` est un piège en boucle
 
@@ -110,6 +291,78 @@ s := strings.Join(words, "")
 évite la copie finale. Sa zéro-valeur est utilisable (`var b strings.Builder`) — l'illustration directe
 du principe vu en leçon 2. Pour 3 concaténations, `+` est parfaitement bien ; le problème
 est la **boucle**.
+
+Le programme compte les **allocations** de chaque méthode avec `testing.AllocsPerRun`, un outil du
+niveau 5 : contrairement à une durée, ce nombre ne dépend pas de la machine.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
+
+func concat(words []string) string {
+	s := ""
+	for _, w := range words {
+		s += w
+	}
+	return s
+}
+
+func build(words []string) string {
+	var b strings.Builder
+	for _, w := range words {
+		b.WriteString(w)
+	}
+	return b.String()
+}
+
+func buildGrow(words []string, size int) string {
+	var b strings.Builder
+	b.Grow(size) // taille connue : une seule allocation
+	for _, w := range words {
+		b.WriteString(w)
+	}
+	return b.String()
+}
+
+func main() {
+	words := make([]string, 1000)
+	for i := range words {
+		words[i] = "bonjour"
+	}
+	same := concat(words) == build(words) && build(words) == strings.Join(words, "")
+	fmt.Println("mêmes résultats :", same)
+
+	fmt.Println("+=            :", testing.AllocsPerRun(10, func() { concat(words) }), "allocations")
+	fmt.Println("Builder       :", testing.AllocsPerRun(10, func() { build(words) }), "allocations")
+	fmt.Println("Builder + Grow:", testing.AllocsPerRun(10, func() { buildGrow(words, 7000) }), "allocation")
+	fmt.Println("Join          :", testing.AllocsPerRun(10, func() { strings.Join(words, "") }), "allocation")
+
+	// Le Builder accepte aussi des runes, des octets, et fmt.
+	var b strings.Builder
+	b.WriteRune('é')
+	b.WriteByte('-')
+	fmt.Fprintf(&b, "%03d", 7) // &b : l'adresse du Builder (niveau 2)
+	fmt.Println(b.String(), b.Len())
+}
+```
+
+Sortie :
+
+```
+mêmes résultats : true
++=            : 999 allocations
+Builder       : 15 allocations
+Builder + Grow: 1 allocation
+Join          : 1 allocation
+é-007 6
+```
 
 ### Le paquet `strings`, l'essentiel
 
@@ -137,6 +390,59 @@ Attention à `strings.ToUpper` : c'est de l'Unicode, pas de l'ASCII. Pour compar
 tenir compte de la casse, `strings.EqualFold` est plus correct que
 `ToLower(a) == ToLower(b)` (et plus rapide, il n'alloue pas).
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+func main() {
+	s := "  docs/guide/intro.go  "
+	p := strings.TrimSpace(s)
+	fmt.Println(strings.Contains(p, "guide"), strings.HasPrefix(p, "docs"), strings.HasSuffix(p, ".go"))
+	fmt.Println(strings.Index(p, "/"), strings.LastIndex(p, "/"), strings.Index(p, "?"))
+
+	// Split garde les morceaux vides ; Fields ignore les espaces répétées.
+	fmt.Printf("%q\n", strings.Split("a,,b,", ","))
+	fmt.Printf("%q\n", strings.Fields("  a   b\tc\n"))
+	fmt.Println(strings.Join([]string{"a", "b"}, ", "))
+
+	// Trim retire un ENSEMBLE de caractères ; TrimPrefix retire un préfixe.
+	fmt.Println(strings.Trim("..abc..", "."), strings.TrimLeft("abacx", "ab"), strings.TrimPrefix("abacx", "ab"))
+
+	fmt.Println(strings.ToUpper("élan"), strings.ReplaceAll("a-b-c", "-", "+"))
+	fmt.Println(strings.EqualFold("ÉLAN", "élan"), strings.Repeat("=", 10), strings.Count("banane", "an"))
+
+	// Cut : la première occurrence ; CutLast (Go 1.27) : la dernière.
+	key, value, found := strings.Cut("name=Alice=Bob", "=")
+	fmt.Println(key, value, found)
+	_, _, found = strings.Cut("name", "=")
+	fmt.Println(found)
+	dir, file, _ := strings.CutLast(p, "/")
+	fmt.Println(dir, file)
+}
+```
+
+Sortie :
+
+```
+true true true
+4 10 -1
+["a" "" "b" ""]
+["a" "b" "c"]
+a, b
+abc cx acx
+ÉLAN a+b+c
+true ========== 2
+name Alice=Bob true
+false
+docs/guide intro.go
+```
+
 ### Conversions
 
 ```go
@@ -153,6 +459,50 @@ En règle générale, ces conversions **allouent et copient** ; un `[]rune` occu
 rune. Le compilateur évite l'allocation dans quelques cas reconnus — `len([]rune(s))`,
 `m[string(b)]` —, mais ce sont des optimisations, pas une garantie du langage. Pour compter
 des runes, `utf8.RuneCountInString` dit ce qu'il fait et n'alloue jamais.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strconv"
+)
+
+func main() {
+	s := "né"
+	b := []byte(s)
+	r := []rune(s)
+	fmt.Println(b, r)
+	fmt.Println(string(b), string(r))
+
+	// Des copies : modifier b ne touche pas s.
+	b[0] = 'N'
+	fmt.Println(s, string(b))
+
+	// Un entier vers une chaîne : préciser ce que l'on veut
+	n := 65
+	fmt.Println(string(rune(n))) // le caractère de code 65 ; string(n) déclencherait go vet
+	fmt.Println(strconv.Itoa(n)) // les chiffres
+	fmt.Println(fmt.Sprint(n))   // les chiffres aussi
+
+	// Un point de code impossible donne « � »
+	fmt.Println(string(rune(-1)) == "\uFFFD")
+}
+```
+
+Sortie :
+
+```
+[110 195 169] [110 233]
+né né
+né Né
+A
+65
+65
+true
+```
 
 ## Exemple
 
@@ -222,6 +572,71 @@ func main() {
 7. **Découper avec `strings.Split` quand on attend deux parties** : `Split` ne dit pas si le séparateur était présent, et retourne un slice à gérer. `strings.Cut` est plus sûr.
 8. **Croire qu'une rune est un caractère visible.** Vrai à 99 %, faux pour les accents combinants et les emoji composés.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strings"
+	"unicode/utf8"
+)
+
+func reverseBytes(s string) string {
+	b := []byte(s)
+	for i, j := 0, len(b)-1; i < j; i, j = i+1, j-1 {
+		b[i], b[j] = b[j], b[i]
+	}
+	return string(b)
+}
+
+func reverseRunes(s string) string {
+	r := []rune(s)
+	for i, j := 0, len(r)-1; i < j; i, j = i+1, j-1 {
+		r[i], r[j] = r[j], r[i]
+	}
+	return string(r)
+}
+
+// firstRunes garde les n premières runes, sans couper au milieu de l'une d'elles.
+func firstRunes(s string, n int) string {
+	for i := range s {
+		if n == 0 {
+			return s[:i]
+		}
+		n--
+	}
+	return s
+}
+
+func main() {
+	// 3. Inverser
+	fmt.Println(utf8.ValidString(reverseBytes("été")), reverseRunes("éta"))
+
+	// 1 et 2. Tronquer
+	s := "déjà vu"
+	fmt.Println(utf8.ValidString(s[:2]), firstRunes(s, 2))
+
+	// 7. Split ne dit pas si le séparateur était là
+	fmt.Println(len(strings.Split("cle", "=")), len(strings.Split("cle=", "=")))
+	fmt.Println(strings.Cut("cle", "="))
+
+	// 6. Comparer sans tenir compte de la casse
+	fmt.Println("Go" == "go", strings.EqualFold("Go", "go"))
+}
+```
+
+Sortie :
+
+```
+false até
+false dé
+1 2
+cle  false
+false true
+```
+
 ## Bonnes pratiques Go
 
 - `for … range` pour parcourir du texte ; l'indexation par octets uniquement pour du binaire.
@@ -231,6 +646,48 @@ func main() {
 - `%q` pour déboguer une chaîne, `%v` pour l'afficher à l'utilisateur.
 - Ne pas convertir en `[]byte` ou `[]rune` « pour voir » : en général, chaque conversion alloue.
 - Pour des données binaires, utiliser `[]byte` de bout en bout ; `string` est pour du **texte**.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strings"
+	"unicode/utf8"
+)
+
+// ParseHeader lit « Nom: valeur ».
+func ParseHeader(line string) (name, value string, err error) {
+	name, value, found := strings.Cut(line, ":")
+	if !found {
+		return "", "", fmt.Errorf("en-tête sans « : » : %q", line) // %q montre les espaces
+	}
+	return strings.TrimSpace(name), strings.TrimSpace(value), nil
+}
+
+// Center centre s sur width colonnes, en comptant des runes et non des octets.
+func Center(s string, width int) string {
+	pad := max(0, width-utf8.RuneCountInString(s))
+	return strings.Repeat(" ", pad/2) + s + strings.Repeat(" ", pad-pad/2)
+}
+
+func main() {
+	fmt.Println(ParseHeader("Accept:  text/html "))
+	fmt.Println(ParseHeader("Accept "))
+	fmt.Printf("[%s]\n[%s]\n", Center("été", 7), Center("ete", 7))
+}
+```
+
+Sortie :
+
+```
+Accept text/html <nil>
+  en-tête sans « : » : "Accept "
+[  été  ]
+[  ete  ]
+```
 
 ## Ce que je dois retenir
 

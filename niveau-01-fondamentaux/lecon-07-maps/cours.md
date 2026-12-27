@@ -45,6 +45,59 @@ Toujours créer la map avant d'y écrire — avec `make` ou un littéral. Au niv
 que le cas le plus fréquent est une map **champ d'un type** qu'on a oublié d'initialiser à la
 construction.
 
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+// tryWrite écrit dans m et affiche la panique au lieu d'arrêter le programme (niveau 2, leçon 7).
+func tryWrite(m map[string]int) {
+	defer func() {
+		if p := recover(); p != nil {
+			fmt.Println("panique :", p)
+		}
+	}()
+	m["x"] = 1
+	fmt.Println("écriture réussie :", m)
+}
+
+func main() {
+	var m map[string]int            // nil
+	m1 := make(map[string]int)      // vide
+	m2 := make(map[string]int, 100) // vide, avec de la place prévue
+	m3 := map[string]int{
+		"alice": 30,
+		"bob":   25, // virgule obligatoire
+	}
+	fmt.Println(m == nil, m1 == nil, m2 == nil)
+	fmt.Println(len(m), len(m1), len(m2), len(m3)) // la capacité prévue ne compte pas dans len
+
+	// La map nil : tout est permis, sauf écrire.
+	fmt.Println(m["x"], len(m))
+	for k := range m {
+		fmt.Println("jamais affiché", k)
+	}
+	delete(m, "x")
+	tryWrite(m)
+	tryWrite(m1)
+
+	fmt.Println(m3) // fmt trie les clés à l'affichage ; range, non (voir plus bas)
+}
+```
+
+Sortie :
+
+```
+true false false
+0 0 0 2
+0 0
+panique : assignment to entry in nil map
+écriture réussie : map[x:1]
+map[alice:30 bob:25]
+```
+
 ### Lecture : la zéro-valeur masque l'absence
 
 ```go
@@ -66,6 +119,56 @@ if age, ok := m["bob"]; ok {
 C'est la « virgule ok ». Elle est indispensable dès que la zéro-valeur est une valeur
 légitime. Pour un `map[string]bool` utilisé en ensemble, `m[k]` seul suffit et se lit mieux.
 
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+func describe(ages map[string]int, name string) string {
+	age, ok := ages[name]
+	if !ok {
+		return name + " : inconnu"
+	}
+	return fmt.Sprint(name, " : ", age, " an(s)")
+}
+
+func main() {
+	ages := map[string]int{"alice": 30, "bébé": 0}
+
+	fmt.Println(ages["bébé"], ages["bob"]) // indiscernables
+	fmt.Println(describe(ages, "bébé"))
+	fmt.Println(describe(ages, "bob"))
+
+	if _, ok := ages["alice"]; ok { // seule la présence compte
+		fmt.Println("alice est connue")
+	}
+
+	// Quand la zéro-valeur veut dire « non », la forme courte suffit.
+	admins := map[string]bool{"alice": true}
+	fmt.Println(admins["alice"], admins["bob"])
+
+	// La zéro-valeur est aussi ce qui rend ces deux idiomes possibles.
+	counts := map[string]int{}
+	counts["go"]++ // 0 + 1
+	groups := map[int][]string{}
+	groups[2] = append(groups[2], "go") // append sur un slice nil
+	fmt.Println(counts, groups)
+}
+```
+
+Sortie :
+
+```
+0 0
+bébé : 0 an(s)
+bob : inconnu
+alice est connue
+true false
+map[go:1] map[2:[go]]
+```
+
 ### Écriture, suppression, taille
 
 ```go
@@ -73,6 +176,52 @@ m["carol"] = 35        // ajoute ou remplace
 delete(m, "alice")     // supprime ; sur une clé absente : ne fait rien, aucune erreur
 n := len(m)            // nombre de paires
 clear(m)               // Go 1.21+ : vide la map en gardant sa capacité
+```
+
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+func main() {
+	m := map[string]int{"alice": 30}
+	m["carol"] = 35 // ajoute
+	m["alice"] = 31 // remplace
+	fmt.Println(m, len(m))
+
+	delete(m, "alice")
+	delete(m, "inconnu") // sans effet, sans erreur
+	fmt.Println(m)
+
+	// Supprimer pendant le parcours est permis par la spécification.
+	n := map[int]bool{1: true, 2: true, 3: true, 4: true}
+	for k := range n {
+		if k%2 == 0 {
+			delete(n, k)
+		}
+	}
+	fmt.Println(n)
+
+	// clear vide la map ; m reste utilisable. (Sur un slice, clear met les éléments à zéro.)
+	clear(m)
+	m["dave"] = 1
+	fmt.Println(m, len(m))
+	s := []int{1, 2, 3}
+	clear(s)
+	fmt.Println(s)
+}
+```
+
+Sortie :
+
+```
+map[alice:31 carol:35] 2
+map[carol:35]
+map[1:true 3:true]
+map[dave:1] 1
+[0 0 0]
 ```
 
 ### L'ordre d'itération est **délibérément** aléatoire
@@ -110,6 +259,67 @@ Le second exemple utilise `maps.Keys`, qui retourne un **itérateur** (`iter.Seq
 `slices.Sorted`, qui le consomme en slice trié. C'est l'idiome moderne, à connaître :
 beaucoup de code en ligne est antérieur.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+)
+
+// order parcourt m et renvoie les clés dans l'ordre rencontré.
+func order(m map[string]int) string {
+	out := ""
+	for k := range m {
+		out += k
+	}
+	return out
+}
+
+func main() {
+	m := map[string]int{"a": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6}
+
+	// Parcourir 1000 fois la MÊME map : combien d'ordres différents ?
+	seen := map[string]bool{}
+	for range 1000 {
+		seen[order(m)] = true
+	}
+	fmt.Println("plusieurs ordres observés :", len(seen) > 1)
+
+	// Version explicite
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		fmt.Print(k, "=", m[k], " ")
+	}
+	fmt.Println()
+
+	// Version courte (Go 1.23+)
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		fmt.Print(k, "=", m[k], " ")
+	}
+	fmt.Println()
+
+	// Pour des tests ou du débogage : fmt affiche une map triée par clé (depuis Go 1.12).
+	fmt.Println(m)
+}
+```
+
+Sortie :
+
+```
+plusieurs ordres observés : true
+a=1 b=2 c=3 d=4 e=5 f=6 
+a=1 b=2 c=3 d=4 e=5 f=6 
+map[a:1 b:2 c:3 d:4 e:5 f:6]
+```
+
 ### Contraintes sur les clés
 
 Le type de clé doit être **comparable** avec `==` :
@@ -133,6 +343,49 @@ Une subtilité à connaître dès maintenant : `NaN` comme clé flottante est pa
 puisque `NaN != NaN` — l'entrée ne peut plus être ni lue ni supprimée par sa clé (seuls
 `range` et `clear` l'atteignent). Éviter les flottants en clés.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"math"
+)
+
+func main() {
+	// Un tableau est une clé valide : pratique pour des coordonnées.
+	grid := map[[2]int]string{{0, 0}: "départ", {2, 1}: "arrivée"}
+	fmt.Println(grid[[2]int{2, 1}])
+
+	// bad := map[[]int]string{} // ERREUR : invalid map key type []int
+
+	// Une clé composée, sous forme de texte, quand un tableau ne convient pas
+	price := map[string]int{}
+	price["pomme|bio"] = 3
+	fmt.Println(price["pomme|bio"])
+
+	// NaN : chaque écriture crée une nouvelle entrée, qu'aucune lecture ne retrouve.
+	f := map[float64]int{}
+	f[math.NaN()] = 1
+	f[math.NaN()] = 2
+	_, ok := f[math.NaN()]
+	delete(f, math.NaN())
+	fmt.Println(len(f), ok)
+	clear(f)
+	fmt.Println(len(f))
+}
+```
+
+Sortie :
+
+```
+arrivée
+3
+2 false
+0
+```
+
 ### Ce qu'une map n'est pas
 
 - **Pas ordonnée**, ni par insertion ni par clé.
@@ -143,6 +396,53 @@ puisque `NaN != NaN` — l'entrée ne peut plus être ni lue ni supprimée par s
 - **Pas adressable** : `&m["k"]` ne compile pas, et `m["k"].Field = 1` non plus quand la
   valeur est une struct. Il faut lire, modifier, réécrire — ou stocker des pointeurs
   (`map[string]*User`).
+
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+func addOne(m map[string]int) { m["n"]++ } // la map est partagée avec l'appelant
+
+func main() {
+	// Pas adressable
+	m := map[string][2]int{"p": {1, 2}}
+	// fmt.Println(&m["p"]) // ERREUR : invalid operation: cannot take address of m["p"] (map index expression of type [2]int)
+	// m["p"][0] = 9 // ERREUR : cannot assign to m["p"][0] (neither addressable nor a map index expression)
+
+	// Lire, modifier, réécrire
+	p := m["p"]
+	p[0] = 9
+	m["p"] = p
+	fmt.Println(m)
+
+	// Une valeur slice, elle, partage son tableau : ses éléments se modifient directement.
+	lists := map[string][]int{"a": {1, 2}}
+	lists["a"][0] = 100
+	fmt.Println(lists)
+
+	// Pas une copie : affecter une map, ou la passer, partage la même table.
+	counts := map[string]int{"n": 1}
+	alias := counts
+	addOne(alias)
+	fmt.Println(counts["n"])
+
+	// Pas comparable (sauf à nil)
+	// fmt.Println(counts == alias) // ERREUR : invalid operation: counts == alias (map can only be compared to nil)
+	fmt.Println(counts == nil)
+}
+```
+
+Sortie :
+
+```
+map[p:[9 2]]
+map[a:[100 2]]
+2
+false
+```
 
 ### L'ensemble (`set`)
 
@@ -159,6 +459,51 @@ Une seconde forme existe, `map[T]struct{}`, qui n'occupe aucun octet par valeur.
 le type vide `struct{}`, que l'on comprendra pleinement au niveau 2. **Recommandation :
 `map[T]bool` par défaut** — la lisibilité l'emporte, et l'économie de mémoire ne compte que
 sur des ensembles de plusieurs millions d'entrées.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+)
+
+func main() {
+	set := map[string]bool{}
+	for _, w := range []string{"go", "rust", "go", "c"} {
+		set[w] = true // ajouter deux fois ne change rien
+	}
+	fmt.Println(len(set), set["go"], set["java"])
+	delete(set, "c")
+	fmt.Println(slices.Sorted(maps.Keys(set)))
+
+	// La variante sans valeur : il faut alors la « virgule ok ».
+	ids := map[int]struct{}{}
+	ids[7] = struct{}{}
+	_, ok := ids[7]
+	fmt.Println(ok, len(ids))
+
+	// Intersection de deux ensembles
+	other := map[string]bool{"go": true, "zig": true}
+	for w := range set {
+		if other[w] {
+			fmt.Println("en commun :", w)
+		}
+	}
+}
+```
+
+Sortie :
+
+```
+3 true false
+[go rust]
+true 1
+en commun : go
+```
 
 ## Exemple
 
@@ -258,6 +603,57 @@ func main() {
 7. **Muter une map passée en paramètre** sans le documenter : une map est une **référence**, l'appelant voit les modifications.
 8. **Croire que `delete` libère la mémoire** : la map conserve sa capacité. `clear(m)` non plus. Pour vraiment libérer, réaffecter une nouvelle map.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"maps"
+)
+
+// reset vide la map de l'APPELANT : l'effet doit être documenté.
+func reset(m map[string]int) { clear(m) }
+
+// replace ne change que sa variable locale : sans effet pour l'appelant.
+func replace(m map[string]int) { m = map[string]int{"neuf": 1} }
+
+func main() {
+	// 2. Absent n'est pas zéro
+	stock := map[string]int{"vis": 0}
+	fmt.Println(stock["vis"] == 0, stock["clou"] == 0) // même réponse…
+	_, known := stock["clou"]
+	fmt.Println(known) // … que seule la virgule ok départage
+
+	// 7. Une map se partage
+	m := map[string]int{"a": 1}
+	backup := maps.Clone(m) // une vraie copie (superficielle)
+	replace(m)
+	fmt.Println(m)
+	reset(m)
+	fmt.Println(m, backup)
+
+	// 1. Une map dans une map : l'intérieure doit être créée elle aussi.
+	byYear := map[int]map[string]int{}
+	if byYear[2026] == nil {
+		byYear[2026] = map[string]int{} // sans cette ligne : panique
+	}
+	byYear[2026]["go"]++
+	fmt.Println(byYear)
+}
+```
+
+Sortie :
+
+```
+true true
+false
+map[a:1]
+map[] map[a:1]
+map[2026:map[go:1]]
+```
+
 ## Bonnes pratiques Go
 
 - Toujours initialiser une map avant d'écrire : `make` ou littéral.
@@ -267,6 +663,56 @@ func main() {
 - Documenter si une fonction modifie la map reçue.
 - `map[T]bool` pour un ensemble ; `struct{}{}` seulement si la mémoire est un enjeu mesuré.
 - Une map en champ de struct partagée entre goroutines exige une protection **dès le premier jour** — la rajouter après coup est douloureux.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+)
+
+// CountLengths retourne une nouvelle map : nombre de mots par longueur. words n'est pas modifié.
+func CountLengths(words []string) map[int]int {
+	counts := make(map[int]int, len(words)) // toujours initialisée, taille estimée
+	for _, w := range words {
+		counts[len(w)]++
+	}
+	return counts
+}
+
+// Merge ajoute les entrées de src à dst. ATTENTION : dst est modifiée.
+func Merge(dst, src map[int]int) {
+	for k, v := range src {
+		dst[k] += v
+	}
+}
+
+func main() {
+	total := CountLengths([]string{"go", "rust", "c", "java"})
+	Merge(total, CountLengths([]string{"zig", "perl"}))
+
+	for _, n := range slices.Sorted(maps.Keys(total)) { // sortie déterministe
+		fmt.Printf("%d lettre(s) : %d mot(s)\n", n, total[n])
+	}
+	if _, ok := total[9]; !ok {
+		fmt.Println("aucun mot de 9 lettres")
+	}
+}
+```
+
+Sortie :
+
+```
+1 lettre(s) : 1 mot(s)
+2 lettre(s) : 1 mot(s)
+3 lettre(s) : 1 mot(s)
+4 lettre(s) : 3 mot(s)
+aucun mot de 9 lettres
+```
 
 ## Ce que je dois retenir
 

@@ -5,7 +5,8 @@ Code dans `mes-solutions/niveau-01/lecon-03/`.
 ## Exercices faciles
 
 **E1 — Prédire.**
-Prédire le résultat de chaque expression, **puis** vérifier. Expliquer chaque écart :
+Prédire le résultat de chaque expression, **puis** vérifier. Expliquer chaque écart.
+*(Deux d'entre elles ne compilent pas telles quelles : passer alors par une variable.)*
 ```go
 7 / 2          -7 / 2         7 % 3          -7 % 3         7 % -3
 1 << 10        -8 >> 1        ^0             5 &^ 3         5 ^ 3

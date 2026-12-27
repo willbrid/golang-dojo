@@ -36,7 +36,7 @@ Construire un index inversé : pour chaque mot, la liste des lignes où il appar
 ```
 $ go run . poeme.txt
 amour    : 2, 7, 14
-la       : 1, 2, 2, 9      ← ou "1, 2, 9" ? À décider et justifier.
+les      : 1, 2, 2, 9      ← ou "1, 2, 9" ? À décider et justifier.
 mer      : 3, 11
 ```
 
@@ -57,14 +57,15 @@ contrainte 7, se demander ce que l'index lui-même occupe en mémoire — c'est 
 
 ## Défi
 
-**a) `GroupBy`** — écrire :
+**a) Regroupements** — écrire trois fonctions qui regroupent des mots par clé calculée :
 ```go
-func GroupBy(words []string, key func(string) string) map[string][]string
+func GroupByFirstLetter(words []string) map[string][]string
+func GroupByLength(words []string) map[int][]string
+func GroupByAnagram(words []string) map[string][]string
 ```
-qui regroupe des mots par clé calculée. L'utiliser pour grouper par première lettre, puis
-par longueur (attention : la clé doit rester une `string`), puis par **anagramme**
-(deux mots sont anagrammes s'ils ont les mêmes lettres). Le troisième cas est le vrai
-exercice : quelle fonction de clé caractérise un anagramme ?
+Deux mots sont anagrammes s'ils ont les mêmes lettres. Le troisième cas est le vrai
+exercice : quelle clé caractérise un anagramme ? *(À la leçon 11, on fondra les trois fonctions
+en une seule, qui recevra le calcul de la clé en paramètre.)*
 
 **b) Opérations d'ensemble.**
 Écrire `Union`, `Intersection`, `Difference` et `SymmetricDifference` sur des

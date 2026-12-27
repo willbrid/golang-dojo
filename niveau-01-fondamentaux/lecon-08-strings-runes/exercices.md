@@ -1,6 +1,6 @@
 # Leçon 8 — Exercices
 
-Code dans `mes-solutions/niveau-01/lecon-03/`.
+Code dans `mes-solutions/niveau-01/lecon-08/`.
 
 ## Exercices faciles
 
@@ -69,7 +69,7 @@ et la ponctuation. `"Élu par cette crapule"` doit retourner `true`.
 **c)** Mesurer : comparer trois implémentations de la concaténation de 100 000 mots
 (`+=`, `strings.Builder`, `strings.Join`). Chronométrer avec `time.Now()` / `time.Since`
 et afficher les trois durées. **Prédire l'ordre de grandeur de l'écart avant de mesurer.**
-Ce sera repris proprement au niveau 3 avec de vrais benchmarks.
+Ce sera repris proprement au niveau 5 avec de vrais benchmarks.
 
 ---
 
