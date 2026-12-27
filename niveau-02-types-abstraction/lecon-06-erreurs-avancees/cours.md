@@ -56,7 +56,7 @@ if errors.Is(err, os.ErrNotExist) { … }
 if errors.Is(err, context.DeadlineExceeded) { … }
 ```
 
-`errors.Is` compare par **identité** en remontant toute la chaîne. Elle remplace `==`, qui
+`errors.Is` compare avec `==` à chaque maillon, en remontant toute la chaîne. Elle remplace `==`, qui
 échouerait dès le premier enveloppement.
 
 Un type peut personnaliser la comparaison en implémentant `Is(error) bool` — rare, utile pour
@@ -77,8 +77,19 @@ if errors.As(err, &pathErr) {
 
 `errors.As` cherche dans la chaîne la première erreur **assignable au type de la cible** et
 la lui affecte. Le second argument est **toujours un pointeur** vers une variable du type
-recherché — l'oublier provoque une panique explicite : `errors.As: target must be a non-nil
-pointer`.
+recherché — l'oublier provoque une panique explicite : `errors: target must be a non-nil
+pointer`. (`go vet` le signale avant l'exécution.)
+
+Depuis **Go 1.26**, `errors.AsType` fait la même chose sans variable à déclarer ni pointeur à
+passer, et le type est vérifié à la compilation :
+
+```go
+if pathErr, ok := errors.AsType[*fs.PathError](err); ok {
+	fmt.Println("chemin fautif :", pathErr.Path)
+}
+```
+
+`errors.As` reste la forme qu'on rencontre dans la quasi-totalité du code existant.
 
 **`Is` pour reconnaître un cas, `As` pour récupérer des données.** C'est tout l'arbitrage.
 
@@ -102,8 +113,9 @@ Trois points de conception, tous importants :
 
 1. **Récepteur pointeur, toujours.** Si `Error()` était sur la valeur, `ValidationError` *et*
    `*ValidationError` satisferaient `error`, et `errors.As` deviendrait ambigu selon ce qui a
-   été retourné. La convention Go est universelle ici : **type d'erreur = récepteur pointeur**,
-   et on retourne `&ValidationError{…}`.
+   été retourné. La convention la plus répandue pour une struct : **type d'erreur = récepteur
+   pointeur**, et on retourne `&ValidationError{…}`. (La bibliothèque standard compte quelques
+   exceptions, comme `syscall.Errno`, qui n'est qu'un entier.)
 2. **`Unwrap()`** rend la cause visible à `errors.Is`/`errors.As`. À omettre s'il n'y a pas de
    cause sous-jacente.
 3. **Attention au piège de l'interface nil** (leçon 4) :
@@ -273,7 +285,7 @@ func main() {
 |---|---|
 | `ErrEmptyInput` sentinelle | L'appelant veut juste distinguer ce cas : aucune donnée à transporter. |
 | `*FieldError` type d'erreur | L'appelant veut la **ligne** et le **champ** pour agir : `errors.As` les lui donne sans analyser de texte. |
-| Récepteur pointeur sur `Error()` | Convention universelle pour les types d'erreur ; évite l'ambiguïté avec `errors.As`. |
+| Récepteur pointeur sur `Error()` | Convention la plus répandue pour les types d'erreur ; évite l'ambiguïté avec `errors.As`. |
 | `Unwrap()` | Rend l'erreur de `strconv` visible à travers `FieldError`. |
 | `errors.Join(errs...)` | Retourne `nil` si le slice est vide : aucun cas particulier à écrire. |
 | `errors.Is(err, strconv.ErrSyntax)` | Traverse `Join` **puis** `FieldError.Unwrap` **puis** l'erreur de `strconv`. Trois niveaux, une ligne. |
@@ -306,7 +318,7 @@ func main() {
 ## Ce que je dois retenir
 
 - `%w` construit une **chaîne** d'erreurs ; `%v` la rompt en produisant le même texte.
-- `errors.Is` compare par identité en remontant la chaîne ; `errors.As` extrait par type.
+- `errors.Is` compare avec `==` en remontant la chaîne ; `errors.As` (ou `errors.AsType`, Go 1.26+) extrait par type.
 - Un type d'erreur se déclare avec un **récepteur pointeur** et un `Unwrap()` si besoin.
 - `errors.Join` agrège et retourne `nil` sur une liste vide ; sa méthode est `Unwrap() []error`.
 - Chaque niveau ajoute **une** information que le niveau inférieur ignorait.

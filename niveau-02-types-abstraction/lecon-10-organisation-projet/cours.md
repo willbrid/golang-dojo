@@ -12,10 +12,12 @@
 
 ## Explication
 
-### Il n'y a pas de structure officielle
+### Aucune structure imposée
 
-Contrairement à Rails, Django ou Spring, Go **n'impose aucune arborescence**. La bibliothèque
-standard elle-même est un simple ensemble de répertoires plats.
+Contrairement à Rails, Django ou Spring, Go **n'impose aucune arborescence**. L'équipe Go
+publie en revanche un guide court, *Organizing a Go module*
+(`go.dev/doc/modules/layout`), qui décrit les formes de base : package seul, commande seule,
+code sous `internal/`, plusieurs commandes. Ce qui suit est compatible avec lui.
 
 Le dépôt `golang-standards/project-layout`, très étoilé, n'est **pas officiel** et l'équipe Go
 s'en est explicitement distanciée. Il décrit ce que font certains grands projets, ce qui n'en
@@ -65,12 +67,14 @@ projet/
 └── internal/
 ```
 
-`cmd/` n'a de sens qu'à partir de **deux** exécutables. Avec un seul, `main.go` à la racine est
-plus simple et tout aussi correct.
+`cmd/` devient vraiment utile à partir de **deux** exécutables, ou quand le dépôt mêle des
+commandes et des packages importables. Avec un seul exécutable, `main.go` à la racine est plus
+simple et tout aussi correct. (Le guide officiel conseille `cmd/` pour un projet de serveur, qui
+accumule souvent d'autres répertoires que du Go : les deux choix se défendent.)
 
 ### `internal/`, `pkg/` : ce qu'ils valent
 
-**`internal/` est un mécanisme du compilateur** (leçon 8) : il empêche réellement l'import
+**`internal/` est un mécanisme de la commande `go`** (leçon 8) : il empêche réellement l'import
 depuis l'extérieur. C'est le seul des trois qui a une sémantique. **À utiliser massivement** :
 tout ce qui n'est pas une API publique délibérée devrait y vivre. Sans lui, chaque type
 exporté devient un engagement de compatibilité involontaire.
@@ -297,7 +301,7 @@ package catalog
 ## Erreurs fréquentes
 
 1. **Copier `project-layout` sur un projet de 300 lignes** : douze répertoires vides.
-2. **`cmd/` avec un seul binaire** : un niveau de chemin pour rien.
+2. **`cmd/` par mimétisme** sur un petit outil à un seul binaire : un niveau de chemin pour rien.
 3. **Ne rien mettre sous `internal/`** : tout devient une API publique involontaire.
 4. **Découper par couche technique** : cycles et absence de cohésion à mesure que le projet grossit.
 5. **Un package par type** : friction maximale, exports forcés.
@@ -322,7 +326,7 @@ package catalog
 
 - Go **n'impose aucune structure** ; `project-layout` n'est pas officiel.
 - Quatre stades : un fichier → plusieurs fichiers → plusieurs packages → plusieurs binaires.
-- **`internal/` est réel** (contrôlé par le compilateur), **`pkg/` n'est qu'un nom**.
+- **`internal/` est réel** (contrôlé par la commande `go`), **`pkg/` n'est qu'un nom**.
 - Découper **par domaine** ; le découpage par couche crée cycles et exports inutiles.
 - `main` mince + `run() error` : testable, et les `defer` s'exécutent.
 - La sur-structuration coûte autant que l'absence de structure.

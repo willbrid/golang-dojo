@@ -104,8 +104,14 @@ u := &User{Name: "Alice"}   // littéral avec &, la forme idiomatique
 v := new(User)              // équivalent mais plus rare pour les structs
 ```
 
-`new(T)` alloue un `T` à zéro et retourne `*T`. En pratique, `&T{…}` est presque toujours
+`new(T)` alloue un `T` à zéro et retourne `*T`. Pour une struct, `&T{…}` est presque toujours
 préféré : plus court et permet d'initialiser au passage.
+
+Depuis **Go 1.26**, `new` accepte aussi une **expression**, qui donne la valeur initiale :
+
+```go
+p := new(42)           // *int pointant vers 42 ; avant 1.26 : v := 42 ; p := &v
+```
 
 ### Pas d'arithmétique de pointeurs
 
@@ -114,8 +120,9 @@ p := &arr[0]
 p++          // ERREUR de compilation : impossible en Go
 ```
 
-Contrairement au C, on ne peut pas se promener en mémoire avec un pointeur. Conséquence :
-**pas de dépassement de tampon, pas de corruption mémoire** dans du code Go ordinaire. Le
+Contrairement au C, on ne peut pas se promener en mémoire avec un pointeur, et tout accès hors
+bornes à un tableau panique. Conséquence : **pas de dépassement de tampon** dans du code Go
+ordinaire. (Une exception à connaître : une *data race*, niveau 6, peut corrompre la mémoire.) Le
 paquet `unsafe` permet de contourner cette règle ; il ne concerne que des cas très
 particuliers (interopérabilité C, sérialisation extrême) et est hors sujet ici.
 
@@ -130,7 +137,7 @@ func NewUser(name string) *User {
 
 En C, ce serait un bug grave (la variable meurt avec la pile). En Go, le compilateur détecte
 que `u` **s'échappe** de la fonction et l'alloue sur le tas automatiquement. C'est
-l'*escape analysis*, qu'on inspectera au niveau 8 avec `go build -gcflags="-m"`. Le
+l'*escape analysis*, qu'on inspectera au niveau 11 avec `go build -gcflags="-m"`. Le
 développeur n'a pas à savoir où vit une variable — le compilateur décide, et il ne se trompe
 jamais sur la sûreté.
 
@@ -222,7 +229,7 @@ func main() {
 |---|---|
 | `Timeout *int` | Le seul cas où un pointeur sur un scalaire se justifie : distinguer « absent » de « zéro ». Très courant en JSON et en SQL. |
 | `if c == nil { return }` | Une fonction publique qui prend un pointeur devrait gérer `nil` plutôt que paniquer. |
-| `d := 30; c.Timeout = &d` | On ne peut pas écrire `&30` : les littéraux ne sont pas adressables. Détail syntaxique agaçant, à connaître. |
+| `d := 30; c.Timeout = &d` | On ne peut pas écrire `&30` : une constante n'est pas adressable. Depuis Go 1.26, `c.Timeout = new(30)` fait la même chose en une ligne ; la forme en deux lignes reste partout dans le code existant. |
 | `describe(c Config)` | Prend une **valeur** : elle ne modifie rien, et `Config` est petite. Choisir un pointeur ici serait du bruit. |
 | `c2` avec `Timeout: &zero` | Démontre le besoin : sans pointeur, `setDefaults` écraserait le 0 explicite par 30. |
 | `q := p; *q = 20` | Copier un pointeur copie l'adresse ; les deux désignent la même donnée. |
@@ -231,7 +238,7 @@ func main() {
 
 1. **Déréférencer un pointeur `nil`** → la panique n°1 en Go.
 2. **`*[]T` ou `*map[K]V`** : redondant, slices et maps partagent déjà leur contenu.
-3. **`&30`** ou `&someFunc()` : les littéraux et les résultats d'appel ne sont pas adressables.
+3. **`&30`** ou `&someFunc()` : les constantes et les résultats d'appel ne sont pas adressables. (Seule exception : `&T{…}`.) Depuis Go 1.26 : `new(30)`, `new(someFunc())`.
 4. **Pointeur « pour la performance » sans mesure** : souvent contre-productif.
 5. **Prendre l'adresse d'une entrée de map** : `&m["k"]` ne compile pas (niveau 1, leçon 7).
 6. **Copier une struct contenant un `sync.Mutex`** : `go vet` le signale, et c'est un vrai bug.
@@ -244,7 +251,7 @@ func main() {
 - Documenter quand une fonction modifie son argument — ou l'exprimer dans son nom.
 - Ne pas mélanger récepteurs valeur et pointeur sur un même type (leçon 3).
 - Vérifier `nil` à la frontière publique d'un paquet, pas à chaque ligne interne.
-- `&T{…}` plutôt que `new(T)`.
+- `&T{…}` plutôt que `new(T)` pour une struct ; `new(valeur)` (Go 1.26+) pour un scalaire optionnel.
 - Ne pas exposer de pointeurs vers l'état interne d'une structure : l'appelant pourrait le
   corrompre. Retourner une copie (voir l'exercice du `Ring` en leçon 3).
 - `unsafe` : jamais, sauf raison documentée et validée en revue.
@@ -255,7 +262,7 @@ func main() {
 - **Tout est passé par valeur** en Go, y compris les pointeurs.
 - Slices, maps et channels **partagent déjà** leur contenu : pas de pointeur dessus.
 - Déréférencer `nil` panique ; c'est l'erreur d'exécution la plus fréquente.
-- **Pas d'arithmétique de pointeurs** : la mémoire ne peut pas être corrompue.
+- **Pas d'arithmétique de pointeurs** : impossible de déborder d'un tableau en silence.
 - Retourner l'adresse d'une locale est **sûr** : le compilateur gère l'échappement.
 - Quatre raisons d'utiliser un pointeur : muter, grosse struct, valeur optionnelle, non copiable.
 
