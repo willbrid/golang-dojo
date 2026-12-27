@@ -40,6 +40,54 @@ Piège de conversion : `time.Duration(n) * time.Second` est correct si `n` est u
 `time.ParseDuration("1h30m")` accepte `ns`, `us`, `ms`, `s`, `m`, `h` — **pas** `d` (un jour
 n'a pas toujours 24 heures, on va le voir).
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+func main() {
+	d := 90 * time.Minute
+	fmt.Println(d, d.Minutes(), d.Hours(), int64(d))
+
+	start := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	end := start.Add(d) // Time + Duration = Time
+	fmt.Println(end)
+	fmt.Println(end.Sub(start), start.Sub(end)) // Time − Time = Duration
+
+	n := 3
+	// fmt.Println(n * time.Second) // ERREUR : invalid operation: n * time.Second (mismatched types int and time.Duration)
+	fmt.Println(time.Duration(n) * time.Second)
+	fmt.Println(time.Duration(5), "≠", 5*time.Second)
+
+	p, err := time.ParseDuration("1h30m15.5s")
+	fmt.Println(p, err)
+	_, err = time.ParseDuration("2d")
+	fmt.Println(err)
+
+	fmt.Println(p.Round(time.Minute), p.Truncate(time.Hour))
+	fmt.Println(time.Duration(1<<63-1).Hours() / 24 / 365) // le maximum : environ 292 ans
+}
+```
+
+Sortie :
+
+```
+1h30m0s 90 1.5 5400000000000
+2026-11-01 11:30:00 +0000 UTC
+1h30m0s -1h30m0s
+3s
+5ns ≠ 5s
+1h30m15.5s <nil>
+time: unknown unit "d" in duration "2d"
+1h30m0s 1h0m0s
+292.471208677536
+```
+
 ### Formater : la date de référence
 
 Go n'utilise pas `%Y-%m-%d` ni `yyyy-MM-dd`. Il utilise un **exemple** : la façon dont on
@@ -69,6 +117,55 @@ Deux pièges :
 Les noms de jours et de mois sont toujours en **anglais** : la bibliothèque standard ne gère pas
 la localisation. Pour du français, une table de traduction à la main ou un paquet externe.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+func main() {
+	t := time.Date(2026, 11, 1, 15, 4, 9, 250_000_000, time.UTC)
+
+	for _, layout := range []string{
+		"2006-01-02",
+		"02/01/2006 à 15h04",
+		"2/1/06",
+		"Monday 2 January 2006",
+		"Mon Jan _2",
+		"15:04:05.000",
+		"3:04 PM",
+		time.RFC3339,
+		time.DateTime,
+		time.Kitchen,
+		"2006-01-02 03:04", // piège : 12 h sans AM/PM
+		"YYYY-MM-DD",       // piège : recopié tel quel
+	} {
+		fmt.Printf("%-22s → %s\n", layout, t.Format(layout))
+	}
+}
+```
+
+Sortie :
+
+```
+2006-01-02             → 2026-11-01
+02/01/2006 à 15h04     → 01/11/2026 à 15h04
+2/1/06                 → 1/11/26
+Monday 2 January 2006  → Sunday 1 November 2026
+Mon Jan _2             → Sun Nov  1
+15:04:05.000           → 15:04:09.250
+3:04 PM                → 3:04 PM
+2006-01-02T15:04:05Z07:00 → 2026-11-01T15:04:09Z
+2006-01-02 15:04:05    → 2026-11-01 15:04:09
+3:04PM                 → 3:04PM
+2006-01-02 03:04       → 2026-11-01 03:04
+YYYY-MM-DD             → YYYY-MM-DD
+```
+
 ### Analyser
 
 ```go
@@ -93,6 +190,59 @@ paris, err := time.LoadLocation("Europe/Paris")
 t, err := time.ParseInLocation("2006-01-02 15:04", "2026-11-01 10:00", paris)
 ```
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+func main() {
+	paris, err := time.LoadLocation("Europe/Paris")
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+
+	for _, s := range []string{"2026-02-28", "2026-02-30", "2026-13-01", "28/02/2026"} {
+		t, err := time.Parse(time.DateOnly, s)
+		if err != nil {
+			fmt.Println("refusé :", err)
+			continue
+		}
+		fmt.Println("accepté :", t)
+	}
+
+	const layout = "2006-01-02 15:04"
+	const input = "2026-11-01 10:00"
+	utc, _ := time.Parse(layout, input)
+	local, _ := time.ParseInLocation(layout, input, paris)
+	fmt.Println(utc)
+	fmt.Println(local)
+	fmt.Println(utc.Sub(local)) // une heure d'écart entre les deux instants
+
+	// Un décalage écrit dans la chaîne l'emporte toujours.
+	t, _ := time.Parse(time.RFC3339, "2026-11-01T10:00:00+01:00")
+	fmt.Println(t.Equal(local))
+}
+```
+
+Sortie :
+
+```
+accepté : 2026-02-28 00:00:00 +0000 UTC
+refusé : parsing time "2026-02-30": day out of range
+refusé : parsing time "2026-13-01": month out of range
+refusé : parsing time "28/02/2026" as "2006-01-02": cannot parse "28/02/2026" as "2006"
+2026-11-01 10:00:00 +0000 UTC
+2026-11-01 10:00:00 +0100 CET
+1h0m0s
+true
+```
+
 ### Fuseaux horaires
 
 `time.LoadLocation` lit la base de fuseaux de l'IANA (`Europe/Paris`, `America/New_York`). Elle
@@ -106,6 +256,53 @@ Règles de conception :
 - **Convertir dans le fuseau de l'utilisateur au moment de l'affichage** : `t.In(paris)`.
 - Ne **jamais** utiliser `time.Local` (le fuseau du serveur) pour une logique métier : le même
   binaire se comporterait différemment selon la machine.
+
+L'import de `time/tzdata` rend le programme indépendant de la base du système : il fonctionne aussi
+dans une image minimale.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"time"
+	_ "time/tzdata" // embarque la base IANA dans le binaire
+)
+
+func main() {
+	event := time.Date(2026, 7, 14, 18, 30, 0, 0, time.UTC) // stocké en UTC
+
+	for _, name := range []string{"Europe/Paris", "America/New_York", "Asia/Tokyo", "Asia/Kolkata"} {
+		loc, err := time.LoadLocation(name)
+		if err != nil {
+			fmt.Println(err)
+			return
+		}
+		fmt.Printf("%-17s %s\n", name, event.In(loc).Format("02/01 15:04 -07:00"))
+	}
+
+	_, err := time.LoadLocation("Europe/Lyon")
+	fmt.Println(err)
+
+	// Un décalage fixe n'est PAS un fuseau : il ignore l'heure d'été.
+	fixed := time.FixedZone("UTC+1", 3600)
+	paris, _ := time.LoadLocation("Europe/Paris")
+	fmt.Println(event.In(fixed).Format("15:04"), event.In(paris).Format("15:04"))
+}
+```
+
+Sortie :
+
+```
+Europe/Paris      14/07 20:30 +02:00
+America/New_York  14/07 14:30 -04:00
+Asia/Tokyo        15/07 03:30 +09:00
+Asia/Kolkata      15/07 00:00 +05:30
+unknown time zone Europe/Lyon
+19:30 20:30
+```
 
 ### Le changement d'heure
 
@@ -128,6 +325,57 @@ a.AddDate(0, 0, 1)      // 2026-03-29 12:00 CEST  ← « demain, même heure »
 `Add` ajoute une **durée physique** ; `AddDate` ajoute des **unités de calendrier**. « Rappelle-moi
 demain à la même heure » est un `AddDate`. « Expire dans 24 heures » est un `Add`.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+const layout = "2006-01-02 15:04"
+
+func main() {
+	paris, err := time.LoadLocation("Europe/Paris")
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	show := func(t time.Time) string { return t.Format(layout + " MST") }
+
+	gap, _ := time.ParseInLocation(layout, "2026-03-29 02:30", paris)
+	twice, _ := time.ParseInLocation(layout, "2026-10-25 02:30", paris)
+	fmt.Println(show(gap), "|", show(twice))
+
+	// La nuit d'octobre heure par heure : 02:00 passe deux fois.
+	t := time.Date(2026, 10, 25, 1, 0, 0, 0, paris)
+	for range 4 {
+		fmt.Println(show(t))
+		t = t.Add(time.Hour)
+	}
+
+	a := time.Date(2026, 3, 28, 12, 0, 0, 0, paris)
+	fmt.Println("+24h   ", show(a.Add(24*time.Hour)))
+	fmt.Println("demain ", show(a.AddDate(0, 0, 1)))
+	fmt.Println("écart  ", a.AddDate(0, 0, 1).Sub(a))
+}
+```
+
+Sortie :
+
+```
+2026-03-29 03:30 CEST | 2026-10-25 02:30 CET
+2026-10-25 01:00 CEST
+2026-10-25 02:00 CEST
+2026-10-25 02:00 CET
+2026-10-25 03:00 CET
++24h    2026-03-29 13:00 CEST
+demain  2026-03-29 12:00 CEST
+écart   23h0m0s
+```
+
 ### `AddDate` et la normalisation
 
 ```go
@@ -138,6 +386,49 @@ Un mois après le 31 janvier serait le « 31 février », que Go **normalise** e
 « le même jour le mois prochain, ou le dernier jour du mois », il faut le coder (exercices).
 `time.Date` normalise de la même façon : `time.Date(2026, 2, 30, …)` donne le 2 mars, sans
 erreur — contrairement à `time.Parse`.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+func day(y int, m time.Month, d int) time.Time { return time.Date(y, m, d, 0, 0, 0, 0, time.UTC) }
+
+func main() {
+	show := func(t time.Time) { fmt.Println(t.Format("Mon 2006-01-02")) }
+
+	show(day(2026, 1, 31).AddDate(0, 1, 0)) // « 31 février »
+	show(day(2024, 1, 31).AddDate(0, 1, 0)) // année bissextile
+	show(day(2024, 2, 29).AddDate(1, 0, 0)) // un an après un 29 février
+	show(day(2026, 2, 30))                  // time.Date normalise aussi
+
+	// La normalisation est utile quand on la cherche.
+	show(day(2026, 3, 0))   // jour 0 : dernier jour de février
+	show(day(2026, 13, 1))  // mois 13 : janvier suivant
+	show(day(2026, 1, 256)) // 256e jour de l'année
+
+	_, err := time.Parse(time.DateOnly, "2026-02-30") // Parse, lui, refuse
+	fmt.Println(err)
+}
+```
+
+Sortie :
+
+```
+Tue 2026-03-03
+Sat 2024-03-02
+Sat 2025-03-01
+Mon 2026-03-02
+Sat 2026-02-28
+Fri 2027-01-01
+Sun 2026-09-13
+parsing time "2026-02-30": day out of range
+```
 
 ### Comparer
 
@@ -153,6 +444,59 @@ u.Equal(p)    // true
 pas utiliser un `time.Time` comme **clé de map** : deux instants égaux peuvent être deux clés
 différentes. Utiliser `t.UTC()` ou `t.Unix()` comme clé.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"slices"
+	"time"
+)
+
+func main() {
+	paris, err := time.LoadLocation("Europe/Paris")
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	u := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	p := u.In(paris)
+	fmt.Println(u == p, u.Equal(p))
+	fmt.Println(u.Before(p), u.After(p), u.Compare(p), u.Compare(u.Add(time.Second)))
+
+	// time.Now() porte une lecture monotone ; Round(0) la retire.
+	now := time.Now()
+	stripped := now.Round(0)
+	fmt.Println(now == stripped, now.Equal(stripped))
+
+	// Clés de map : normaliser.
+	bad := map[time.Time]int{u: 1, p: 2}
+	good := map[int64]int{}
+	good[u.Unix()]++
+	good[p.Unix()]++
+	fmt.Println(len(bad), len(good))
+
+	dates := []time.Time{u.AddDate(0, 0, 2), u, u.AddDate(0, 0, 1)}
+	slices.SortFunc(dates, time.Time.Compare) // expression de méthode (N2 L3)
+	for _, d := range dates {
+		fmt.Print(d.Format("02/01 "))
+	}
+	fmt.Println()
+}
+```
+
+Sortie :
+
+```
+false true
+false false 0 -1
+false true
+2 1
+01/11 02/11 03/11
+```
+
 ### L'horloge monotone
 
 `time.Now()` contient **deux** lectures : l'horloge murale (qui peut sauter — synchronisation
@@ -163,15 +507,141 @@ reste juste même si l'horloge système est corrigée pendant ce temps.
 La lecture monotone est perdue dès qu'on transforme l'instant (`Round(0)`, `In`, `UTC`,
 sérialisation) — ce qui est voulu : elle n'a de sens que dans le processus.
 
+L'affichage d'un `time.Now()` se termine par `m=+…` : c'est la lecture monotone.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strings"
+	"time"
+)
+
+func hasMonotonic(t time.Time) bool { return strings.Contains(t.String(), " m=") }
+
+func main() {
+	start := time.Now()
+	time.Sleep(20 * time.Millisecond)
+	elapsed := time.Since(start)
+	fmt.Println(elapsed >= 20*time.Millisecond) // au moins la durée demandée
+
+	fmt.Println("Now      :", hasMonotonic(start))
+	fmt.Println("Add      :", hasMonotonic(start.Add(time.Hour)))
+	fmt.Println("UTC      :", hasMonotonic(start.UTC()))
+	fmt.Println("Round(0) :", hasMonotonic(start.Round(0)))
+	fmt.Println("AddDate  :", hasMonotonic(start.AddDate(0, 0, 1)))
+	fmt.Println("Date     :", hasMonotonic(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)))
+}
+```
+
+Sortie :
+
+```
+true
+Now      : true
+Add      : true
+UTC      : false
+Round(0) : false
+AddDate  : false
+Date     : false
+```
+
 ### La zéro-valeur
 
 `var t time.Time` vaut `0001-01-01 00:00:00 UTC`. On la teste avec `t.IsZero()`. C'est la
 convention pour « pas de date » ; un `*time.Time` nil est l'autre option, plus lourde.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+type Task struct {
+	Name string
+	Done time.Time // zéro : pas terminée
+}
+
+func (t Task) Status() string {
+	if t.Done.IsZero() {
+		return t.Name + " : en cours"
+	}
+	return t.Name + " : terminée le " + t.Done.Format("02/01/2006")
+}
+
+func main() {
+	var zero time.Time
+	fmt.Println(zero, zero.IsZero())
+
+	fmt.Println(Task{Name: "écrire"}.Status())
+	fmt.Println(Task{Name: "relire", Done: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)}.Status())
+
+	// L'an 1 n'est pas 1970 : la zéro-valeur de Time n'est pas l'instant Unix 0.
+	fmt.Println(time.Unix(0, 0).UTC(), time.Unix(0, 0).IsZero(), zero.Unix())
+}
+```
+
+Sortie :
+
+```
+0001-01-01 00:00:00 +0000 UTC true
+écrire : en cours
+relire : terminée le 01/11/2026
+1970-01-01 00:00:00 +0000 UTC false -62135596800
+```
+
 ### Horodatage Unix
 
 `t.Unix()` (secondes depuis le 1er janvier 1970 UTC), `t.UnixMilli()`, et `time.Unix(sec, nsec)`
 pour revenir. Indépendant des fuseaux : pratique pour stocker, illisible pour un humain.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+func main() {
+	paris, err := time.LoadLocation("Europe/Paris")
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	t := time.Date(2026, 11, 1, 10, 0, 0, 123_000_000, time.UTC)
+	fmt.Println(t.Unix(), t.UnixMilli())
+	fmt.Println(t.In(paris).Unix() == t.Unix()) // indépendant du fuseau
+
+	back := time.Unix(t.Unix(), 0) // dans le fuseau local de la machine
+	fmt.Println(back.UTC())        // toujours préciser lequel à l'affichage
+	fmt.Println(back.Equal(t), back.Equal(t.Truncate(time.Second)))
+	fmt.Println(time.UnixMilli(t.UnixMilli()).Equal(t))
+
+	// Confondre secondes et millisecondes donne une date absurde.
+	fmt.Println(time.Unix(t.UnixMilli(), 0).UTC().Year())
+}
+```
+
+Sortie :
+
+```
+1793527200 1793527200123
+true
+2026-11-01 10:00:00 +0000 UTC
+false true
+true
+58804
+```
 
 ## Exemple
 
@@ -277,6 +747,59 @@ refusé   : parsing time "2026-02-29": day out of range
 9. **Image Docker sans base de fuseaux** : `LoadLocation` échoue en production seulement.
 10. **Valider une date par regexp** au lieu de `time.Parse`.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+func main() {
+	paris, err := time.LoadLocation("Europe/Paris")
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+
+	// 1. Heure locale lue comme UTC.
+	t, _ := time.Parse("02/01/2006 15:04", "14/07/2026 09:00")
+	fmt.Println("affiché à Paris :", t.In(paris).Format("15:04"))
+
+	// 3. « Demain » avec Add.
+	eve := time.Date(2026, 10, 24, 9, 0, 0, 0, paris)
+	fmt.Println(eve.Add(24*time.Hour).Format("02/01 15:04"), "|", eve.AddDate(0, 0, 1).Format("02/01 15:04"))
+
+	// 4. Abonnement mensuel pris un 31 : la date dérive.
+	d := time.Date(2026, 1, 31, 0, 0, 0, 0, time.UTC)
+	for range 3 {
+		d = d.AddDate(0, 1, 0)
+		fmt.Print(d.Format("02/01 "))
+	}
+	fmt.Println()
+
+	// 5. Un nombre nu est en nanosecondes.
+	timeout := 30
+	fmt.Println(time.Duration(timeout), "au lieu de", time.Duration(timeout)*time.Second)
+
+	// 6 et 7. Formats.
+	pm := time.Date(2026, 1, 2, 15, 30, 0, 0, time.UTC)
+	fmt.Println(pm.Format("03:04"), pm.Format("15:04"), pm.Format("HH:mm"))
+}
+```
+
+Sortie :
+
+```
+affiché à Paris : 11:00
+25/10 08:00 | 25/10 09:00
+03/03 03/04 03/05 
+30ns au lieu de 30s
+03:30 15:30 HH:mm
+```
+
 ## Bonnes pratiques Go
 
 - Stocker et échanger en **UTC**, format **RFC 3339**.
@@ -286,6 +809,65 @@ refusé   : parsing time "2026-02-29": day out of range
 - `time.Since` / `Sub` pour mesurer : l'horloge monotone fait le travail.
 - `_ "time/tzdata"` pour un binaire autonome qui manipule des fuseaux.
 - Les durées en paramètre d'API sont des `time.Duration`, pas des `int` de secondes.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+// Meeting est stocké en UTC ; le fuseau n'intervient qu'aux frontières.
+type Meeting struct {
+	Start  time.Time
+	Length time.Duration // pas un int de minutes
+}
+
+func NewMeeting(input string, loc *time.Location, length time.Duration) (Meeting, error) {
+	t, err := time.ParseInLocation("2006-01-02 15:04", input, loc)
+	if err != nil {
+		return Meeting{}, fmt.Errorf("date de réunion : %w", err)
+	}
+	return Meeting{Start: t.UTC(), Length: length}, nil
+}
+
+// Overlaps compare des instants : les fuseaux n'ont aucune importance.
+func (m Meeting) Overlaps(o Meeting) bool {
+	return m.Start.Before(o.Start.Add(o.Length)) && o.Start.Before(m.Start.Add(m.Length))
+}
+
+func (m Meeting) In(loc *time.Location) string { return m.Start.In(loc).Format("02/01 15:04 MST") }
+
+func main() {
+	paris, err := time.LoadLocation("Europe/Paris")
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	ny, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	a, err := NewMeeting("2026-11-03 15:00", paris, time.Hour)
+	fmt.Println(a.Start.Format(time.RFC3339), err)
+	b, _ := NewMeeting("2026-11-03 09:30", ny, 30*time.Minute)
+	fmt.Println(a.In(ny), "|", b.In(paris), "|", a.Overlaps(b))
+	_, err = NewMeeting("demain", paris, time.Hour)
+	fmt.Println(err)
+}
+```
+
+Sortie :
+
+```
+2026-11-03T14:00:00Z <nil>
+03/11 09:00 EST | 03/11 15:30 CET | true
+date de réunion : parsing time "demain" as "2006-01-02 15:04": cannot parse "demain" as "2006"
+```
 
 ## Ce que je dois retenir
 
