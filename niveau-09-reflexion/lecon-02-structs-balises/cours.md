@@ -50,13 +50,14 @@ Addr string `env:"ADDR" default:":8080"`
   `json:"name,omitempty"`, `json:"-"` (ignorer le champ), ou ici `env:"URL,required"`. On la découpe avec
   `strings.Cut(tag, ",")`.
 
-Une balise mal formée n'est **pas** une erreur de compilation. `Get` rend alors `""` en silence, et le
-champ est ignoré sans que rien ne le signale. Mesuré :
+Une balise mal formée n'est **pas** une erreur de compilation. `Get` rend alors `""` en silence pour la
+clé mal écrite **et pour toutes celles qui la suivent** : l'analyse s'arrête à la première faute. Mesuré :
 
 ```go
 A int `env: "A"`               // espace après les deux-points
 B int `env:"B",default:"1"`    // virgule au lieu d'un espace
-// Tag.Get("env") → ""   Tag.Get("default") → ""
+// A : Tag.Get("env") → ""
+// B : Tag.Get("env") → "B"   Tag.Get("default") → ""   (la première paire est valide)
 ```
 
 `go vet` (analyseur `structtag`) les détecte :
