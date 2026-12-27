@@ -16,7 +16,8 @@ client :
 5. un type exporté remplacé par un alias vers un autre paquet (`type Point = geom.Point`) ;
 6. un paramètre `int` devient `int64`.
 
-Lequel `apidiff` ne voit-il pas, alors qu'il peut casser des utilisateurs ?
+Lesquels compilent encore chez le client ? Parmi ceux-là, lesquels changent pourtant le comportement du
+programme ?
 
 **E2 — Prévoir les paramètres futurs.**
 `func NewClient(addr string) *Client` doit bientôt accepter un délai, un nombre de réessais et un journal.
@@ -35,10 +36,10 @@ un changement incompatible apparaît sans changement de version majeure. Le test
 l'occasion.
 
 **E5 — Renommer un champ JSON sans casser.**
-`total` doit devenir `amount_cents`. Écrire la transition en trois versions du serveur :
-1. il écrit les deux champs ;
-2. il ne lit plus que le nouveau, et annonce la dépréciation de l'ancien ;
-3. il retire l'ancien.
+Dans les **réponses** du serveur, `total` doit devenir `amount_cents`. Écrire la transition en trois versions :
+1. le point de départ : le serveur n'écrit que `total` ;
+2. il écrit les deux champs, et annonce la dépréciation de l'ancien ;
+3. il n'écrit plus que `amount_cents`.
 
 Tester chaque version contre un ancien client et un nouveau client, avec un test en table.
 

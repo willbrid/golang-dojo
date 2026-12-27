@@ -38,6 +38,78 @@ traité la requête avant que la réponse ne se perde. Il faut donc :
 Les messages peuvent être perdus, dupliqués, retardés, réordonnés. Un composant qui suppose le contraire
 fonctionne en test, sur une machine, et casse en production.
 
+Les trois issues d'un appel, avec un vrai client HTTP. Les deux appels « sans réponse » renvoient la même erreur au client. Pourtant, l'un des deux a été exécuté.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"time"
+)
+
+var executed atomic.Int64
+
+func handler(w http.ResponseWriter, r *http.Request) {
+	switch r.PathValue("case") {
+	case "ok":
+		executed.Add(1)
+	case "refus":
+		http.Error(w, "solde insuffisant", http.StatusConflict)
+	case "perdue-avant": // lent AVANT d'exécuter ; le client parti, on renonce
+		select {
+		case <-r.Context().Done():
+		case <-time.After(time.Second):
+			executed.Add(1)
+		}
+	case "perdue-après": // exécuté, mais la réponse n'arrive pas à temps
+		executed.Add(1)
+		<-r.Context().Done()
+	}
+}
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /debit/{case}", handler)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	for _, c := range []string{"ok", "refus", "perdue-avant", "perdue-après"} {
+		before := executed.Load()
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		req, _ := http.NewRequestWithContext(ctx, "POST", srv.URL+"/debit/"+c, nil)
+		resp, err := http.DefaultClient.Do(req)
+		outcome := ""
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			outcome = "INCONNU (délai dépassé)"
+		case err != nil:
+			outcome = err.Error()
+		default:
+			outcome = resp.Status
+			resp.Body.Close()
+		}
+		cancel()
+		fmt.Printf("%-13s vu par le client : %-24s réellement exécuté : %v\n", c, outcome, executed.Load() > before)
+	}
+}
+```
+
+Sortie :
+
+```
+ok            vu par le client : 200 OK                   réellement exécuté : true
+refus         vu par le client : 409 Conflict             réellement exécuté : false
+perdue-avant  vu par le client : INCONNU (délai dépassé)  réellement exécuté : false
+perdue-après  vu par le client : INCONNU (délai dépassé)  réellement exécuté : true
+```
+
 ### L'heure murale ne sert pas à ordonner
 
 Les horloges de deux machines diffèrent de quelques millisecondes, parfois de secondes, malgré la
@@ -71,11 +143,81 @@ ne dit laquelle est « la bonne ». C'est un **conflit**, à résoudre explicite
 - une fusion propre au métier ;
 - des structures de données faites pour se fusionner.
 
+Une horloge murale corrigée recule entre deux événements ; la numérotation logique, elle, ne recule pas. Puis trois nœuds qui s'échangent des messages : l'horloge de Lamport respecte la cause, et donne le même numéro à deux événements concurrents.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+type wallClock struct {
+	real   time.Time     // le temps vrai, que personne ne connaît
+	offset time.Duration // l'erreur de cette machine
+}
+
+func (c *wallClock) now() string { return c.real.Add(c.offset).Format("15:04:05.000") }
+
+type lamport struct {
+	name string
+	t    int
+}
+
+func (l *lamport) event(what string) int {
+	l.t++
+	fmt.Printf("  %d %s %s\n", l.t, l.name, what)
+	return l.t
+}
+func (l *lamport) receive(t int, what string) int {
+	l.t = max(l.t, t) // puis +1 dans event
+	return l.event(what)
+}
+
+func main() {
+	c := &wallClock{real: time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC), offset: 80 * time.Millisecond}
+	first := c.now()
+	c.real = c.real.Add(10 * time.Millisecond)
+	c.offset = 0 // la synchronisation corrige l'horloge, d'un coup
+	second := c.now()
+	fmt.Println("1er événement", first, "; 2e événement", second, "; ordre conservé :", first < second)
+
+	start := time.Now() // dans UN processus : lecture monotone, insensible aux corrections
+	time.Sleep(time.Millisecond)
+	fmt.Println("durée monotone positive :", time.Since(start) > 0)
+
+	a, b, d := &lamport{name: "A"}, &lamport{name: "B"}, &lamport{name: "D"}
+	m := a.event("écrit x")
+	d.event("écrit y (concurrent : D n'a rien vu)")
+	m = b.receive(m, "lit x")
+	m = b.event("écrit x, après l'avoir lu")
+	d.receive(m, "lit x")
+}
+```
+
+Sortie :
+
+```
+1er événement 10:00:00.080 ; 2e événement 10:00:00.010 ; ordre conservé : false
+durée monotone positive : true
+  1 A écrit x
+  1 D écrit y (concurrent : D n'a rien vu)
+  2 B lit x
+  3 B écrit x, après l'avoir lu
+  4 D lit x
+```
+
 ### Réplication et quorums
 
 Une donnée copiée sur N répliques : une écriture est confirmée quand **W** répliques l'ont reçue, une lecture
 interroge **R** répliques et garde la version la plus récente. Si **W + R > N**, tout ensemble de lecture
-rencontre au moins une réplique qui a l'écriture, et la lecture n'est **jamais** périmée. Mesuré sur 3
+rencontre au moins une réplique qui a l'écriture, et la lecture voit toujours une écriture **déjà confirmée**.
+(Cela ne suffit pas à la linéarisabilité : pendant une écriture en cours, ou après une écriture qui a échoué en
+n'atteignant que quelques répliques, deux lectures successives peuvent voir la nouvelle valeur, puis
+l'ancienne.) Mesuré sur 3
 répliques (les autres reçoivent l'écriture avec un retard de 0 à 20 ms, la lecture part juste après la
 confirmation) :
 
@@ -109,6 +251,63 @@ Les principaux modèles, du plus fort au plus faible :
 | causal | ce qui a pu causer un événement est vu avant lui | horloges logiques |
 | à terme | les répliques finissent par converger | réplication asynchrone, caches |
 
+La règle W + R > N vérifiée par énumération : pour chaque couple, on compare **tous** les ensembles d'écriture à tous les ensembles de lecture. Les deux dernières colonnes donnent le nombre de pannes supportées.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"math/bits"
+)
+
+// overlap dit si tout ensemble de w répliques rencontre tout ensemble de r répliques, parmi n.
+func overlap(n, w, r int) bool {
+	for ws := range 1 << n { // un ensemble = un masque de bits
+		if bits.OnesCount(uint(ws)) != w {
+			continue
+		}
+		for rs := range 1 << n {
+			if bits.OnesCount(uint(rs)) == r && ws&rs == 0 {
+				return false // aucune réplique en commun : lecture périmée possible
+			}
+		}
+	}
+	return true
+}
+
+func main() {
+	agree := true
+	for n := 1; n <= 7; n++ {
+		for w := 1; w <= n; w++ {
+			for r := 1; r <= n; r++ {
+				agree = agree && overlap(n, w, r) == (w+r > n)
+			}
+		}
+	}
+	fmt.Println("« se rencontrent toujours » équivaut à W + R > N, jusqu'à N = 7 :", agree)
+
+	fmt.Println("N W R  à jour  pannes tolérées : écriture, lecture")
+	for _, c := range [][3]int{{3, 1, 1}, {3, 2, 2}, {3, 3, 1}, {5, 3, 3}} {
+		n, w, r := c[0], c[1], c[2]
+		fmt.Printf("%d %d %d  %-6v %17d, %d\n", n, w, r, overlap(n, w, r), n-w, n-r)
+	}
+}
+```
+
+Sortie :
+
+```
+« se rencontrent toujours » équivaut à W + R > N, jusqu'à N = 7 : true
+N W R  à jour  pannes tolérées : écriture, lecture
+3 1 1  false                  2, 2
+3 2 2  true                   1, 1
+3 3 1  true                   0, 2
+5 3 3  true                   2, 2
+```
+
 ### Partitions : refuser ou diverger
 
 Une **partition** coupe le réseau : le nœud 0 ne joint plus les nœuds 1 et 2, qui se joignent entre eux. Les
@@ -129,6 +328,67 @@ de chaque côté :
 C'est le théorème dit « CAP » : pendant une partition, on choisit entre cohérence et disponibilité. Hors
 partition, l'arbitrage continue entre cohérence et **latence** : attendre W répliques prend du temps. Ce choix
 dépend du métier : un panier d'achat peut diverger, un solde bancaire non.
+
+Le même compteur (des « j'aime »), modifié des deux côtés d'une partition, puis réconcilié. « Le dernier gagne » perd un côté. Un compteur fait pour fusionner garde un total **par nœud** et prend le maximum de chacun : rien n'est perdu, et recevoir deux fois le même état ne change rien.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"maps"
+)
+
+// GCounter : un compteur qui ne fait que croître, un total par nœud.
+type GCounter map[string]int
+
+func (c GCounter) Inc(node string) { c[node]++ }
+
+func (c GCounter) Value() (sum int) {
+	for _, n := range c {
+		sum += n
+	}
+	return sum
+}
+
+// Merge ne dépend ni de l'ordre ni du nombre de fusions : c'est ce qui rend la réconciliation sûre.
+func Merge(a, b GCounter) GCounter {
+	out := maps.Clone(a)
+	for node, n := range b {
+		out[node] = max(out[node], n)
+	}
+	return out
+}
+
+func main() {
+	before := GCounter{"n0": 4, "n1": 6} // 10 avant la coupure
+	left, right := maps.Clone(before), maps.Clone(before)
+	for range 3 {
+		left.Inc("n0")
+	}
+	for range 5 {
+		right.Inc("n1")
+	}
+	fmt.Println("pendant la partition : gauche", left.Value(), ", droite", right.Value(), ", total réel 18")
+	fmt.Println("le dernier gagne     :", right.Value(), "→ 3 « j'aime » perdus")
+	m := Merge(left, right)
+	fmt.Println("fusion               :", m.Value(), m)
+	fmt.Println("dans l'autre sens    :", maps.Equal(m, Merge(right, left)))
+	fmt.Println("fusion répétée       :", maps.Equal(m, Merge(Merge(m, left), left)))
+}
+```
+
+Sortie :
+
+```
+pendant la partition : gauche 13 , droite 15 , total réel 18
+le dernier gagne     : 15 → 3 « j'aime » perdus
+fusion               : 18 map[n0:7 n1:11]
+dans l'autre sens    : true
+fusion répétée       : true
+```
 
 ### Le consensus, et ce qu'on en fait
 
@@ -156,6 +416,71 @@ service de verrou le donne avec le bail (etcd fournit un numéro de révision qu
 le présente à la ressource. La ressource refuse tout jeton plus petit que le dernier vu. La vérification est
 faite par la ressource, pas par le client : le client ne peut pas savoir qu'il a été mis en pause.
 
+La propriété sur laquelle tout repose, vérifiée par énumération : cinq nœuds, un vote chacun par mandat. Sur tous les partages possibles des voix, jamais deux candidats n'ont la majorité. Mais parfois aucun ne l'a : il faut un nouveau mandat. Si un nœud vote deux fois, la garantie tombe.
+
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+const n, majority = 5, 3
+
+// elect essaie toutes les façons de voter. Chaque nœud choisit A (1), B (2) ou s'abstient (0) ;
+// avec double, il peut aussi voter pour les deux (3).
+func elect(double bool) (one, none, two int) {
+	choices := 3
+	if double {
+		choices = 4
+	}
+	total := 1
+	for range n {
+		total *= choices
+	}
+	for v := range total {
+		a, b := 0, 0
+		for range n {
+			switch v % choices {
+			case 1:
+				a++
+			case 2:
+				b++
+			case 3:
+				a++
+				b++
+			}
+			v /= choices
+		}
+		switch {
+		case a >= majority && b >= majority:
+			two++
+		case a >= majority || b >= majority:
+			one++
+		default:
+			none++
+		}
+	}
+	return
+}
+
+func main() {
+	for _, double := range []bool{false, true} {
+		one, none, two := elect(double)
+		fmt.Printf("double vote permis=%-5v un leader : %3d, aucun : %3d, DEUX leaders : %d\n", double, one, none, two)
+	}
+	// D'où une exigence des vrais algorithmes : enregistrer son vote sur disque AVANT de répondre,
+	// pour ne pas voter une seconde fois après un redémarrage.
+}
+```
+
+Sortie :
+
+```
+double vote permis=false un leader : 102, aucun : 141, DEUX leaders : 0
+double vote permis=true  un leader : 512, aucun : 256, DEUX leaders : 256
+```
+
 ### Tester un système distribué
 
 Les défauts d'un système distribué apparaissent sous des ordres d'événements rares. On les cherche par :
@@ -166,6 +491,67 @@ Les défauts d'un système distribué apparaissent sous des ordres d'événement
   processus tués ;
 - **la vérification des historiques** : la linéarisabilité du module 1 (défi), sur les opérations observées
   par les clients.
+
+Une recherche de graine en miniature. Trois écritures partent vers une réplique, sur un réseau qui retarde et réordonne. La règle « j'applique ce qui arrive » finit parfois sur une vieille valeur. La graine trouvée rejoue exactement le même échec ; la version numérotée résiste à toutes.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"math/rand/v2"
+	"slices"
+)
+
+type message struct{ version, arrival int }
+
+// run envoie les versions 1, 2, 3 et renvoie l'ordre d'arrivée et la version finale de la réplique.
+func run(seed uint64, checkVersion bool) (order []int, final int) {
+	rng := rand.New(rand.NewPCG(seed, 0)) // toute la part de hasard vient d'ici
+	var net []message
+	for v := 1; v <= 3; v++ {
+		net = append(net, message{v, v*10 + rng.IntN(25)}) // émis toutes les 10 ms, retard de 0 à 24 ms
+	}
+	slices.SortStableFunc(net, func(a, b message) int { return a.arrival - b.arrival })
+	for _, m := range net {
+		order = append(order, m.version)
+		if !checkVersion || m.version > final {
+			final = m.version
+		}
+	}
+	return order, final
+}
+
+func main() {
+	for _, check := range []bool{false, true} {
+		failures, first := 0, uint64(0)
+		for seed := range uint64(10_000) {
+			if _, final := run(seed, check); final != 3 { // la propriété : on finit sur la dernière version
+				if failures == 0 {
+					first = seed
+				}
+				failures++
+			}
+		}
+		fmt.Printf("version vérifiée=%-5v échecs %4d / 10000", check, failures)
+		if failures > 0 {
+			a, fa := run(first, check)
+			b, fb := run(first, check)
+			fmt.Printf(" ; graine %d : arrivée %v, final %d ; rejouée à l'identique : %v", first, a, fa, slices.Equal(a, b) && fa == fb)
+		}
+		fmt.Println()
+	}
+}
+```
+
+Sortie :
+
+```
+version vérifiée=false échecs 1774 / 10000 ; graine 2 : arrivée [1 3 2], final 2 ; rejouée à l'identique : true
+version vérifiée=true  échecs    0 / 10000
+```
 
 ## Exemple
 
@@ -181,7 +567,7 @@ go 1.27
 
 ```go
 // Fichier : dist/lww.go
-// Package dist : trois expériences sur des systèmes répartis, simulées en temps virtuel (déterministes).
+// Package dist : quatre expériences sur des systèmes répartis, simulées en temps virtuel (déterministes).
 package dist
 
 import (
@@ -330,9 +716,10 @@ func PausedClient(fencing bool, ttl, pause time.Duration) (writes []string, reje
 	st := &Storage{Fencing: fencing}
 	tokA, _ := lock.Acquire("A", 0)
 	// A est en pause de 0 à pause.
-	tokB, okB := lock.Acquire("B", ttl+time.Millisecond)
-	if okB {
-		st.Write("B", tokB)
+	if at := ttl + time.Millisecond; at < pause { // B essaie juste après l'échéance du bail de A
+		if tokB, ok := lock.Acquire("B", at); ok {
+			st.Write("B", tokB)
+		}
 	}
 	okA := st.Write("A", tokA) // A, à son réveil, à l'instant pause
 	return st.Writes, !okA
@@ -467,6 +854,53 @@ quorum=false acceptées côté majoritaire 1000, côté minoritaire 1000, refus�
 7. **Choisir la disponibilité pendant une partition** sans avoir écrit la règle de réconciliation.
 8. **Tester un protocole réparti seulement sur un réseau local parfait.**
 
+L'erreur 3 : croire qu'une heure garde tout son sens après un voyage. La lecture monotone disparaît du JSON, `==` devient faux, et une durée calculée avec l'heure d'une autre machine peut être négative.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+)
+
+func main() {
+	sent := time.Now()
+	b, err := json.Marshal(sent)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	var received time.Time
+	if err := json.Unmarshal(b, &received); err != nil {
+		fmt.Println(err)
+		return
+	}
+	mono := func(t time.Time) bool { return strings.Contains(t.String(), " m=") } // la partie monotone
+	fmt.Println("lecture monotone : avant", mono(sent), ", après", mono(received))
+	fmt.Println("==    :", sent == received)
+	fmt.Println("Equal :", sent.Equal(received)) // même instant : c'est la bonne comparaison
+
+	// La machine qui reçoit a 30 ms de retard sur celle qui envoie ; le message a mis 5 ms.
+	remote := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+	local := remote.Add(5 * time.Millisecond).Add(-30 * time.Millisecond)
+	fmt.Println("« durée du trajet » :", local.Sub(remote))
+}
+```
+
+Sortie :
+
+```
+lecture monotone : avant true , après false
+==    : false
+Equal : true
+« durée du trajet » : -25ms
+```
+
 ## Bonnes pratiques Go
 
 - Clés d'idempotence et réessais bornés pour tout appel distant (N10 L9) ; « au moins une fois » plus
@@ -480,6 +914,84 @@ quorum=false acceptées côté majoritaire 1000, côté minoritaire 1000, refus�
   simulation.
 - Des simulations déterministes avec graine fixée pour les protocoles ; de l'injection de pannes pour le
   système réel.
+
+Un numéro de version vérifié à l'écriture, à la place d'une date : deux clients qui ont lu la même version ne peuvent pas écrire tous les deux. Le perdant est **prévenu**, relit, refait son calcul et réécrit. Rien n'est perdu en silence.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+)
+
+var ErrConflict = errors.New("version dépassée")
+
+type Register struct {
+	mu      sync.Mutex
+	value   int
+	version uint64
+}
+
+func (r *Register) Get() (int, uint64) { r.mu.Lock(); defer r.mu.Unlock(); return r.value, r.version }
+
+// Put n'écrit que si personne n'a écrit depuis la lecture de version.
+func (r *Register) Put(value int, version uint64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if version != r.version {
+		return ErrConflict
+	}
+	r.value, r.version = value, r.version+1
+	return nil
+}
+
+// Update : lire, calculer, écrire si rien n'a changé, sinon recommencer un nombre borné de fois.
+func Update(r *Register, f func(int) int) error {
+	for range 1000 {
+		v, version := r.Get()
+		err := r.Put(f(v), version)
+		if !errors.Is(err, ErrConflict) {
+			return err
+		}
+	}
+	return ErrConflict
+}
+
+func main() {
+	r := &Register{value: 100}
+	a, va := r.Get()
+	b, vb := r.Get()                           // les deux clients ont lu la même version
+	fmt.Println("client A :", r.Put(a-30, va)) // accepté
+	fmt.Println("client B :", r.Put(b-50, vb)) // refusé : son calcul partait d'une vieille valeur
+	fmt.Println("B recommence :", Update(r, func(v int) int { return v - 50 }))
+	fmt.Println(r.Get())
+
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Go(func() {
+			if err := Update(r, func(v int) int { return v + 1 }); err != nil {
+				fmt.Println(err)
+			}
+		})
+	}
+	wg.Wait()
+	fmt.Println(r.Get()) // 20 ajouts, aucun perdu
+}
+```
+
+Sortie :
+
+```
+client A : <nil>
+client B : version dépassée
+B recommence : <nil>
+20 2
+40 22
+```
 
 ## Ce que je dois retenir
 

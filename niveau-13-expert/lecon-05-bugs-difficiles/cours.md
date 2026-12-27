@@ -50,6 +50,87 @@ L'hypothèse est confirmée **et** on dispose d'un test qui échouera à coup s�
 Et `-race` ne dit **rien** : 0 rapport. Tous les accès sont protégés par le verrou, et la course est
 **logique** (module 1). Seul un invariant (« un nom, un identifiant ») la révèle.
 
+Aller au bout de l'amplification : un point d'injection qui fait **attendre** chaque goroutine dans la fenêtre jusqu'à ce que l'autre y soit aussi. Le défaut n'est plus fréquent, il est certain. Un cache crée ici deux fois la même ressource coûteuse.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+)
+
+type Cache struct {
+	mu      sync.Mutex
+	m       map[string]int
+	created atomic.Int64
+	window  func() // point d'injection : nil en production
+}
+
+func (c *Cache) Get(key string) int {
+	c.mu.Lock()
+	v, ok := c.m[key]
+	c.mu.Unlock()
+	if ok {
+		return v
+	}
+	if c.window != nil {
+		c.window() // entre « absente » et « ajoutée »
+	}
+	v = int(c.created.Add(1)) // la création coûteuse
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.m[key] = v
+	return v
+}
+
+// attempt lance deux Get simultanés et dit si la ressource a été créée deux fois.
+func attempt(window func()) bool {
+	c := &Cache{m: map[string]int{}, window: window}
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() { c.Get("x") })
+	}
+	wg.Wait()
+	return c.created.Load() == 2
+}
+
+func main() {
+	const n = 1000
+	count := func(window func() func()) (bad int) {
+		for range n {
+			var w func()
+			if window != nil {
+				w = window()
+			}
+			if attempt(w) {
+				bad++
+			}
+		}
+		return bad
+	}
+	fmt.Println("sans injection : moins de la moitié des essais :", count(nil) < n/2)
+	rendezvous := func() func() {
+		var both sync.WaitGroup
+		both.Add(2)
+		return func() { both.Done(); both.Wait() } // chacune attend que l'autre soit dans la fenêtre
+	}
+	fmt.Println("avec rendez-vous :", count(rendezvous), "échecs sur", n)
+	// Après correction, une seule goroutine entrerait dans la fenêtre et attendrait pour toujours :
+	// un tel rendez-vous doit alors avoir un délai (ou un test sous synctest).
+}
+```
+
+Sortie :
+
+```
+sans injection : moins de la moitié des essais : true
+avec rendez-vous : 1000 échecs sur 1000
+```
+
 ### Réduire
 
 Un cas qui échoue n'est utile que s'il est **petit** : peu de code, peu de données, aucun hasard. On réduit :
@@ -62,6 +143,75 @@ Un cas qui échoue n'est utile que s'il est **petit** : peu de code, peu de donn
   `testdata/fuzz/FuzzRanges/`. Ce fichier devient un cas de test permanent, rejoué par chaque `go test` ;
 - **dans le code** : supprimer ce qui n'est pas nécessaire tant que le défaut reste (*delta debugging*), à la
   main ou par une recherche automatique sur les entrées. Le cas réduit est celui qu'on joint au ticket.
+
+Une réduction automatique qui retire des morceaux tant que l'échec demeure, même si les deux éléments fautifs sont éloignés (là où la dichotomie simple s'arrête). La fonction fautive panique quand une entrée contient à la fois un guillemet ouvert et un `;`.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+// split est la fonction fautive.
+func split(s string) {
+	depth := 0
+	for _, r := range s {
+		switch {
+		case r == '«':
+			depth++
+		case r == '»':
+			depth--
+		case r == ';' && depth > 0:
+			panic("séparateur dans une citation")
+		}
+	}
+}
+
+func fails(s string) (bad bool) {
+	defer func() { bad = recover() != nil }()
+	split(s)
+	return false
+}
+
+// reduce essaie de retirer des morceaux de plus en plus petits, et garde chaque retrait qui échoue encore.
+func reduce(s string) (string, int) {
+	r, tries := []rune(s), 0
+	for size := len(r) / 2; size >= 1; {
+		removed := false
+		for i := 0; i+size <= len(r); {
+			candidate := string(r[:i]) + string(r[i+size:])
+			tries++
+			if fails(candidate) {
+				r, removed = []rune(candidate), true // sans avancer : essayer le morceau suivant au même endroit
+			} else {
+				i += size
+			}
+		}
+		if !removed || size > len(r) {
+			size /= 2
+		}
+	}
+	return string(r), tries
+}
+
+func main() {
+	input := strings.Repeat("a,b;c ", 40) + "«un titre » ; « autre, et ; fin" + strings.Repeat("; x", 40)
+	small, tries := reduce(input)
+	fmt.Printf("%d caractères → %q, en %d essais\n", len([]rune(input)), small, tries)
+	fmt.Println("échoue encore :", fails(small))
+}
+```
+
+Sortie :
+
+```
+391 caractères → "«;", en 41 essais
+échoue encore : true
+```
 
 ### Les défauts mémoire de Go
 
@@ -92,6 +242,95 @@ tableau vit. Mesuré : 100 en-têtes de 16 octets, pris sur des messages de 1 Mi
 - **les caches sans borne** ;
 - **une copie de `sync.Mutex`** (une struct passée par valeur) : `go vet` (`copylocks`) la signale ;
 - **`unsafe` et cgo**, qui rouvrent la porte aux vraies erreurs mémoire.
+
+Trois rétentions mesurées dans le tas : une petite sous-chaîne d'un gros texte, une file dont on avance le début, et un cache sans borne contre un cache borné. À chaque fois, la version corrigée tient en une ligne.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"runtime"
+	"strings"
+)
+
+func heapMiB() int {
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return int(m.HeapAlloc >> 20)
+}
+
+// retained mesure ce que garde en vie la valeur renvoyée par f.
+func retained(name string, f func() any) {
+	before := heapMiB()
+	v := f()
+	fmt.Printf("%-34s %3d Mio\n", name, heapMiB()-before)
+	runtime.KeepAlive(v)
+}
+
+func main() {
+	prefixes := func(clone bool) any {
+		var out []string
+		for i := range 50 {
+			text := strings.Repeat(string(rune('a'+i%26)), 1<<20)
+			p := text[:8] // une vue sur 1 Mio
+			if clone {
+				p = strings.Clone(p)
+			}
+			out = append(out, p)
+		}
+		return out
+	}
+	retained("sous-chaînes", func() any { return prefixes(false) })
+	retained("sous-chaînes copiées", func() any { return prefixes(true) })
+
+	queue := func(clear bool) any {
+		var q [][]byte
+		for range 50 {
+			q = append(q, make([]byte, 1<<20))
+		}
+		for len(q) > 1 {
+			if clear {
+				q[0] = nil // sans cela, le tableau de la file référence encore l'élément retiré
+			}
+			q = q[1:]
+		}
+		return q
+	}
+	retained("file avancée par q = q[1:]", func() any { return queue(false) })
+	retained("file, élément retiré mis à nil", func() any { return queue(true) })
+
+	cache := func(limit int) any {
+		m := map[int][]byte{}
+		for i := range 50 {
+			for k := range m {
+				if len(m) < limit {
+					break
+				}
+				delete(m, k) // une éviction au hasard : grossière, mais bornée
+			}
+			m[i] = make([]byte, 1<<20)
+		}
+		return m
+	}
+	retained("cache sans borne", func() any { return cache(1 << 30) })
+	retained("cache borné à 10", func() any { return cache(10) })
+}
+```
+
+Sortie :
+
+```
+sous-chaînes                        50 Mio
+sous-chaînes copiées                 0 Mio
+file avancée par q = q[1:]          50 Mio
+file, élément retiré mis à nil       1 Mio
+cache sans borne                    50 Mio
+cache borné à 10                    10 Mio
+```
 
 ### Une course « bénigne » n'existe pas
 
@@ -131,6 +370,72 @@ loin de la cause. Les slices (trois mots), les chaînes (deux mots) et les inter
 données est un bug**. Pour un indicateur partagé, on utilise `atomic.Bool` ou `atomic.Pointer`, qui coûtent
 presque rien (N6 L7).
 
+Une valeur déchirée sans interface ni pointeur : une configuration de deux nombres, toujours égaux par construction. Le lecteur sans synchronisation finit par les voir différents. Avec un `atomic.Pointer`, jamais. Le nombre exact change à chaque exécution, on affiche donc seulement s'il y en a.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type Config struct{ A, B int } // invariant : A == B
+
+var plain Config
+
+//go:noinline
+func store(c Config) { plain = c } // deux écritures en mémoire
+
+//go:noinline
+func load() Config { return plain } // deux lectures
+
+func torn(write func(Config), read func() Config) (bad int) {
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := 0; !stop.Load(); i++ {
+			write(Config{i, i})
+		}
+	})
+	for end := time.Now().Add(300 * time.Millisecond); time.Now().Before(end); {
+		for range 1000 {
+			if c := read(); c.A != c.B {
+				bad++
+			}
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+	return bad
+}
+
+func main() {
+	if runtime.NumCPU() < 2 {
+		fmt.Println("il faut deux processeurs pour cette démonstration")
+		return
+	}
+	fmt.Println("sans synchronisation, valeurs déchirées :", torn(store, load) > 0)
+
+	var p atomic.Pointer[Config]
+	p.Store(&Config{})
+	fmt.Println("atomic.Pointer, valeurs déchirées       :",
+		torn(func(c Config) { p.Store(&c) }, func() Config { return *p.Load() }) > 0)
+}
+```
+
+Sortie :
+
+```
+sans synchronisation, valeurs déchirées : true
+atomic.Pointer, valeurs déchirées       : false
+```
+
 ### Corriger la cause
 
 Une fois le défaut reproduit et réduit :
@@ -141,6 +446,91 @@ Une fois le défaut reproduit et réduit :
   Il échouera si le défaut revient ;
 - **chercher les autres occurrences** du même motif : un `append` sur un paramètre, un `Unlock` entre une
   vérification et une action. Un défaut a rarement un seul exemplaire.
+
+Le même défaut « traité » de deux façons. Vérifier après coup donne des identifiants cohérents, mais la création coûteuse a toujours lieu deux fois : le symptôme a changé de place. Réunir la vérification et la réservation supprime la fenêtre. `sync.OnceValue` permet de créer hors du verrou général, une seule fois par clé.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+var created atomic.Int64
+
+func create() int64 { // une connexion, un fichier : cher, et à ne faire qu'une fois
+	time.Sleep(10 * time.Millisecond)
+	return created.Add(1)
+}
+
+type Patched struct { // le symptôme : on relit après coup
+	mu sync.Mutex
+	m  map[string]int64
+}
+
+func (c *Patched) Get(k string) int64 {
+	c.mu.Lock()
+	v, ok := c.m[k]
+	c.mu.Unlock()
+	if ok {
+		return v
+	}
+	v = create()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if first, ok := c.m[k]; ok {
+		return first // cohérent… et une ressource créée pour rien, jamais fermée
+	}
+	c.m[k] = v
+	return v
+}
+
+type Fixed struct { // la cause : une seule section critique décide QUI crée
+	mu sync.Mutex
+	m  map[string]func() int64
+}
+
+func (c *Fixed) Get(k string) int64 {
+	c.mu.Lock()
+	f, ok := c.m[k]
+	if !ok {
+		f = sync.OnceValue(create)
+		c.m[k] = f
+	}
+	c.mu.Unlock()
+	return f() // hors du verrou : les autres clés n'attendent pas
+}
+
+func check(name string, get func(string) int64) {
+	created.Store(0)
+	var same sync.Map
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() { same.Store(get("x"), true) })
+	}
+	wg.Wait()
+	distinct := 0
+	same.Range(func(any, any) bool { distinct++; return true })
+	fmt.Printf("%-9s valeurs distinctes %d, une seule création : %v\n", name, distinct, created.Load() == 1)
+}
+
+func main() {
+	check("symptôme", (&Patched{m: map[string]int64{}}).Get)
+	check("cause", (&Fixed{m: map[string]func() int64{}}).Get)
+}
+```
+
+Sortie :
+
+```
+symptôme  valeurs distinctes 1, une seule création : false
+cause     valeurs distinctes 1, une seule création : true
+```
 
 ## Exemple
 
@@ -548,6 +938,46 @@ valeurs impossibles en 3 s. Le corrigé de l'analyseur est l'objet de l'exercice
 7. **Tolérer une course « inoffensive »** sur un indicateur ou un compteur de statistiques.
 8. **Corriger le symptôme** (filtrer les doublons) au lieu de la fenêtre qui les crée.
 
+Une variante de l'erreur 5 qui surprend davantage : retirer un élément **modifie la slice de l'appelant**. La seconde version ne touche pas à ce qu'on lui a prêté.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"slices"
+)
+
+// removeInPlace décale les éléments DANS le tableau reçu.
+func removeInPlace(s []string, i int) []string { return append(s[:i], s[i+1:]...) }
+
+// removeCopy construit une nouvelle slice.
+func removeCopy(s []string, i int) []string { return slices.Concat(s[:i], s[i+1:]) }
+
+func main() {
+	team := []string{"Ada", "Alan", "Grace", "Rob"}
+	rest := removeInPlace(team, 1)
+	fmt.Println("reste :", rest, "; équipe :", team) // Rob en double, Alan disparu
+
+	team = []string{"Ada", "Alan", "Grace", "Rob"}
+	rest = removeCopy(team, 1)
+	fmt.Println("reste :", rest, "; équipe :", team)
+
+	// slices.Delete modifie aussi le tableau reçu, et met à zéro les places libérées (Go 1.22).
+	fmt.Printf("%q ; équipe : %q\n", slices.Delete(team, 1, 2), team)
+}
+```
+
+Sortie :
+
+```
+reste : [Ada Grace Rob] ; équipe : [Ada Grace Rob Rob]
+reste : [Ada Grace Rob] ; équipe : [Ada Alan Grace Rob]
+["Ada" "Grace" "Rob"] ; équipe : ["Ada" "Grace" "Rob" ""]
+```
+
 ## Bonnes pratiques Go
 
 - Amplifier : `-count`, `-cpu`, `stress`, points d'injection dans les fenêtres soupçonnées, `synctest`.
@@ -557,6 +987,97 @@ valeurs impossibles en 3 s. Le corrigé de l'analyseur est l'objet de l'exercice
 - `atomic.*` pour tout indicateur partagé ; aucune course tolérée, même « bénigne ».
 - Chaque correction s'accompagne du test qui reproduisait le défaut, et d'une recherche des autres
   occurrences du motif.
+
+Le test de régression d'un défaut de concurrence, avec son point d'injection, rendu déterministe par `synctest`. Le même test échoue sur l'ancienne version (vérifié ici par un drapeau) et passe sur la nouvelle.
+
+#### Programme complet
+
+```go
+// Fichier : registry.go
+// Package registry : un identifiant par nom.
+package registry
+
+import "sync"
+
+type Registry struct {
+	mu     sync.Mutex
+	ids    map[string]int
+	window func() // pour les tests : appelée entre la vérification et l'insertion
+	split  bool   // l'ancienne version, gardée pour montrer que le test la détecte
+}
+
+func New() *Registry { return &Registry{ids: map[string]int{}, window: func() {}} }
+
+func (r *Registry) Register(name string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if id, ok := r.ids[name]; ok {
+		return id
+	}
+	if r.split { // le défaut d'origine : le verrou est relâché dans la fenêtre
+		r.mu.Unlock()
+		r.window()
+		r.mu.Lock()
+	}
+	id := len(r.ids) + 1
+	if _, ok := r.ids[name]; ok {
+		id++ // un second identifiant pour le même nom
+	}
+	r.ids[name] = id
+	return id
+}
+```
+
+```go
+// Fichier : registry_test.go
+package registry
+
+import (
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+// distinct : deux enregistrements simultanés du même nom ont-ils reçu deux identifiants ?
+func distinct(t *testing.T, split bool) (bad bool) {
+	synctest.Test(t, func(t *testing.T) {
+		r := New()
+		r.split = split
+		r.window = func() { time.Sleep(time.Second) } // temps virtuel : l'autre a le temps d'arriver
+		ids := make(chan int, 2)
+		for range 2 {
+			go func() { ids <- r.Register("x") }()
+		}
+		bad = <-ids != <-ids
+	})
+	return bad
+}
+
+func TestOneIDPerName(t *testing.T) {
+	if distinct(t, false) {
+		t.Error("deux identifiants pour le même nom")
+	}
+}
+
+// Un test de régression n'a de valeur que s'il échoue sur l'ancien code.
+func TestDetectsOldBug(t *testing.T) {
+	if !distinct(t, true) {
+		t.Error("le test ne voit pas l'ancien défaut")
+	}
+}
+```
+
+Sortie :
+
+```
+$ go test -race -v .
+=== RUN   TestOneIDPerName
+--- PASS: TestOneIDPerName (0.00s)
+=== RUN   TestDetectsOldBug
+--- PASS: TestDetectsOldBug (0.00s)
+PASS
+ok  	exemple	(cached)
+```
 
 ## Ce que je dois retenir
 
