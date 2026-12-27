@@ -49,7 +49,9 @@ l'id 2 »), la page 2 commence bien à la 3, quelles que soient les suppressions
 ## E5 — Curseur opaque
 
 ```go
-func encodeCursor(id int) string { return base64.RawURLEncoding.EncodeToString([]byte(strconv.Itoa(id))) }
+func encodeCursor(id int) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(strconv.Itoa(id)))
+}
 ```
 
 Un curseur opaque dit au client « ne fabriquez pas ce jeton, renvoyez-le tel quel ». Le serveur peut
@@ -93,7 +95,7 @@ if key != "" {
 		a.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(e.status)
-		w.Write(e.body)                        // rejouer la réponse mémorisée
+		w.Write(e.body) // rejouer la réponse mémorisée
 		return
 	}
 	a.mu.Unlock()

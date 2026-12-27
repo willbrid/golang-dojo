@@ -78,7 +78,7 @@ fermer la connexion (le reste du corps n'est pas lu).
 - HTML : `text/html; charset=utf-8` — juste.
 - PNG : `image/png` — juste (signature binaire reconnue).
 
-`DetectContentType` reconnaît une quarantaine de signatures, pas le JSON. D'où la règle : toujours fixer
+`DetectContentType` reconnaît une liste fixe de signatures (HTML, images, archives, polices…), pas le JSON. D'où la règle : toujours fixer
 `Content-Type` explicitement, et ajouter `X-Content-Type-Options: nosniff` (leçon 9) pour que le
 navigateur ne devine pas non plus.
 
@@ -102,14 +102,14 @@ func export(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="ventes.csv"`)
-	w.Header().Set("Trailer", "X-Export-Status")      // annoncé AVANT d'écrire le corps
+	w.Header().Set("Trailer", "X-Export-Status") // annoncé AVANT d'écrire le corps
 	rc := http.NewResponseController(w)
 	cw := csv.NewWriter(w)
 	cw.Write([]string{"horodatage", "montant"})
 	n := 0
 	for t := from; t.Before(to); t = t.Add(time.Minute) {
 		if err := r.Context().Err(); err != nil {
-			return                                         // client parti
+			return // client parti
 		}
 		cw.Write([]string{t.Format(time.RFC3339), strconv.Itoa(saleAt(t))})
 		n++
@@ -123,7 +123,7 @@ func export(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	cw.Flush()
-	w.Header().Set("X-Export-Status", "complet")         // envoyé APRÈS le corps, comme trailer
+	w.Header().Set("X-Export-Status", "complet") // envoyé APRÈS le corps, comme trailer
 }
 ```
 
@@ -145,7 +145,7 @@ func article(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", "max-age=60")
 	if r.Header.Get("If-None-Match") == etag {
-		w.WriteHeader(http.StatusNotModified)            // pas de corps
+		w.WriteHeader(http.StatusNotModified) // pas de corps
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

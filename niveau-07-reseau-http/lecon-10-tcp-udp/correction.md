@@ -60,7 +60,7 @@ vrai. Un délai expiré donne un `*net.DNSError` avec `IsTimeout` vrai.
 
 ```go
 type Client struct {
-	mu   sync.Mutex      // une commande à la fois sur la connexion
+	mu   sync.Mutex // une commande à la fois sur la connexion
 	conn net.Conn
 	r    *bufio.Reader
 	w    *bufio.Writer
@@ -75,9 +75,9 @@ func (c *Client) do(ctx context.Context, line string) (string, error) {
 	if dl, ok := ctx.Deadline(); ok {
 		c.conn.SetDeadline(dl)
 	} else {
-		c.conn.SetDeadline(time.Time{})              // aucune échéance
+		c.conn.SetDeadline(time.Time{}) // aucune échéance
 	}
-	stop := context.AfterFunc(ctx, func() { c.conn.SetDeadline(time.Now()) })   // annulation → interruption
+	stop := context.AfterFunc(ctx, func() { c.conn.SetDeadline(time.Now()) }) // annulation → interruption
 	defer stop()
 	if _, err := c.w.WriteString(line + "\n"); err != nil {
 		return "", err

@@ -12,7 +12,8 @@ Get "http://127.0.0.1:…": context deadline exceeded (Client.Timeout exceeded w
 ```
 
 `os.IsTimeout(err)` est **vrai** (l'erreur implémente `Timeout() bool`), et `errors.Is(err,
-context.DeadlineExceeded)` l'est aussi dans les versions récentes. Pour un code portable, préférer
+context.DeadlineExceeded)` l'est aussi (mesuré en Go 1.27). La documentation de `os.IsTimeout` le dit
+antérieur à `errors.Is` et déconseillé dans du code neuf : préférer
 `errors.As(err, &netErr)` avec un `net.Error` et `netErr.Timeout()`.
 
 ## E2 — Réutilisation des connexions
@@ -95,7 +96,9 @@ func (e *APIError) Error() string { return fmt.Sprintf("%d %s", e.Status, e.Titl
 var ErrNotFound = errors.New("introuvable")
 
 // Is permet errors.Is(err, ErrNotFound) sur n'importe quelle APIError 404.
-func (e *APIError) Is(target error) bool { return target == ErrNotFound && e.Status == http.StatusNotFound }
+func (e *APIError) Is(target error) bool {
+	return target == ErrNotFound && e.Status == http.StatusNotFound
+}
 ```
 
 ```go
@@ -110,7 +113,7 @@ func (c *Client) List(ctx context.Context) iter.Seq2[Task, error] {
 			}
 			for _, t := range page.Items {
 				if !yield(t, nil) {
-					return                     // break du consommateur : pas de page suivante
+					return // break du consommateur : pas de page suivante
 				}
 			}
 			if page.NextCursor == "" {

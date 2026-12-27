@@ -20,7 +20,7 @@ locale :
 
 ```go
 rc := http.NewResponseController(w)
-rc.SetWriteDeadline(time.Now().Add(30 * time.Second))   // pour cette requête seulement
+rc.SetWriteDeadline(time.Now().Add(30 * time.Second)) // pour cette requête seulement
 ```
 
 Si le `ResponseWriter` est enveloppé par un middleware, il faut `Unwrap` (leçon 3).
@@ -43,6 +43,10 @@ de confiance.
 
 ```go
 func safeNext(next string) string {
+	u, err := url.Parse(next) // refuse les caractères de contrôle
+	if err != nil || u.Scheme != "" || u.Host != "" {
+		return "/"
+	}
 	if !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") || strings.HasPrefix(next, "/\\") {
 		return "/"
 	}
@@ -52,8 +56,9 @@ func safeNext(next string) string {
 
 `//site.invalid/x` est une URL **relative au protocole** : le navigateur la comprend comme
 `https://site.invalid/x`. Et certains navigateurs normalisent `/\site` en `//site`. Les quatre cas :
-`/compte` → accepté ; `//site`, `https://site`, `/\site` → `/`. Une alternative plus robuste : analyser
-avec `url.Parse` et exiger `u.Scheme == "" && u.Host == ""`, puis vérifier le premier caractère du chemin.
+`/compte` → accepté ; `//site`, `https://site`, `/\site` → `/`. Les tests de préfixe seuls laisseraient
+passer `"/\t/site"` : les navigateurs **suppriment** tabulations et retours à la ligne d'une URL, et y
+lisent `//site`. `url.Parse` refuse tout caractère de contrôle : c'est lui qui ferme ce cas.
 
 ## Exercice intermédiaire — Une passerelle d'API
 
@@ -64,7 +69,7 @@ proxy := &httputil.ReverseProxy{
 	Rewrite: func(pr *httputil.ProxyRequest) {
 		pr.SetURL(target)
 		pr.SetXForwarded()
-		pr.Out.Header.Set("X-Request-ID", mw.RequestID(pr.In.Context()))   // transmis à l'origine
+		pr.Out.Header.Set("X-Request-ID", mw.RequestID(pr.In.Context())) // transmis à l'origine
 	},
 	ModifyResponse: func(resp *http.Response) error {
 		resp.Header.Del("Server")
@@ -78,6 +83,9 @@ proxy := &httputil.ReverseProxy{
 }
 ```
 
+- `Rewrite` reçoit une requête sortante **sans** `X-Forwarded-For` : `SetXForwarded` n'y met que
+  l'adresse du répartiteur. Pour garder la chaîne, la copier d'abord, puisqu'on fait confiance au
+  répartiteur : `pr.Out.Header["X-Forwarded-For"] = pr.In.Header["X-Forwarded-For"]`.
 - `pr.In` est la requête reçue, `pr.Out` celle qui part : on lit le contexte de l'une, on écrit les
   en-têtes de l'autre.
 - `ErrorHandler` remplace la page d'erreur par défaut (502 en texte brut) : la passerelle garde un format

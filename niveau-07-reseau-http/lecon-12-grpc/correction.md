@@ -30,9 +30,11 @@ ou journaliser `ctx.Err()` dans un intercepteur.
 - Nouveau champ `description = 5` : l'ancien client **ignore** le champ inconnu (protobuf conserve même
   les champs inconnus en mémoire) ; rien ne casse. Le nouveau serveur recevant un message d'un ancien
   client voit `description` vide.
-- `stock` passé de `int32` à `string` sous le même numéro : les données binaires d'un côté sont
-  interprétées avec le mauvais type de l'autre — erreur de décodage ou, selon les types, valeurs
-  **fausses sans erreur**. C'est le pire des cas.
+- `stock` passé de `int32` à `string` sous le même numéro : en Go, **aucune erreur** (mesuré). Les deux
+  types n'ont pas le même encodage : le champ reçu est rangé parmi les champs inconnus, et l'autre côté lit
+  la valeur vide (`""` ou `0`), comme si l'article n'avait pas de stock. Entre types de même encodage, c'est
+  pire : un `int64` relu en `int32` est tronqué, un `int32` relu en `bool` devient `true`, sans erreur non
+  plus.
 - La bonne évolution : un **nouveau** champ (`string stock_label = 6;`), et l'ancien marqué
   `reserved 4; reserved "stock";` une fois supprimé : le compilateur `protoc` refuse alors toute
   réutilisation future du numéro ou du nom. `buf breaking` détecte ces ruptures automatiquement en CI.
@@ -97,10 +99,10 @@ func (s *Server) Reserve(stream grpc.BidiStreamingServer[inventoryv1.ReserveRequ
 	for {
 		req, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
-			return nil                                // le client a fait CloseSend
+			return nil // le client a fait CloseSend
 		}
 		if err != nil {
-			return err                                // annulation, coupure
+			return err // annulation, coupure
 		}
 		ok := s.take(req.GetSku(), req.GetQuantity()) // vérifier ET décrémenter sous un seul verrou
 		if err := stream.Send(&inventoryv1.ReserveResult{Sku: req.GetSku(), Accepted: ok}); err != nil {
@@ -113,7 +115,7 @@ func (s *Server) take(sku string, n int32) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	it, ok := s.items[sku]
-	if !ok || it.Stock < n {
+	if !ok || n <= 0 || it.Stock < n { // n < 0 AUGMENTERAIT le stock
 		return false
 	}
 	it.Stock -= n
@@ -123,6 +125,10 @@ func (s *Server) take(sku string, n int32) bool {
 
 - `take` est la leçon 6 du niveau 6 : la décision et l'action sous le **même** verrou. Avec
   `Available()` puis `Take()` séparés, le test des 10 clients accepterait parfois plus de 5 réservations.
+- `GetItem` et `WatchStock` lisent désormais un article modifié en parallèle : elles doivent prendre le même
+  verrou et rendre une **copie** (`proto.Clone(it).(*inventoryv1.Item)`), car gRPC encode la réponse après
+  le retour de la méthode, donc hors verrou.
+- `n <= 0` est refusé : une quantité négative ferait passer un « retrait » pour un ajout.
 - Côté client, la goroutine d'envoi termine par `stream.CloseSend()` ; la boucle de réception lit jusqu'à
   `io.EOF`. Les deux sont attendues (`errgroup`, N6 L9).
 - Le test : 10 clients en parallèle, chacun 1 réservation sur un stock de 5 ; compter les `Accepted` —

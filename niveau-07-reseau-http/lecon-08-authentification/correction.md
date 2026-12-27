@@ -71,8 +71,10 @@ Points clés :
 - **Logout** : supprimer la session **côté serveur** (sinon le jeton reste valide) et envoyer un cookie
   expiré (`MaxAge: -1`).
 - **Tests** : un `http.Client{Jar: jar}` avec `cookiejar.New(nil)` conserve le cookie entre `login` et
-  `me`, exactement comme un navigateur. `Secure: true` empêche le cookie d'être envoyé sur `http://` :
-  en test, utiliser `httptest.NewTLSServer` et son `srv.Client()`, ou rendre `Secure` configurable.
+  `me`, comme un navigateur. `Secure: true` empêche le cookie d'être envoyé sur `http://`, sauf vers la
+  machine locale : le `cookiejar` de Go 1.27 renvoie bien un cookie `Secure` à `http://127.0.0.1:…`
+  (mesuré), donc `httptest.NewServer` suffit. Pour être au plus près de la production,
+  `httptest.NewTLSServer` et son `srv.Client()`, auquel on ajoute le `Jar`.
 
 ## Défi — Un jeton signé, pour comprendre
 
@@ -96,10 +98,10 @@ func Verify(token string, key []byte, now time.Time) (Claims, error) {
 	}
 	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte(p))
-	if !hmac.Equal(got, mac.Sum(nil)) {          // temps constant
+	if !hmac.Equal(got, mac.Sum(nil)) { // temps constant
 		return Claims{}, ErrBadSignature
 	}
-	payload, err := base64.RawURLEncoding.DecodeString(p)   // décoder APRÈS avoir vérifié
+	payload, err := base64.RawURLEncoding.DecodeString(p) // décoder APRÈS avoir vérifié
 	if err != nil {
 		return Claims{}, ErrMalformed
 	}

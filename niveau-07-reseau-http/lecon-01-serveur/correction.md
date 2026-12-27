@@ -20,6 +20,7 @@ pattern "GET /{a}/x" (registered at …) conflicts with pattern "GET /files/{pat
 GET /{a}/x and GET /files/{path...} both match some paths, like "/files/x".
 But neither is more specific than the other.
 GET /{a}/x matches "/a/x", but GET /files/{path...} doesn't.
+GET /files/{path...} matches "/files/", but GET /{a}/x doesn't.
 ```
 
 Il donne un chemin ambigu (`/files/x`) et la raison. L'erreur survient **au démarrage** : un conflit
@@ -72,7 +73,8 @@ mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(sub)))
 - `/static/` affiche un **listage** du répertoire (s'il n'y a pas d'`index.html`). Pour l'empêcher :
   envelopper le `fs.FS` pour que l'ouverture d'un répertoire échoue, ou ajouter un `index.html` vide,
   ou servir seulement des fichiers connus.
-- `/static/../go.mod` n'est **pas** servi : le serveur nettoie le chemin et le `fs.FS` (embarqué ou
+- `/static/../go.mod` n'est **pas** servi : le routeur nettoie le chemin et répond par une redirection
+  307 vers `/go.mod`, qui ne correspond à aucune route (404) ; et le `fs.FS` (embarqué ou
   `os.DirFS`) ne permet pas de sortir de sa racine (N4 L7). `http.StripPrefix` est indispensable :
   sans lui, le `FileServer` chercherait `static/…` dans le système de fichiers.
 
@@ -80,10 +82,10 @@ mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(sub)))
 
 ```go
 type Shortener struct {
-	mu     sync.Mutex
-	links  map[string]*link // protégé par mu
+	mu      sync.Mutex
+	links   map[string]*link // protégé par mu
 	newCode func() string
-	mux    *http.ServeMux
+	mux     *http.ServeMux
 }
 
 type link struct {
@@ -105,7 +107,7 @@ func (s *Shortener) create(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	code := s.newCode()
 	for _, taken := s.links[code]; taken; _, taken = s.links[code] {
-		code = s.newCode()                     // collision : on retire
+		code = s.newCode() // collision : on retire
 	}
 	s.links[code] = &link{target: u.String()}
 	s.mu.Unlock()
@@ -122,7 +124,7 @@ func (s *Shortener) follow(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	l.hits.Add(1)                              // atomique : pas besoin du verrou global
+	l.hits.Add(1) // atomique : pas besoin du verrou global
 	http.Redirect(w, r, l.target, http.StatusFound)
 }
 ```
@@ -139,7 +141,7 @@ func (s *Shortener) follow(w http.ResponseWriter, r *http.Request) {
 
 1. Règles non vues : un motif avec **hôte** est prioritaire ; `GET` correspond aussi à `HEAD` ; un
    motif qui finit par `/` correspond à tout le sous-arbre ; les chemins sont nettoyés (`//`, `/./`,
-   `/../`) avec une **redirection** 301 vers la forme propre ; les segments sont comparés **décodés**
+   `/../`) avec une **redirection** 307 vers la forme propre (301 avant Go 1.26) ; les segments sont comparés **décodés**
    (`%2F` ne coupe pas un segment).
 2. `GODEBUG=httpmuxgo121=1` restaure le routeur d'avant Go 1.22 : utile seulement pour un programme
    ancien dont des motifs contenant des accolades ou des méthodes avaient un autre sens.

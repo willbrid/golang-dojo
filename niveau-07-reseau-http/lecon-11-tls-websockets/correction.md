@@ -5,8 +5,8 @@
 ## E1 — `httptest.NewTLSServer`
 
 `http.Get` échoue avec `tls: failed to verify certificate: x509: certificate signed by unknown
-authority` : le certificat de test est signé par une AC générée par `httptest`, inconnue du système.
-`srv.Client()` rend un client dont les `RootCAs` contiennent cette AC. On obtient typiquement TLS 1.3,
+authority` : le certificat de test, auto-signé et livré avec `httptest`, est inconnu du système.
+`srv.Client()` rend un client dont les `RootCAs` contiennent ce certificat. On obtient typiquement TLS 1.3,
 une suite `TLS_AES_128_GCM_SHA256` (ou ChaCha20 selon la machine) et l'échange `X25519MLKEM768`.
 
 ## E2 — Le mauvais nom
@@ -22,7 +22,9 @@ passer pour votre serveur.
 
 ## E3 — Désactiver le post-quantique
 
-Avec `GODEBUG=tlsmlkem=0`, l'échange redevient `X25519` (classique). Avec `CurvePreferences:
+Avec `GODEBUG=tlsmlkem=0`, l'échange redevient classique : `CurveP384` en Go 1.27 (mesuré), et non plus
+`X25519` comme dans les versions antérieures. L'ordre par défaut des courbes classiques est désormais P-384,
+P-521, X25519, P-256 ; `GODEBUG=tlsdemote256ecc=0` rétablit l'ancien. Avec `CurvePreferences:
 []tls.CurveID{tls.CurveP256}` côté serveur, on négocie `CurveP256`. Cas d'usage : un équipement ou un
 client ancien qui échoue sur les messages de poignée de main plus gros de ML-KEM (environ 1 Kio de plus) ;
 une norme qui impose des algorithmes certifiés (les variantes `SecP256r1MLKEM768` existent justement pour
@@ -30,9 +32,9 @@ combiner une courbe NIST et ML-KEM). Hors contrainte de ce type, garder le défa
 
 ## E4 — Certificat expiré
 
-La poignée de main échoue : le client reçoit une erreur TLS générique (souvent `remote error: tls: bad
-certificate` ou une fin de connexion), le serveur ne transmet pas le détail. Côté serveur, la raison
-(`x509: certificate has expired or is not yet valid`) est écrite dans `http.Server.ErrorLog` (par défaut
+La poignée de main échoue : le client reçoit `remote error: tls: expired certificate` (mesuré), une alerte
+TLS courte et sans date. Côté serveur, la raison complète (`tls: failed to verify certificate: x509:
+certificate has expired or is not yet valid: current time … is after …`) est écrite dans `http.Server.ErrorLog` (par défaut
 la sortie d'erreur via le paquet `log`) : brancher un `*log.Logger` dédié permet de la journaliser et de la
 compter. C'est souvent la première alerte d'un oubli de renouvellement.
 
@@ -87,7 +89,8 @@ func requireCN(allowed map[string]bool, next http.Handler) http.Handler {
 
 - **Où vérifier** : TLS (avec `ClientCAs`) répond à « ce certificat est-il authentique ? » ;
   l'autorisation (« ce service a-t-il le droit ? ») est une règle applicative, plus lisible dans un
-  middleware, avec un 403 explicite. `VerifyPeerCertificate` couperait la connexion sans réponse HTTP.
+  middleware, avec un 403 explicite. `VerifyPeerCertificate` couperait la connexion sans réponse HTTP, et
+  n'est pas appelée quand une session TLS est **reprise** (la documentation renvoie à `VerifyConnection`).
 - **Rotation sans redémarrage** :
 
   ```go
@@ -112,11 +115,11 @@ type hub struct {
 	join    chan *client
 	leave   chan *client
 	publish chan []byte
-	clients map[*client]bool          // n'appartient qu'à la goroutine du hub
+	clients map[*client]bool // n'appartient qu'à la goroutine du hub
 }
 
 type client struct {
-	send chan []byte                  // file BORNÉE (par ex. 16 messages)
+	send chan []byte // file BORNÉE (par ex. 16 messages)
 }
 
 func (h *hub) run(ctx context.Context) {
@@ -125,13 +128,15 @@ func (h *hub) run(ctx context.Context) {
 		case c := <-h.join:
 			h.clients[c] = true
 		case c := <-h.leave:
-			delete(h.clients, c)
-			close(c.send)
+			if h.clients[c] { // déjà retiré s'il était trop lent
+				delete(h.clients, c)
+				close(c.send)
+			}
 		case msg := <-h.publish:
 			for c := range h.clients {
 				select {
 				case c.send <- msg:
-				default:                   // client trop lent : on le déconnecte (N6 L11)
+				default: // client trop lent : on le déconnecte (N6 L11)
 					delete(h.clients, c)
 					close(c.send)
 				}
@@ -149,6 +154,10 @@ func (h *hub) run(ctx context.Context) {
 - Le hub est l'**unique** propriétaire de la map : aucun verrou (N6 L2).
 - La diffusion ne bloque **jamais** : `select` + `default`. Un client lent perd sa place au lieu de geler
   la discussion de tous.
+- Le test `if h.clients[c]` est indispensable : un client exclu pour lenteur finit lui aussi par envoyer
+  sur `leave`, et un second `close(c.send)` ferait paniquer le hub, donc tout le serveur.
+- Après l'arrêt du hub, plus personne ne lit `join`, `leave` ni `publish` : ceux qui y envoient doivent le
+  faire dans un `select` avec `<-ctx.Done()`, sinon leurs goroutines fuient.
 - Le hub est le seul à **fermer** `c.send` (il est son seul émetteur, N6 L3) ; la goroutine d'écriture du
   client voit la fermeture (`range c.send` se termine) et ferme la WebSocket.
 - `srv.RegisterOnShutdown(cancelHub)` : à l'arrêt, le hub ferme toutes les files, donc toutes les

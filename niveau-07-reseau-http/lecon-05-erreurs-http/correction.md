@@ -23,7 +23,7 @@ c'est la sentinelle ou le type.
 
 ```go
 p := toProblem(err)
-p.RequestID = mw.RequestID(r.Context())          // extension `request_id`
+p.RequestID = mw.RequestID(r.Context()) // extension `request_id`
 fmt.Fprintf(log, "%s %s %s : %v\n", p.RequestID, r.Method, r.URL.Path, err)
 ```
 
@@ -44,7 +44,8 @@ Pour une API où les identifiants sont séquentiels, 404 est presque toujours le
 
 Le client reçoit un **200** avec un JSON **tronqué** — puis le corps du *problem* concaténé — et le
 serveur journalise `http: superfluous response.WriteHeader call`. Le client ne peut pas savoir proprement
-que la réponse est fausse. Avec un `bytes.Buffer` : on encode tout, et seulement si l'encodage réussit,
+que la réponse est fausse. (Il faut pour cela encoder élément par élément : un **seul** `Encode(v)`
+prépare toute la valeur en mémoire et n'écrit rien si elle n'est pas encodable.) Avec un `bytes.Buffer` : on encode tout, et seulement si l'encodage réussit,
 on écrit statut + buffer ; en cas d'erreur, on rend l'erreur sans avoir rien écrit. Coût : toute la
 réponse en mémoire. Pour de très grosses réponses, on revient au streaming (leçon 2) avec un trailer ou
 une ligne de contrôle pour signaler une fin anormale.
@@ -65,7 +66,7 @@ var mapping = []struct {
 
 func toProblem(err error) Problem {
 	var verr *library.ValidationError
-	if errors.As(err, &verr) {                    // les TYPES à part : ils portent des données
+	if errors.As(err, &verr) { // les TYPES à part : ils portent des données
 		return Problem{Type: "/problems/validation", Status: 422, Fields: verr.Fields}
 	}
 	for _, m := range mapping {

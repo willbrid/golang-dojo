@@ -25,7 +25,9 @@ func slow(log io.Writer) http.HandlerFunc {
 ```
 
 Avec `curl --max-time 1`, le journal affiche `abandon : context canceled` : le serveur voit la connexion
-fermée par le client et annule le contexte, sans cause plus précise.
+fermée par le client et annule le contexte, sans cause plus précise. Avec un `POST`, il faut d'abord
+**lire le corps** : tant qu'il reste des octets à lire, le serveur ne surveille pas la connexion et ne
+voit pas le départ du client (mesuré).
 
 ## E3 — Le budget partagé
 
@@ -45,9 +47,9 @@ la requête. Le test devient instable — symptôme typique.
 
 ```go
 var wg sync.WaitGroup
-wg.Go(func() { purgeLoop(ctx, cache) })   // boucle de service avec <-ctx.Done() (N6 L4)
+wg.Go(func() { purgeLoop(ctx, cache) }) // boucle de service avec <-ctx.Done() (N6 L4)
 err := report.Run(ctx, srv, 10*time.Second)
-wg.Wait()                                   // attendre la fin de la purge AVANT de sortir
+wg.Wait() // attendre la fin de la purge AVANT de sortir
 ```
 
 Le même contexte arrête le serveur **et** la purge ; `wg.Wait()` garantit qu'aucune goroutine ne
@@ -68,24 +70,24 @@ func (g *Gateway) dashboard(w http.ResponseWriter, r *http.Request) {
 	eg.Go(func() error {
 		var err error
 		profile, err = g.fetchProfile(egCtx)
-		return err                                   // obligatoire : un échec fait échouer la requête
+		return err // obligatoire : un échec fait échouer la requête
 	})
 	eg.Go(func() error {
-		octx, ocancel := context.WithTimeout(egCtx, 300*time.Millisecond)   // budget propre, plus court
+		octx, ocancel := context.WithTimeout(egCtx, 300*time.Millisecond) // budget propre, plus court
 		defer ocancel()
 		var err error
 		orders, err = g.fetchOrders(octx)
 		if errors.Is(err, context.DeadlineExceeded) && egCtx.Err() == nil {
-			degraded, orders = true, nil             // facultatif : on dégrade au lieu d'échouer
+			degraded, orders = true, nil // facultatif : on dégrade au lieu d'échouer
 			return nil
 		}
 		return err
 	})
 	if err := eg.Wait(); err != nil {
 		if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
-			return                                   // client parti
+			return // client parti
 		}
-		writeProblem(w, err)                         // leçon 5 ; 504 si DeadlineExceeded
+		writeProblem(w, err) // leçon 5 ; 504 si DeadlineExceeded
 		return
 	}
 	writeJSON(w, http.StatusOK, Dashboard{Profile: profile, Orders: orders, Degraded: degraded})
@@ -112,12 +114,12 @@ mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
 	io.WriteString(w, "ok")
 })
 
-<-ctx.Done()                                   // signal reçu
-ready.Store(false)                             // 1. ne plus être choisi par le répartiteur
-time.Sleep(drainDelay)                         // 2. continuer à servir pendant qu'il nous retire
+<-ctx.Done()           // signal reçu
+ready.Store(false)     // 1. ne plus être choisi par le répartiteur
+time.Sleep(drainDelay) // 2. continuer à servir pendant qu'il nous retire
 shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 defer cancel()
-srv.Shutdown(shutdownCtx)                      // 3. arrêt gracieux
+srv.Shutdown(shutdownCtx) // 3. arrêt gracieux
 ```
 
 Si l'on appelait `Shutdown` immédiatement, le répartiteur — qui ne vérifie la disponibilité que toutes

@@ -52,11 +52,13 @@ refus — ils signalent des clients mal configurés ou des attaques.
 
 ## Exercice intermédiaire — Métriques et limite de débit
 
-**Motif de route.** `r.Pattern` n'est renseigné qu'**après** le routage, dans la requête que le routeur
-passe au handler. Un middleware placé **autour** du routeur voit la requête **avant** : `r.Pattern` y
-est vide. Solutions : lire le motif après `next.ServeHTTP` grâce à un objet partagé (le middleware place
-un pointeur dans le contexte, le handler — ou un mini-middleware par route — y écrit le motif) ; ou
-envelopper **chaque** route au moment de l'enregistrement. Le motif est préférable au chemin : avec
+**Motif de route.** `r.Pattern` est renseigné par le routeur, **dans la requête qu'il reçoit**. Un
+middleware placé autour du routeur le voit donc vide avant `next.ServeHTTP(w, r)`, et rempli **après** :
+il suffit de le lire à ce moment-là (mesuré : `""` puis `"GET /notes/{id}"`). Un piège : si un
+middleware **intermédiaire** passe une copie de la requête (`r.WithContext(…)`, comme `WithRequestID`),
+c'est la copie qui est remplie, et l'original reste vide. `Metrics` doit donc être le plus proche du
+routeur, à l'intérieur de tout middleware qui copie la requête. Pour une route inconnue (404), le motif
+reste vide : le compter sous un nom fixe. Le motif est préférable au chemin : avec
 `r.URL.Path`, chaque identifiant crée une série distincte (`/notes/1`, `/notes/2`…) — l'explosion de
 **cardinalité** qui fait tomber les systèmes de métriques (niveau 12).
 
@@ -68,7 +70,7 @@ type limiters struct {
 }
 
 type entry struct {
-	l        *Limiter          // N6 L4
+	l        *Limiter // N6 L4
 	lastSeen time.Time
 }
 
@@ -106,12 +108,12 @@ type gzipWriter struct {
 }
 
 func (g *gzipWriter) Write(p []byte) (int, error) { return g.gz.Write(p) }
-func (g *gzipWriter) Unwrap() http.ResponseWriter   { return g.ResponseWriter }
-func (g *gzipWriter) Flush() error {
-	if err := g.gz.Flush(); err != nil {           // vider le compresseur…
+func (g *gzipWriter) Unwrap() http.ResponseWriter { return g.ResponseWriter }
+func (g *gzipWriter) FlushError() error { // le nom que cherche http.ResponseController
+	if err := g.gz.Flush(); err != nil { // vider le compresseur…
 		return err
 	}
-	return http.NewResponseController(g.ResponseWriter).Flush()   // …puis la connexion
+	return http.NewResponseController(g.ResponseWriter).Flush() // …puis la connexion
 }
 
 func Gzip(next http.Handler) http.Handler {
@@ -124,7 +126,7 @@ func Gzip(next http.Handler) http.Handler {
 		w.Header().Set("Content-Encoding", "gzip")
 		w.Header().Del("Content-Length")
 		gz := gzip.NewWriter(w)
-		defer gz.Close()                              // écrit la fin du flux gzip
+		defer gz.Close() // écrit la fin du flux gzip
 		next.ServeHTTP(&gzipWriter{ResponseWriter: w, gz: gz}, r)
 	})
 }
@@ -137,7 +139,13 @@ func Gzip(next http.Handler) http.Handler {
   premiers octets (jusqu'à 1 Kio ou jusqu'au `WriteHeader`), regardent `Content-Type` et la taille, puis
   choisissent. C'est nettement plus complexe que cette version — d'où l'intérêt d'une bibliothèque
   éprouvée en production.
-- `Flush` doit vider **le compresseur** d'abord, sinon les données restent dans son buffer interne.
+- `Flush` doit vider **le compresseur** d'abord, sinon les données restent dans son buffer interne. Le nom
+  compte : `ResponseController` cherche `FlushError() error`, puis `Flush()` **sans résultat**. Une méthode
+  `Flush() error` n'est ni l'une ni l'autre : il passerait par `Unwrap` et viderait la connexion sans le
+  compresseur, sans aucune erreur. Mesuré : 10 octets partis (le seul en-tête gzip) contre 27 avec
+  `FlushError`.
+- Limite de cette version : `gz.Close()` écrit un pied même quand le handler n'a rien écrit, ce qui est
+  faux pour un 204 ou un 304, qui n'ont pas de corps. Une raison de plus de retarder la décision.
 - `gz.Close()` en `defer` dans le middleware : il écrit le pied du flux gzip après la fin du handler.
 
 ## Quiz
