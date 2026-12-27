@@ -157,11 +157,14 @@ l'API est difficile à utiliser. Les deux peuvent coexister dans le même réper
 | `go test -shuffle=on` | ordre aléatoire : révèle les tests qui dépendent les uns des autres |
 
 **Le cache** : `go test ./...` ne relance pas un paquet dont ni le code ni les tests n'ont
-changé, et affiche `(cached)`. Si un test lit un fichier ou une variable d'environnement non
-déclarés, le cache peut masquer un changement : `-count=1` force l'exécution.
+changé, et affiche `(cached)`. L'outil suit aussi les fichiers du module ouverts par le test et
+les variables d'environnement qu'il consulte : s'ils changent, le test est relancé. En revanche,
+il ne voit pas ce qui se trouve hors du module (un service distant, une base de données) :
+`-count=1` force l'exécution. Ce cache ne sert que si l'on nomme des paquets (`./...`, `.`) ;
+`go test` sans argument exécute toujours les tests.
 
-Depuis Go 1.27, `go test` lance aussi l'analyseur `stdversion` (en plus d'un sous-ensemble de
-`go vet`) : il signale l'usage d'une API plus récente que la version déclarée dans `go.mod`.
+Avant les tests, `go test` lance un sous-ensemble de `go vet`. Depuis Go 1.27, il comprend
+l'analyseur `stdversion`, qui signale l'usage d'une API plus récente que la version déclarée dans `go.mod`.
 
 ### Ce qu'on teste
 

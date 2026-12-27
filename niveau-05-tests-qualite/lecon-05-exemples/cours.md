@@ -29,7 +29,8 @@ func ExampleSlug() {
 - Le nom commence par `Example`, la fonction n'a **ni paramètre ni résultat**.
 - Le commentaire final `// Output:` contient la sortie standard attendue.
 - `go test` exécute la fonction, capture ce qu'elle écrit sur `os.Stdout`, et compare au
-  commentaire (espaces de début et de fin de chaque ligne ignorés). Une différence = un échec :
+  commentaire (seuls les espaces au tout début et à la toute fin de la sortie sont ignorés). Une
+  différence = un échec :
 
 ```
 --- FAIL: ExampleSlug (0.00s)
@@ -252,7 +253,8 @@ ok  	exemple/queue	0.003s
 ## Erreurs fréquentes
 
 1. **Oublier `// Output:`** : l'exemple compile mais n'est jamais vérifié.
-2. **`// output:` en minuscule** ou un espace manquant : le commentaire n'est pas reconnu.
+2. **Un `// Output:` qui n'est pas le dernier commentaire** de la fonction, ou qui ne commence pas
+   le bloc de commentaires : il n'est pas reconnu. (La casse, elle, est indifférente.)
 3. **Une sortie non déterministe** (map, heure) avec `// Output:` : exemple instable.
 4. **Un suffixe en majuscule** (`ExampleSlug_Accents`) : interprété comme une méthode `Accents`
    de `Slug` — `go vet` le signale.

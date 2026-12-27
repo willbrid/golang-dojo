@@ -132,14 +132,14 @@ for _, tt := range tests {
 }
 ```
 
-`t.Parallel()` met le sous-test en pause jusqu'à ce que la boucle soit finie, puis exécute
-tous les sous-tests parallèles ensemble (limite : `-parallel`, par défaut `GOMAXPROCS`).
+`t.Parallel()` met le sous-test en pause jusqu'à ce que la fonction du test parent se termine
+(la boucle est alors finie), puis exécute tous les sous-tests parallèles ensemble (limite : `-parallel`, par défaut `GOMAXPROCS`).
 
 **Le piège historique** : avant Go 1.22, la variable de boucle `tt` était **partagée** entre
 tous les tours ; les sous-tests parallèles, lancés après la boucle, voyaient tous le **dernier**
 cas. Il fallait écrire `tt := tt` au début du corps. Depuis Go 1.22, chaque tour a sa propre
-variable (si le `go.mod` déclare `go 1.22` ou plus) : la copie est inutile, et `go vet`
-(`copyloopvar`) la signale. On la rencontre encore dans beaucoup de code.
+variable (si le `go.mod` déclare `go 1.22` ou plus) : la copie est inutile, et `go fix`
+(analyseur `forvar`, leçon 8) la supprime. On la rencontre encore dans beaucoup de code.
 
 Ne paralléliser que des cas **indépendants** : pas d'état global modifié, pas de fichier
 partagé, pas de `t.Setenv` (qui refuse d'ailleurs de fonctionner dans un test parallèle).

@@ -20,15 +20,17 @@
 | Outil | Livré avec Go ? | Ce qu'il trouve | Faux positifs |
 |---|---|---|---|
 | `gofmt` / `goimports` | oui / module `x/tools` | formatage, imports | aucun |
-| `go vet` | oui | erreurs **certaines** : `Printf` mal formé, copie de verrou, code inatteignable, `struct` tags invalides… | quasiment aucun |
-| `go fix` | oui | code **datable** à moderniser, avec correction automatique | aucun (les corrections sont sûres) |
+| `go vet` | oui | constructions **suspectes** : `Printf` mal formé, copie de verrou, code inatteignable, `struct` tags invalides… | rares |
+| `go fix` | oui | code **daté** à moderniser, avec correction automatique | sans objet : le diff est à relire |
 | `staticcheck` | non | bugs probables, API dépréciées, simplifications | très peu |
 | `golangci-lint` | non | **agrégateur** de dizaines de linters (dont `staticcheck`, `errcheck`, `revive`…) | selon la configuration |
 | `govulncheck` | non (module officiel `x/vuln`) | dépendances et appels **vulnérables** connus | très peu : il vérifie que le code vulnérable est **appelé** |
 
 ### `go vet`
 
-`go vet ./...` lance une série d'analyseurs choisis pour ne signaler **que** des problèmes réels.
+`go vet ./...` lance une série d'analyseurs choisis pour signaler surtout des problèmes réels. Sa
+documentation précise que ce sont des heuristiques : un rapport n'est pas toujours un vrai bug, et
+l'absence de rapport ne prouve pas que le programme est correct.
 `go test` en exécute automatiquement un sous-ensemble (dont `printf` et, depuis Go 1.27,
 `stdversion`) : un test ne passe pas si `vet` trouve une faute grave.
 
@@ -43,8 +45,9 @@ Règle de projet : **`go vet` doit être silencieux**. Pas d'exception, pas de �
 
 Historiquement, `go fix` réécrivait du code pour suivre des changements d'API d'avant Go 1. Depuis
 Go 1.26, il a été entièrement refondu autour des **modernisateurs** : des analyseurs qui repèrent
-des constructions anciennes et proposent la forme moderne, avec une correction **sûre** (même
-comportement).
+des constructions anciennes et proposent la forme moderne. La correction est conçue pour garder le
+même comportement, à quelques exceptions près, documentées par l'outil : `omitzero`, par exemple,
+change le JSON produit (`go tool fix help omitzero`). D'où l'habitude de relire le diff.
 
 ```bash
 go fix -diff ./...     # montre les changements sans les appliquer
@@ -264,8 +267,8 @@ outils ne remplacent ni les tests ni la revue ; ils les libèrent de ce qui peut
 2. **Activer tous les linters** de `golangci-lint` et ignorer ensuite la masse d'avertissements.
 3. **`//nolint` sans justification**, ou sur un fichier entier.
 4. **Oublier de réinstaller les outils** après une mise à jour de Go.
-5. **Appliquer `go fix` sans relire le diff** dans un gros projet (les corrections sont sûres,
-   mais un commit de 2 000 lignes mélangé à une fonctionnalité est irrelisible).
+5. **Appliquer `go fix` sans relire le diff** dans un gros projet (une correction peut changer un
+   comportement, et un commit de 2 000 lignes mélangé à une fonctionnalité est irrelisible).
 6. **Ne pas fixer les versions des outils en CI** : une nouvelle version d'un linter casse la CI
    un lundi matin.
 7. **Prendre un outil vert pour une preuve de qualité.**
@@ -281,8 +284,8 @@ outils ne remplacent ni les tests ni la revue ; ils les libèrent de ce qui peut
 
 ## Ce que je dois retenir
 
-- `go vet` : erreurs certaines, lancé en partie par `go test`.
-- `go fix` (Go 1.26+) : modernisateurs à correction sûre ; `-diff` pour voir ; `//go:fix inline` pour migrer une API.
+- `go vet` : constructions suspectes, presque toujours de vraies erreurs ; lancé en partie par `go test`.
+- `go fix` (Go 1.26+) : modernisateurs à correction automatique ; `-diff` pour voir ; `//go:fix inline` pour migrer une API.
 - `staticcheck` : bugs probables et API dépréciées ; `golangci-lint` : agrégateur configurable.
 - `govulncheck` : vulnérabilités **réellement atteintes** par le code.
 - Un analyseur compilé avec une version de Go plus ancienne peut ne plus fonctionner : réinstaller.
