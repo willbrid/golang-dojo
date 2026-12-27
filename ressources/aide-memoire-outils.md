@@ -11,7 +11,7 @@ Toutes ces commandes s'expliquent aussi avec `go help <commande>`.
 | `go build -o bin/app .` | Idem, à l'emplacement choisi. |
 | `go test ./...` | Lance tous les tests du module. |
 | `go test -run TestFoo -v ./...` | Un seul test, en mode verbeux. |
-| `go test -race ./...` | Avec le détecteur de data races. **Indispensable dès le niveau 4.** |
+| `go test -race ./...` | Avec le détecteur de data races. **Indispensable dès le niveau 6.** |
 | `go test -cover ./...` | Avec la couverture. |
 | `go fmt ./...` | Reformate selon le style officiel. Aucune option. |
 | `go vet ./...` | Analyse statique : bugs probables que le compilateur laisse passer. |
@@ -38,7 +38,7 @@ Toutes ces commandes s'expliquent aussi avec `go help <commande>`.
 | `go env` | Toutes les variables d'environnement Go. |
 | `go env GOROOT GOPATH GOMODCACHE` | Installation / espace de travail / cache des modules. |
 | `go version -m ./bin/app` | Version de Go et dépendances d'un binaire compilé. |
-| `go tool pprof` | Analyse de profils (niveau 8). |
+| `go tool pprof` | Analyse de profils (niveau 11). |
 | `go tool trace` | Trace d'exécution. Depuis 1.27, `-http` n'écoute que sur localhost. |
 | `govulncheck ./...` | Vulnérabilités connues (à installer). |
 

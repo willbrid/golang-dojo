@@ -1,7 +1,7 @@
 # Niveau 6 — Concurrence et coordination
 
 **Objectif :** raisonner juste sur des programmes concurrents — pas seulement les faire
-« marcher » sur sa machine. C'est le cœur de Go, et le niveau le plus long du parcours,
+« marcher » sur sa machine. C'est le cœur de Go, et l'un des deux niveaux qui comptent le plus de leçons,
 volontairement : beaucoup d'exercices, presque tous à lancer avec `go test -race`.
 
 **Prérequis :** niveaux 1 à 5. En particulier :
@@ -15,7 +15,7 @@ volontairement : beaucoup d'exercices, presque tous à lancer avec `go test -rac
 > **Ordre des leçons.** D'abord le modèle (goroutines, ordonnanceur), puis la communication
 > (channels, `select`), puis la synchronisation par mémoire partagée (`WaitGroup`, `Mutex`,
 > `atomic`), puis l'annulation (`context`), et seulement ensuite les patrons qui combinent le
-> tout. Les deux dernières leçons traitent de ce qui casse : pathologies, surcharge, paniques.
+> tout. Les trois dernières leçons traitent de ce qui casse : pathologies, surcharge, paniques.
 
 ## Leçons
 

@@ -4,14 +4,15 @@ Version de Go ciblée : **1.27**. Chaque leçon suit le même format :
 *Objectifs · Explication · Exemple · Explication du code · Erreurs fréquentes ·
 Bonnes pratiques · Exercices faciles · Exercice intermédiaire · Défi · Quiz · À retenir.*
 
-Légende : ✅ rédigée · 🔜 planifiée
+Les 114 leçons sont rédigées (✅).
 
 ---
 
 ## Principe d'ordonnancement
 
 Le parcours respecte une règle stricte : **aucune leçon n'utilise un concept qui n'a pas
-encore été vu**. Cela impose plusieurs choix qui s'écartent de l'ordre habituel des livres :
+encore été vu** ; les rares exceptions sont signalées et expliquées sur place. Cela impose
+plusieurs choix :
 
 | Décision | Raison |
 |---|---|
@@ -90,7 +91,7 @@ Objectif : concevoir ses propres types et organiser le code.
 | 4 | [Dates, heures et durées](niveau-04-bibliotheque-standard/lecon-04-temps/) | `time.Time`, `Duration`, fuseaux, formatage par référence, monotonic clock, pièges | ✅ |
 | 5 | [Readers et Writers](niveau-04-bibliotheque-standard/lecon-05-readers-writers/) | `io.Reader`/`Writer`, `bufio`, `io.Copy`, `TeeReader`, `MultiWriter`, composition | ✅ |
 | 6 | [JSON](niveau-04-bibliotheque-standard/lecon-06-json/) | `encoding/json`, **`encoding/json/v2` et `jsontext` (1.27)**, balises, types personnalisés | ✅ |
-| 7 | [Fichiers et systèmes de fichiers](niveau-04-bibliotheque-standard/lecon-07-fichiers/) | `os`, `path/filepath`, `io/fs`, `os.Root` , fichiers temporaires, `//go:embed` | ✅ |
+| 7 | [Fichiers et systèmes de fichiers](niveau-04-bibliotheque-standard/lecon-07-fichiers/) | `os`, `path/filepath`, `io/fs`, `os.Root`, fichiers temporaires, `//go:embed` | ✅ |
 | 8 | [Gabarits](niveau-04-bibliotheque-standard/lecon-08-gabarits/) | `text/template`, `html/template` et l'échappement contextuel, injection | ✅ |
 
 ➡️ **[Projet 2 — Gestionnaire de tâches CLI](projets/projet-02-gestionnaire-taches/)**
@@ -108,7 +109,7 @@ Objectif : concevoir ses propres types et organiser le code.
 | 5 | [Exemples exécutables](niveau-05-tests-qualite/lecon-05-exemples/) | `func Example…`, documentation testée, `go doc -ex` (1.27) | ✅ |
 | 6 | [Benchmarks](niveau-05-tests-qualite/lecon-06-benchmarks/) | `testing.B`, `b.Loop` (1.24+), mesures fiables, `benchstat` | ✅ |
 | 7 | [Fuzzing](niveau-05-tests-qualite/lecon-07-fuzzing/) | `func Fuzz…`, corpus, bugs trouvés par la machine | ✅ |
-| 8 | [Outillage qualité](niveau-05-tests-qualite/lecon-08-outillage/) | `go vet`, `staticcheck`, `golangci-lint`, `govulncheck`, `go fix` (1.27) | ✅ |
+| 8 | [Outillage qualité](niveau-05-tests-qualite/lecon-08-outillage/) | `go vet`, `staticcheck`, `golangci-lint`, `govulncheck`, `go fix` (refondu en 1.26, enrichi en 1.27) | ✅ |
 
 ---
 
@@ -242,6 +243,8 @@ Règle du niveau : **mesurer avant d'optimiser**, toujours.
 ---
 
 ## Niveau 13 — Expert
+
+Les leçons s'y appellent des **modules**.
 
 | # | Module | Contenu | État |
 |---|---|---|---|

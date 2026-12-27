@@ -8,7 +8,7 @@ interchangeables par des interfaces, et organiser le tout en packages et en modu
 > **Ordre des leçons.** Les pointeurs viennent en premier parce que les récepteurs de méthode
 > en dépendent. Les interfaces viennent après les méthodes parce qu'elles reposent sur la
 > notion d'**ensemble de méthodes**. Les erreurs avancées viennent après les interfaces parce
-> qu'`error` **est** une interface — c'est le défaut d'ordre le plus fréquent des cours de Go.
+> qu'`error` **est** une interface.
 
 ## Leçons
 
@@ -27,5 +27,4 @@ interchangeables par des interfaces, et organiser le tout en packages et en modu
 
 ## Évaluation de fin de niveau
 
-Évaluation cumulative des niveaux 1 et 2, puis le
-**[projet 1 — `wordstat`](../projets/projet-01-cli-simple/)**.
+Le **[projet 1 — `wordstat`](../projets/projet-01-cli-simple/)**, qui mobilise les niveaux 1 et 2.

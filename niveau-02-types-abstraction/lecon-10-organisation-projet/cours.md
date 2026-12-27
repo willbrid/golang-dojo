@@ -1065,8 +1065,7 @@ erreur : usage : total <minutes>…
 ## 🎓 Fin du niveau 2
 
 Prochaines étapes :
-1. **Évaluation cumulative** des niveaux 1 et 2 (à demander au professeur).
-2. **[Projet 1 — `wordstat`](../../projets/projet-01-cli-simple/)**.
-3. Puis le [niveau 3 — Go moderne et génériques](../../niveau-03-go-moderne-generiques/).
+1. **[Projet 1 — `wordstat`](../../projets/projet-01-cli-simple/)**, qui mobilise les niveaux 1 et 2.
+2. Puis le [niveau 3 — Go moderne et génériques](../../niveau-03-go-moderne-generiques/).
 
 ➡️ [Exercices](exercices.md)
