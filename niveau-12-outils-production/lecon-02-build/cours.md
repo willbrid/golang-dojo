@@ -33,6 +33,49 @@ L'exemple le mesure : le même serveur HTTP, construit par défaut, dépend de `
 `CGO_ENABLED=0`, il ne dépend de rien. Pour un service, `CGO_ENABLED=0` est le choix par défaut. Un code qui a
 réellement besoin de C (une bibliothèque C appelée par cgo) est une exception qu'on assume explicitement.
 
+Un programme qui ouvre un exécutable (le sien, ou un autre) avec `debug/elf`, et dit s'il est lié dynamiquement. Il importe `net` : c'est ce paquet qui fait intervenir la libc quand cgo est actif.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"debug/elf"
+	"fmt"
+	"log"
+	"net"
+	"os"
+)
+
+func main() {
+	for _, path := range os.Args[1:] {
+		f, err := elf.Open(path) // le format des exécutables Linux
+		if err != nil {
+			log.Fatal(err)
+		}
+		libs, _ := f.ImportedLibraries()      // les bibliothèques partagées demandées
+		interp := f.Section(".interp") != nil // le chargeur dynamique (ld-linux…)
+		runtime := f.Section(".gopclntab") != nil
+		fmt.Printf("%-9s bibliothèques %v, chargeur dynamique %v, tables du runtime Go %v\n", path, libs, interp, runtime)
+		f.Close()
+	}
+	ip, err := net.ResolveIPAddr("ip4", "127.0.0.1") // le même code marche dans les deux cas
+	fmt.Println(ip, err)
+}
+```
+
+Sortie :
+
+```
+$ CGO_ENABLED=1 go build -o avec-cgo .
+$ CGO_ENABLED=0 go build -o sans-cgo .
+$ ./sans-cgo avec-cgo sans-cgo
+avec-cgo  bibliothèques [libc.so.6], chargeur dynamique true, tables du runtime Go true
+sans-cgo  bibliothèques [], chargeur dynamique false, tables du runtime Go true
+127.0.0.1 <nil>
+```
+
 ### La cross-compilation
 
 Deux variables d'environnement choisissent la cible :
@@ -51,6 +94,54 @@ Pour amd64, `GOAMD64=v1` (défaut), `v2`, `v3` ou `v4` autorise le compilateur �
 récentes. `v3` exige notamment les instructions AVX2, présentes sur la plupart des processeurs x86 récents. Le binaire est un peu plus rapide, mais il
 refuse de démarrer sur un processeur plus ancien. On ne change ce réglage que si un benchmark le justifie
 (niveau 11), et en connaissant les machines cibles.
+
+Le même code, exécuté pour deux architectures (un noyau amd64 sait exécuter du 386), puis construit pour deux plateformes qu'on ne peut pas exécuter ici. Le champ `CGO_ENABLED` inscrit dans le binaire confirme que cgo est désactivé dès qu'on change de cible.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"debug/buildinfo"
+	"fmt"
+	"log"
+	"math/bits"
+	"os"
+	"runtime"
+)
+
+func main() {
+	if len(os.Args) == 1 {
+		fmt.Printf("%s/%s : un int fait %d bits\n", runtime.GOOS, runtime.GOARCH, bits.UintSize)
+		return
+	}
+	info, err := buildinfo.ReadFile(os.Args[1]) // lit un binaire Go de n'importe quelle plateforme
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "GOOS", "GOARCH", "CGO_ENABLED":
+			fmt.Printf("%s=%s ", s.Key, s.Value)
+		}
+	}
+	fmt.Println()
+}
+```
+
+Sortie :
+
+```
+$ go run .
+linux/amd64 : un int fait 64 bits
+$ GOARCH=386 go run .
+linux/386 : un int fait 32 bits
+$ GOOS=windows GOARCH=arm64 go build -o app.exe . && go run . app.exe
+CGO_ENABLED=0 GOARCH=arm64 GOOS=windows 
+$ GOOS=darwin GOARCH=arm64 go build -o app-mac . && go run . app-mac
+CGO_ENABLED=0 GOARCH=arm64 GOOS=darwin
+```
 
 ### Les contraintes de build
 
@@ -85,6 +176,76 @@ Le piège : un fichier exclu n'est **ni compilé, ni vérifié** par `go vet` da
 erreur dans `debug_on.go` ne se voit qu'avec `-tags debug`. La CI doit donc construire **chaque**
 combinaison d'étiquettes utilisée.
 
+Le paquet `go/build/constraint` évalue ces expressions avec les règles de l'outil `go`. Il permet de vérifier ce que l'on croit avoir écrit. Le second fichier est lui-même soumis à une contrainte : sans `-tags trace`, la variable `traceur` garde sa valeur par défaut.
+
+#### Programme complet
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"fmt"
+	"go/build/constraint"
+	"log"
+	"slices"
+)
+
+var traceur = "aucun" // remplacé par trace.go, s'il est compilé
+
+func main() {
+	targets := map[string][]string{ // les étiquettes vraies pour chaque cible (abrégé)
+		"linux/amd64":    {"linux", "unix", "amd64", "go1.27"},
+		"linux/arm":      {"linux", "unix", "arm", "go1.27"},
+		"darwin/arm64":   {"darwin", "unix", "arm64", "go1.27"},
+		"windows/amd64":  {"windows", "amd64", "go1.27"},
+		"linux + -tags…": {"linux", "unix", "amd64", "go1.27", "integration"},
+	}
+	names := []string{"linux/amd64", "linux/arm", "darwin/arm64", "windows/amd64", "linux + -tags…"}
+	for _, line := range []string{
+		"//go:build linux && !arm",
+		"//go:build unix",
+		"//go:build (windows || darwin) && go1.27",
+		"//go:build integration",
+	} {
+		expr, err := constraint.Parse(line)
+		if err != nil {
+			log.Fatal(err)
+		}
+		var ok []string
+		for _, n := range names {
+			if expr.Eval(func(tag string) bool { return slices.Contains(targets[n], tag) }) {
+				ok = append(ok, n)
+			}
+		}
+		fmt.Printf("%-42s %q\n", line, ok)
+	}
+	fmt.Println("traceur :", traceur)
+}
+```
+
+```go
+// Fichier : trace.go
+//go:build trace
+
+package main
+
+func init() { traceur = "détaillé" }
+```
+
+Sortie :
+
+```
+$ go run .
+//go:build linux && !arm                   ["linux/amd64" "linux + -tags…"]
+//go:build unix                            ["linux/amd64" "linux/arm" "darwin/arm64" "linux + -tags…"]
+//go:build (windows || darwin) && go1.27   ["darwin/arm64" "windows/amd64"]
+//go:build integration                     ["linux + -tags…"]
+traceur : aucun
+$ go run -tags trace . | tail -1
+traceur : détaillé
+```
+
 ### `-ldflags -X` : injecter une valeur
 
 ```
@@ -107,9 +268,56 @@ Depuis Go 1.24, la version et le commit sont déjà inscrits par l'outil `go` (l
 pour ce que Git ne sait pas : un numéro de build de la CI, un canal de publication, ou la version quand le
 build se fait **sans** dépôt Git (un `docker build` qui ne copie pas `.git`, leçon 3).
 
+Deux variables dans `main`, une dans un autre paquet, et une valeur qui contient des espaces (guillemets **dans** la chaîne `-ldflags`). Ce que `-X` ignore en silence est l'objet de l'exercice E2.
+
+#### Programme complet
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"fmt"
+
+	"exemple/internal/meta"
+)
+
+var (
+	canal = "local" // initialisée par une constante : -X la remplace
+	note  string    // non initialisée : -X la remplace aussi
+)
+
+func main() {
+	fmt.Printf("canal=%q note=%q build=%q\n", canal, note, meta.Build)
+	if meta.Build == "" {
+		fmt.Println("attention : numéro de build non injecté") // l'affichage qui révèle un -X mal écrit
+	}
+}
+```
+
+```go
+// Fichier : internal/meta/meta.go
+package meta
+
+// Build est injectée par la CI : -X exemple/internal/meta.Build=… (chemin COMPLET du paquet).
+var Build string
+```
+
+Sortie :
+
+```
+$ go run .
+canal="local" note="" build=""
+attention : numéro de build non injecté
+$ go run -ldflags "-X main.canal=beta -X 'main.note=build de nuit' -X exemple/internal/meta.Build=482" .
+canal="beta" note="build de nuit" build="482"
+```
+
 ### `-s -w` : la taille
 
-`-ldflags "-s -w"` retire la table des symboles (`-s`) et les informations de débogage DWARF (`-w`). Dans
+`-ldflags "-s -w"` retire la table des symboles (`-s`) et les informations de débogage DWARF (`-w`). Depuis Go
+1.22, `-s` entraîne `-w` sur toutes les plateformes (`-s -w=0` garde DWARF) : écrire les deux n'est plus
+nécessaire, mais reste courant. Dans
 l'exemple, le binaire passe de 8,6 Mo à 5,8 Mo (−32 %). Ce qu'on **garde** : les traces de pile d'une
 panique, avec noms de fonctions, fichiers et numéros de ligne. Le *runtime* a sa propre table pour cela,
 indépendante de celles qu'on retire. Ce qu'on **perd** : l'essentiel du débogage. `dlv` (leçon 4 du niveau 13) pose encore un point d'arrêt sur
@@ -119,6 +327,63 @@ l'analyse par les outils qui lisent DWARF.
 On peut garder le binaire complet dans les artefacts de la CI et déployer la version réduite. Pour un
 service, 3 Mo de moins pèsent peu face à une image de conteneur, mais le gain est réel pour un outil
 qu'on télécharge.
+
+Les sections de trois exécutables, puis une panique dans le plus réduit : `-s` seul retire aussi DWARF, et la trace garde la fonction et la ligne.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"debug/elf"
+	"fmt"
+	"log"
+	"os"
+	"strings"
+)
+
+func calcul(d int) int { return 10 / d }
+
+func main() {
+	if os.Args[1] == "panique" {
+		fmt.Println(calcul(0))
+	}
+	var ref int64
+	for _, path := range os.Args[1:] {
+		f, err := elf.Open(path)
+		if err != nil {
+			log.Fatal(err)
+		}
+		dwarf := false
+		for _, s := range f.Sections {
+			dwarf = dwarf || strings.HasPrefix(s.Name, ".debug_") || strings.HasPrefix(s.Name, ".zdebug_")
+		}
+		st, _ := os.Stat(path)
+		if ref == 0 {
+			ref = st.Size()
+		}
+		fmt.Printf("%-7s symboles %-5v DWARF %-5v table du runtime %v  taille %3d %%\n", path,
+			f.Section(".symtab") != nil, dwarf, f.Section(".gopclntab") != nil, 100*st.Size()/ref)
+		f.Close()
+	}
+}
+```
+
+Sortie :
+
+```
+$ go build -o normal . && go build -ldflags=-w -o w . && go build -ldflags=-s -o s .
+$ ./s normal w s
+normal  symboles true  DWARF true  table du runtime true  taille 100 %
+w       symboles true  DWARF false table du runtime true  taille  70 %
+s       symboles false DWARF false table du runtime true  taille  64 %
+$ ./s panique 2>&1 | grep -A1 'main\.'
+main.calcul(...)
+	…/main.go:11
+main.main()
+	…/main.go:15 +0x4b9
+```
 
 ### Builds reproductibles
 
@@ -140,14 +405,132 @@ L'empreinte d'un binaire dépend aussi :
   différents non ;
 - d'un éventuel **cgo** : la chaîne C doit alors être identique aussi.
 
+Un piège, dès qu'on construit **plusieurs** cibles dans un dépôt Git : les binaires s'écrivent dans `dist/`. Si
+ce répertoire n'est pas dans le `.gitignore`, le premier binaire est un fichier non suivi au moment où le
+deuxième se construit. Avec le `build.sh` de l'exemple, sur un commit étiqueté et propre, on obtient `v1.2.0`
+pour la première cible, et `v1.2.0+dirty` pour les deux suivantes (mesuré). Le `.gitignore` contient donc
+`/dist/`.
+
 On publie les binaires avec un fichier de sommes de contrôle (`SHA256SUMS`). Quiconque reconstruit à partir
 de la même étiquette, avec la même version de Go, peut comparer. La leçon 8 ajoutera la **signature**.
+
+Les mêmes sources, construites dans deux répertoires, avec et sans `-trimpath`. Le programme compare les empreintes, et affiche le chemin de source inscrit dans le binaire qui l'exécute.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"runtime"
+)
+
+func sum(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		log.Fatal(err)
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+func main() {
+	a := os.Args[1:]
+	fmt.Println("sans -trimpath, mêmes octets :", sum(a[0]) == sum(a[1]))
+	fmt.Println("avec -trimpath, mêmes octets :", sum(a[2]) == sum(a[3]))
+	_, file, _, _ := runtime.Caller(0) // le chemin que montrerait une trace de pile
+	fmt.Println("chemin inscrit par -trimpath :", file)
+}
+```
+
+Sortie :
+
+```
+$ mkdir ailleurs && cp go.mod main.go ailleurs/
+$ go build -o a1 . && (cd ailleurs && go build -o ../a2 .)
+$ go build -trimpath -o b1 . && (cd ailleurs && go build -trimpath -o ../b2 .)
+$ ./b1 a1 a2 b1 b2
+sans -trimpath, mêmes octets : false
+avec -trimpath, mêmes octets : true
+chemin inscrit par -trimpath : exemple/main.go
+```
 
 ### PGO
 
 Si un fichier `default.pgo` se trouve dans le répertoire du paquet `main`, `go build` l'utilise
 automatiquement (N11 L4). C'est un fichier de plus à valider dans le dépôt, et une entrée de plus pour la
 reproductibilité.
+
+Le programme écrit son propre profil dans `default.pgo`, puis lit le réglage `-pgo` inscrit dans le binaire suivant : aucun argument n'a été donné à `go build`.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"runtime/debug"
+	"runtime/pprof"
+	"time"
+)
+
+var sink int
+
+func work() {
+	for end := time.Now().Add(300 * time.Millisecond); time.Now().Before(end); {
+		for i := range 10_000 {
+			sink += i * i
+		}
+	}
+}
+
+func main() {
+	if len(os.Args) > 1 {
+		f, err := os.Create("default.pgo") // dans le répertoire du paquet main
+		if err != nil {
+			log.Fatal(err)
+		}
+		pprof.StartCPUProfile(f)
+		work()
+		pprof.StopCPUProfile()
+		f.Close()
+		fmt.Println("default.pgo écrit")
+		return
+	}
+	bi, _ := debug.ReadBuildInfo()
+	pgo := "aucun"
+	for _, s := range bi.Settings {
+		if s.Key == "-pgo" {
+			pgo = filepath.Base(s.Value)
+		}
+	}
+	fmt.Println("profil utilisé au build :", pgo)
+}
+```
+
+Sortie :
+
+```
+$ go run . profil
+default.pgo écrit
+$ go build -o app . && ./app
+profil utilisé au build : default.pgo
+$ go build -pgo=off -o app . && ./app
+profil utilisé au build : aucun
+```
 
 ## Exemple
 
@@ -300,6 +683,34 @@ Les mesures sur le binaire Linux/amd64 :
 7. **Placer `//go:build` après la clause `package`** : le compilateur refuse (`misplaced compiler
    directive`). Elle doit être en tête du fichier, seulement précédée de commentaires et de lignes vides.
 
+Les erreurs 3, 4 et 7 : deux `-ldflags`, l'heure du build, et une contrainte mal placée.
+
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+var version, date = "dev", "inconnue"
+
+func main() { fmt.Println("version :", version, " date :", date) }
+```
+
+Sortie :
+
+```
+$ go run -ldflags '-X main.version=v1.2.0' -ldflags '-s -w' .
+version : dev  date : inconnue
+$ go run -ldflags '-s -w -X main.version=v1.2.0' .
+version : v1.2.0  date : inconnue
+$ go build -ldflags "-X main.date=$(date +%s%N)" -o a . && go build -ldflags "-X main.date=$(date +%s%N)" -o b . && cmp -s a b && echo identiques || echo différents
+différents
+$ mkdir mal && printf 'package mal\n\n//go:build linux\n\nvar X = 1\n' > mal/mal.go && go build ./mal
+# exemple/mal
+mal/mal.go:3:3: misplaced compiler directive
+```
+
 ## Bonnes pratiques Go
 
 - Pour un service : `CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o … ./cmd/…`.
@@ -309,6 +720,69 @@ Les mesures sur le binaire Linux/amd64 :
 - Une étiquette de build = une combinaison testée en CI.
 - `SHA256SUMS` publié avec les binaires ; version de Go fixée (`toolchain`).
 - Garder les binaires non réduits dans les artefacts si l'on veut pouvoir les déboguer.
+
+La commande de construction recommandée, et un programme qui **refuse** de passer pour une publication si sa version n'a pas été injectée. `-check` s'appelle à la fin du script de build.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"runtime/debug"
+	"strings"
+)
+
+var version = "dev"
+
+// check vérifie que ce binaire a été construit comme une publication.
+func check() error {
+	var errs []error
+	if !strings.HasPrefix(version, "v") {
+		errs = append(errs, fmt.Errorf("version %q : -X n'a pas pris", version))
+	}
+	want := map[string]string{"-trimpath": "true", "CGO_ENABLED": "0"}
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		for _, s := range bi.Settings {
+			if want[s.Key] == s.Value {
+				delete(want, s.Key)
+			}
+		}
+	}
+	for k, v := range want {
+		errs = append(errs, fmt.Errorf("réglage attendu : %s=%s", k, v))
+	}
+	return errors.Join(errs...)
+}
+
+func main() {
+	verify := flag.Bool("check", false, "vérifie la construction et quitte")
+	flag.Parse()
+	if *verify {
+		if err := check(); err != nil {
+			fmt.Println("refusé :", err)
+			os.Exit(1)
+		}
+		fmt.Println("publication correcte :", version)
+	}
+}
+```
+
+Sortie :
+
+```
+$ CGO_ENABLED=0 go build -trimpath -ldflags '-s -w -X main.version=v1.2.0' -o svc . && ./svc -check
+publication correcte : v1.2.0
+$ CGO_ENABLED=0 go build -trimpath -ldflags '-s -w -X main.verison=v1.2.0' -o svc . && ./svc -check
+refusé : version "dev" : -X n'a pas pris
+$ echo "et sans -trimpath :"; CGO_ENABLED=0 go build -ldflags '-X main.version=v1.2.0' -o svc . && ./svc -check
+et sans -trimpath :
+refusé : réglage attendu : -trimpath=true
+```
 
 ## Ce que je dois retenir
 

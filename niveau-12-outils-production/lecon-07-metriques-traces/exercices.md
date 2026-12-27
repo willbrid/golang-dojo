@@ -44,7 +44,7 @@ Pour le service de prêts du niveau 10 (ou ton projet 4/7) :
 1. Remplacer le registre écrit à la main de N10 L10 par Prometheus : RED par middleware, plus deux
    métriques métier (prêts créés, prêts refusés par motif, avec un **petit** ensemble de motifs).
 2. Ajouter `otelhttp` en entrée et sur tout client HTTP sortant, et un span autour de chaque méthode du dépôt
-   (N8 L7), avec l'attribut `db.operation` (`INSERT`, `SELECT`…). Jamais la requête SQL complète avec ses
+   (N8 L7), avec l'attribut `db.operation.name` (`INSERT`, `SELECT`…). Jamais la requête SQL complète avec ses
    valeurs.
 3. Brancher `TraceHandler` sur le logger de la leçon 6. Vérifier qu'une ligne d'erreur du dépôt porte le même
    `trace_id` que la ligne de requête du middleware.

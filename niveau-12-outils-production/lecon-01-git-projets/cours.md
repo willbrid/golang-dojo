@@ -41,7 +41,7 @@ répertoire sous le module.
 
 **Ce qu'on ignore** (`.gitignore`) :
 
-- les **binaires** (`/bin/`) ;
+- les **binaires** et les artefacts de publication (`/bin/`, `/dist/`) ;
 - les binaires de test (`*.test`) ;
 - les profils et la couverture (`*.out`, leçon 4 du niveau 11) ;
 - les fichiers de secrets locaux (`.env`).
@@ -50,6 +50,59 @@ Un binaire non ignoré a aussi un effet sur la version : voir plus bas.
 
 Le répertoire `vendor/` (une copie des dépendances, `go mod vendor`) n'est utile que si l'on doit construire
 sans accès au réseau ni au proxy. Par défaut, on ne le valide pas.
+
+Le dépôt ci-dessous a un exécutable, un paquet interne, et deux répertoires que `./...` ne voit pas : `testdata/`, et tout ce qui commence par `_` ou `.`. Leur contenu ne compile pas, et le build réussit quand même.
+
+#### Programme complet
+
+```go
+// Fichier : cmd/app/main.go
+package main
+
+import (
+	"fmt"
+
+	"exemple/internal/price"
+)
+
+func main() { fmt.Println("TTC :", price.TTC(1000), "centimes") }
+```
+
+```go
+// Fichier : internal/price/price.go
+// Package price n'est importable que depuis ce module (N10 L7).
+package price
+
+// TTC ajoute 20 % de TVA à un prix en centimes.
+func TTC(cents int64) int64 { return cents * 120 / 100 }
+```
+
+```go
+// Fichier : internal/price/testdata/invalide.go
+package testdata
+
+var prix int = "pas un entier" // ne compile pas : l'outil go ignore testdata/
+```
+
+```go
+// Fichier : _brouillon/essai.go
+package brouillon
+
+var x int = "non plus" // un répertoire préfixé par _ (ou .) est ignoré aussi
+```
+
+Sortie :
+
+```
+$ go list ./...
+exemple/cmd/app
+exemple/internal/price
+$ go build -o bin/ ./cmd/...
+$ ls bin
+app
+$ bin/app
+TTC : 1200 centimes
+```
 
 ### Les branches
 
@@ -63,6 +116,46 @@ La pratique la plus répandue pour un service est le développement **sur le tro
 Les branches longues accumulent des conflits et retardent les problèmes d'intégration. Une fonctionnalité
 inachevée se fusionne désactivée, derrière un drapeau de configuration (leçon 5), plutôt que de vivre trois
 semaines sur une branche.
+
+Une fonctionnalité inachevée, fusionnée dans `main` et désactivée : l'ancien chemin reste le défaut, le nouveau est compilé, testé, et activé là où on le décide.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"os"
+)
+
+func remise(cents int64) int64 { return cents * 90 / 100 } // le comportement en production
+
+// nouvelleRemise est en cours d'écriture : elle vit déjà dans main, donc la CI la compile et la teste.
+func nouvelleRemise(cents int64) int64 {
+	if cents >= 10_000 {
+		return cents * 80 / 100
+	}
+	return remise(cents)
+}
+
+func main() {
+	calcul := remise
+	if os.Getenv("NOUVELLE_REMISE") == "1" { // le drapeau : une ligne, retirée une fois la bascule faite
+		calcul = nouvelleRemise
+	}
+	fmt.Println("panier de 50 € :", calcul(5_000), " panier de 200 € :", calcul(20_000))
+}
+```
+
+Sortie :
+
+```
+$ go run .
+panier de 50 € : 4500  panier de 200 € : 18000
+$ NOUVELLE_REMISE=1 go run .
+panier de 50 € : 4500  panier de 200 € : 16000
+```
 
 ### Les messages de commit
 
@@ -94,6 +187,60 @@ ou l'autre fera l'affaire. L'important est qu'**une équipe en choisisse une et 
 Un commit = **un** changement cohérent, qui compile et passe les tests. C'est ce qui rend `git bisect`
 utilisable (plus bas).
 
+Un contrôle de **forme**, comme celui qu'on place dans un crochet Git (`commit-msg`) ou en CI. Il accepte les deux conventions de la section. L'analyse du type et de la portée est l'objet du défi.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strings"
+	"unicode/utf8"
+)
+
+// check renvoie les défauts de forme d'un message de commit.
+func check(msg string) []string {
+	var bad []string
+	title, rest, hasBody := strings.Cut(strings.TrimRight(msg, "\n"), "\n")
+	if n := utf8.RuneCountInString(title); n > 72 { // des caractères, pas des octets
+		bad = append(bad, fmt.Sprintf("titre de %d caractères", n))
+	}
+	if where, what, ok := strings.Cut(title, ": "); !ok || where == "" || what == "" {
+		bad = append(bad, "titre sans « type: » ni « paquet: »")
+	}
+	if strings.HasSuffix(title, ".") {
+		bad = append(bad, "point final dans le titre")
+	}
+	if hasBody && !strings.HasPrefix(rest, "\n") {
+		bad = append(bad, "ligne vide manquante entre titre et corps")
+	}
+	return bad
+}
+
+func main() {
+	for _, m := range []string{
+		"fix(prix): arrondir au centime le plus proche\n\nLa troncature perdait un centime par ligne.\n\nRefs: #142",
+		"net/http: fix race in Transport",
+		"wip",
+		"feat: exporter les prêts.\nsans ligne vide",
+	} {
+		title, _, _ := strings.Cut(m, "\n")
+		fmt.Printf("%-48q %q\n", title, check(m))
+	}
+}
+```
+
+Sortie :
+
+```
+"fix(prix): arrondir au centime le plus proche"  []
+"net/http: fix race in Transport"                []
+"wip"                                            ["titre sans « type: » ni « paquet: »"]
+"feat: exporter les prêts."                      ["point final dans le titre" "ligne vide manquante entre titre et corps"]
+```
+
 ### Les étiquettes de version
 
 Une version d'un module Go **est** une étiquette Git de la forme `vMAJEUR.MINEUR.CORRECTIF` (N2 L9) :
@@ -118,6 +265,69 @@ Si l'on déplace l'étiquette, ceux qui ont déjà la version gardent l'ancien c
 directement obtiennent une erreur `checksum mismatch` (sommes de contrôle différentes). On ne corrige pas une
 version, on en publie une **nouvelle** (`v1.4.1`) et on retire la mauvaise avec `retract` dans `go.mod`
 (N2 L9).
+
+Les règles du tableau, appliquées avant de poser une étiquette : la forme, le préfixe du sous-répertoire, et l'accord entre la version majeure et le chemin du module.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+)
+
+var tagRE = regexp.MustCompile(`^(?:(.+)/)?v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?$`)
+
+// check dit si tag peut publier le module situé dans dir (« » : la racine du dépôt).
+func check(tag, module, dir string) string {
+	m := tagRE.FindStringSubmatch(tag)
+	if m == nil {
+		return "refusée : forme attendue vX.Y.Z ou vX.Y.Z-rc.N"
+	}
+	if m[1] != dir {
+		return fmt.Sprintf("refusée : préfixe %q, module dans %q", m[1], dir)
+	}
+	major := m[2]
+	if suffix := "/v" + major; major != "0" && major != "1" && !strings.HasSuffix(module, suffix) {
+		return "refusée : le module doit s'appeler …" + suffix
+	}
+	if m[5] != "" {
+		return "acceptée (préversion : @latest l'ignore s'il existe une version publiée)"
+	}
+	return "acceptée"
+}
+
+func main() {
+	for _, c := range [][3]string{
+		{"v1.4.0", "example.com/app", ""},
+		{"v1.5.0-rc.1", "example.com/app", ""},
+		{"v1.4", "example.com/app", ""}, // incomplète : pas une version pour go
+		{"1.4.0", "example.com/app", ""},
+		{"v2.0.0", "example.com/app", ""},
+		{"v2.0.0", "example.com/app/v2", ""},
+		{"outils/v0.3.0", "example.com/app/outils", "outils"},
+		{"v0.3.0", "example.com/app/outils", "outils"},
+	} {
+		fmt.Printf("%-14s %-24s %s\n", c[0], c[1], check(c[0], c[1], c[2]))
+	}
+}
+```
+
+Sortie :
+
+```
+v1.4.0         example.com/app          acceptée
+v1.5.0-rc.1    example.com/app          acceptée (préversion : @latest l'ignore s'il existe une version publiée)
+v1.4           example.com/app          refusée : forme attendue vX.Y.Z ou vX.Y.Z-rc.N
+1.4.0          example.com/app          refusée : forme attendue vX.Y.Z ou vX.Y.Z-rc.N
+v2.0.0         example.com/app          refusée : le module doit s'appeler …/v2
+v2.0.0         example.com/app/v2       acceptée
+outils/v0.3.0  example.com/app/outils   acceptée
+v0.3.0         example.com/app/outils   refusée : préfixe "", module dans "outils"
+```
 
 ### La version dans le binaire
 
@@ -149,6 +359,69 @@ Deux pièges :
 
 La leçon 2 complète cette version par des valeurs injectées au build (`-ldflags`).
 
+Lire une version inscrite : reconnaître une publication, une pseudo-version (et en extraire la date et le commit), un arbre modifié, une version absente.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"regexp"
+	"runtime/debug"
+	"strings"
+	"time"
+)
+
+// La date (14 chiffres) et l'empreinte (12 caractères) terminent toute pseudo-version.
+var pseudo = regexp.MustCompile(`^(v.+?)[-.](\d{14})-([0-9a-f]{12})$`)
+
+func describe(v string) string {
+	if v == "(devel)" || v == "" {
+		return "version inconnue (go run, ou pas de git)"
+	}
+	clean, dirty := strings.CutSuffix(v, "+dirty")
+	s := "version publiée " + clean
+	if m := pseudo.FindStringSubmatch(clean); m != nil {
+		t, _ := time.Parse("20060102150405", m[2]) // en UTC : la date du commit
+		s = fmt.Sprintf("commit %s du %s, sans étiquette", m[3], t.Format(time.DateTime))
+	}
+	if dirty {
+		s += " — ARBRE MODIFIÉ"
+	}
+	return s
+}
+
+func main() {
+	for _, v := range []string{
+		"v1.0.0",
+		"v1.0.0+dirty",
+		"v1.0.1-0.20260302100000-29a6f57cb826",
+		"v0.0.0-20260301100000-296a52ba0b8b+dirty",
+		"v1.1.0-rc.1",
+		"(devel)",
+	} {
+		fmt.Printf("%-42s %s\n", v, describe(v))
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok { // ce programme-ci, construit hors d'un dépôt Git
+		fmt.Println("moi-même :", bi.Main.Path, bi.Main.Version, bi.GoVersion != "")
+	}
+}
+```
+
+Sortie :
+
+```
+v1.0.0                                     version publiée v1.0.0
+v1.0.0+dirty                               version publiée v1.0.0 — ARBRE MODIFIÉ
+v1.0.1-0.20260302100000-29a6f57cb826       commit 29a6f57cb826 du 2026-03-02 10:00:00, sans étiquette
+v0.0.0-20260301100000-296a52ba0b8b+dirty   commit 296a52ba0b8b du 2026-03-01 10:00:00, sans étiquette — ARBRE MODIFIÉ
+v1.1.0-rc.1                                version publiée v1.1.0-rc.1
+(devel)                                    version inconnue (go run, ou pas de git)
+moi-même : exemple (devel) true
+```
+
 ### Trouver une régression : `git bisect`
 
 Un test qui passait à la version `v1.1.0` échoue sur `main`, cent commits plus loin. `git bisect` fait une
@@ -165,6 +438,51 @@ Pour cent commits, il faut sept essais. Le résultat est **le** commit qui a int
 son message : d'où l'intérêt de commits petits, qui compilent tous. Un commit qui ne compile pas renvoie un
 code d'erreur et fausse la recherche. On peut le faire sauter avec le code 125 (`git bisect skip`) dans un
 script.
+
+La dichotomie de `git bisect run`, simulée sur cent commits. `sort.Search` fait la même recherche (N4) : trouver le premier indice pour lequel une condition devient vraie, en supposant qu'elle le reste ensuite.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"math/bits"
+	"sort"
+)
+
+func main() {
+	const n = 100 // commits entre la version saine et main
+	for _, culprit := range []int{0, 36, 99} {
+		runs := 0
+		found := sort.Search(n, func(i int) bool { // « go test » échoue-t-il au commit i ?
+			runs++
+			return i >= culprit
+		})
+		fmt.Printf("coupable %2d : trouvé %2d en %d essais\n", culprit, found, runs)
+	}
+	fmt.Println("au plus :", bits.Len(uint(n)), "essais, au lieu de", n)
+
+	// L'hypothèse : une fois cassé, toujours cassé. Un commit qui ne compile pas la viole. La vraie
+	// régression est ici au commit 70 ; tout dépend de savoir si le commit isolé fait partie des essais.
+	for _, broken := range []int{40, 50} {
+		found := sort.Search(n, func(i int) bool { return i == broken || i >= 70 })
+		fmt.Printf("le commit %d ne compile pas : coupable désigné %d\n", broken, found)
+	}
+}
+```
+
+Sortie :
+
+```
+coupable  0 : trouvé  0 en 7 essais
+coupable 36 : trouvé 36 en 7 essais
+coupable 99 : trouvé 99 en 7 essais
+au plus : 7 essais, au lieu de 100
+le commit 40 ne compile pas : coupable désigné 70
+le commit 50 ne compile pas : coupable désigné 50
+```
 
 ## Exemple
 
@@ -318,6 +636,62 @@ ca51e7822cc1e51fc1705f6179552262c299b824 is the first bad commit
 6. **Déployer un binaire `+dirty`**, ou `(devel)` : impossible de savoir quel code tourne.
 7. **Des branches de plusieurs semaines**, et la fusion douloureuse qui suit.
 
+Une vérification automatique des erreurs 1 à 3 et 6, sur la liste des fichiers suivis et la version du binaire (ici, des données ; en vrai, `git ls-files` et `ReadBuildInfo`).
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"path"
+	"slices"
+	"strings"
+)
+
+func audit(tracked []string, version string) (bad []string) {
+	add := func(format string, a ...any) { bad = append(bad, fmt.Sprintf(format, a...)) }
+	if slices.Contains(tracked, "go.mod") && !slices.Contains(tracked, "go.sum") {
+		add("go.sum n'est pas suivi (normal seulement sans aucune dépendance)")
+	}
+	for _, f := range tracked {
+		base := path.Base(f)
+		switch {
+		case base == ".env":
+			add("%s : un fichier de secrets est suivi", f)
+		case strings.HasPrefix(f, "bin/"), strings.HasPrefix(f, "dist/"), strings.HasSuffix(f, ".test"):
+			add("%s : un binaire est suivi", f)
+		case strings.HasSuffix(f, ".out"):
+			add("%s : un profil ou une couverture est suivi", f)
+		}
+	}
+	if version == "(devel)" || strings.HasSuffix(version, "+dirty") {
+		add("version %s : ne pas déployer", version)
+	}
+	return bad
+}
+
+func main() {
+	tracked := []string{"go.mod", "main.go", "bin/app", "conf/.env", "cover.out"}
+	for _, b := range audit(tracked, "v1.0.0+dirty") {
+		fmt.Println("-", b)
+	}
+	fmt.Println("dépôt sain :", len(audit([]string{"go.mod", "go.sum", "cmd/app/main.go"}, "v1.0.0")), "défaut")
+}
+```
+
+Sortie :
+
+```
+- go.sum n'est pas suivi (normal seulement sans aucune dépendance)
+- bin/app : un binaire est suivi
+- conf/.env : un fichier de secrets est suivi
+- cover.out : un profil ou une couverture est suivi
+- version v1.0.0+dirty : ne pas déployer
+dépôt sain : 0 défaut
+```
+
 ## Bonnes pratiques Go
 
 - `go.mod` à la racine, `cmd/<nom>/` par exécutable, `internal/` pour le reste.
@@ -328,6 +702,45 @@ ca51e7822cc1e51fc1705f6179552262c299b824 is the first bad commit
   publier.
 - Le service affiche sa version et son commit au démarrage, et les expose (leçons 6 et 9).
 - `go build -buildvcs=true` en CI, pour échouer si la version ne peut pas être inscrite.
+
+La dernière pratique, vue de bout en bout : un dépôt neuf, une étiquette annotée, un build qui **exige** les informations Git, et la version affichée au démarrage. Sans dépôt, le même build échoue au lieu de produire un binaire anonyme.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"runtime/debug"
+)
+
+func main() {
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		fmt.Println("binaire non identifiable")
+		return
+	}
+	commit := "inconnu"
+	for _, s := range bi.Settings {
+		if s.Key == "vcs.revision" {
+			commit = s.Value[:min(12, len(s.Value))]
+		}
+	}
+	fmt.Printf("démarrage : version %s, commit %s\n", bi.Main.Version, commit)
+}
+```
+
+Sortie :
+
+```
+$ git init -q -b main
+$ printf '/bin/\n/dist/\n*.test\n*.out\n.env\n' > .gitignore
+$ git add . && git commit -qm 'feat: première version'
+$ git tag -a v0.1.0 -m v0.1.0
+$ go build -buildvcs=true -o bin/app . && bin/app
+démarrage : version v0.1.0, commit 9c5cd69bbb9c
+```
 
 ## Ce que je dois retenir
 

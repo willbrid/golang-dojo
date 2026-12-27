@@ -47,6 +47,89 @@ La bibliothèque standard est concernée aussi. Une vulnérabilité de `net/http
 version de Go (`toolchain` dans `go.mod`, leçon 2). C'est une raison de suivre les versions correctives
 (1.27.x).
 
+D'où `govulncheck -mode binary` tire ses informations : les versions de modules inscrites dans le binaire. Ce programme les relit, puis les confronte à une petite liste. Il ne fait que la moitié du travail : il ignore si le code **appelle** la fonction fautive, ce que l'analyse d'atteignabilité ajoute.
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple
+
+go 1.27
+
+require golang.org/x/text v0.3.5
+```
+
+```
+# Fichier : go.sum
+golang.org/x/text v0.3.5 h1:i6eZZ+zk0SOf0xgBpEpPD18qWcJda6q1sxt3S0kzyUQ=
+golang.org/x/text v0.3.5/go.mod h1:5Zoc/QRtKVWzQhOtBMvqHzDpF6irO9z98xDceosuGiQ=
+golang.org/x/tools v0.0.0-20180917221912-90fa682c2a6e/go.mod h1:n7NCudcB/nEzxVGmLbDWY5pfWTLqBcC2KZ6jyYvM4mQ=
+```
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"debug/buildinfo"
+	"fmt"
+	"go/version"
+	"os"
+	"strings"
+
+	"golang.org/x/text/language"
+)
+
+// known : module → première version corrigée (deux entrées de la base, citées dans la leçon).
+var known = map[string][]struct{ id, fixed string }{
+	"golang.org/x/text": {{"GO-2021-0113", "v0.3.7"}, {"GO-2022-1059", "v0.3.8"}},
+}
+
+func main() {
+	fmt.Println("paquet importé, utilisé sans Parse :", language.English)
+	path, _ := os.Executable()
+	info, err := buildinfo.ReadFile(path) // fonctionne sur n'importe quel binaire Go, sans son code source
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	fmt.Println("bibliothèque standard :", version.Lang(info.GoVersion), "ou suivante")
+	for _, dep := range info.Deps {
+		fmt.Println("module :", dep.Path, dep.Version)
+		for _, v := range known[dep.Path] {
+			if older(dep.Version, v.fixed) {
+				fmt.Println("  à examiner :", v.id, "corrigée en", v.fixed)
+			}
+		}
+	}
+}
+
+// older compare deux versions vX.Y.Z simples, sans préversion (golang.org/x/mod/semver fait le cas général).
+func older(a, b string) bool {
+	var x, y [3]int
+	fmt.Sscanf(strings.TrimPrefix(a, "v"), "%d.%d.%d", &x[0], &x[1], &x[2])
+	fmt.Sscanf(strings.TrimPrefix(b, "v"), "%d.%d.%d", &y[0], &y[1], &y[2])
+	for i := range x {
+		if x[i] != y[i] {
+			return x[i] < y[i]
+		}
+	}
+	return false
+}
+```
+
+Sortie :
+
+```
+$ go build -o svc . && ./svc
+paquet importé, utilisé sans Parse : en
+bibliothèque standard : go1.27 ou suivante
+module : golang.org/x/text v0.3.5
+  à examiner : GO-2021-0113 corrigée en v0.3.7
+  à examiner : GO-2022-1059 corrigée en v0.3.8
+```
+
 ### La chaîne d'approvisionnement des modules
 
 Ce que l'outil `go` garantit :
@@ -78,6 +161,83 @@ D'où les règles :
   public ni `sum.golang.org` ne sont interrogés pour eux. Leur nom ne fuit pas, et ils sont téléchargés
   directement, avec les identifiants Git.
 
+L'empreinte `h1:` de `go.sum`, recalculée. C'est l'empreinte SHA-256 d'une liste triée : une ligne par fichier, avec l'empreinte et le nom de chacun. Changer un octet, ou ajouter un fichier, la change. Et l'autre risque, celui que `go.sum` ne voit pas : un nom presque identique.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/base64"
+	"fmt"
+	"io/fs"
+	"testing/fstest"
+)
+
+// hash1 suit la définition de l'empreinte h1 de go.sum ; WalkDir parcourt déjà en ordre lexical,
+// ce qui suffit ici : ces fichiers sont tous au même niveau.
+func hash1(prefix string, fsys fs.FS) (string, error) {
+	h := sha256.New()
+	err := fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		b, err := fs.ReadFile(fsys, p)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(h, "%x  %s/%s\n", sha256.Sum256(b), prefix, p) // deux espaces
+		return nil
+	})
+	return "h1:" + base64.StdEncoding.EncodeToString(h.Sum(nil)), err
+}
+
+// distance : le nombre de positions différentes, pour deux noms de même longueur.
+func distance(a, b string) (n int) {
+	if len(a) != len(b) {
+		return max(len(a), len(b))
+	}
+	for i := range len(a) {
+		if a[i] != b[i] {
+			n++
+		}
+	}
+	return n
+}
+
+func main() {
+	mod := fstest.MapFS{
+		"go.mod": {Data: []byte("module example.com/m\n")},
+		"m.go":   {Data: []byte("package m\n")},
+	}
+	h, err := hash1("example.com/m@v1.0.0", mod)
+	fmt.Println(h, err)
+	mod["m.go"].Data = []byte("package m \n") // une espace de plus
+	h, err = hash1("example.com/m@v1.0.0", mod)
+	fmt.Println(h, err)
+
+	known := "github.com/sirupsen/logrus"
+	for _, name := range []string{"github.com/sirupsen/logrus", "github.com/sirupsem/logrus"} {
+		if d := distance(name, known); d > 0 && d <= 2 {
+			fmt.Println("suspect :", name, "ressemble à", known)
+		} else {
+			fmt.Println("connu   :", name)
+		}
+	}
+}
+```
+
+Sortie :
+
+```
+h1:fCHMqo5ggHEQvwcrsN81zr5orRk5lClR36KRHpfUjKg= <nil>
+h1:ZFaXvM54oJgbMOexNQHky+cdDOFmB67eZxpzVH5htB0= <nil>
+connu   : github.com/sirupsen/logrus
+suspect : github.com/sirupsem/logrus ressemble à github.com/sirupsen/logrus
+```
+
 ### Le cycle de vie d'un secret
 
 | Étape | Bonne pratique |
@@ -93,6 +253,81 @@ La rotation demande que le code sache vivre avec deux valeurs (un `Verifier` par
 configuration se recharge (leçon 5, défi) ou que le service redémarre sans interruption (leçon 9). Un secret
 qu'on ne sait pas changer sans arrêter le service ne sera jamais changé.
 
+Création, usage, rotation sans interruption et révocation d'un jeton. Le service ne garde que des empreintes. Chaque jeton a une date de fin : l'ancien reste valable pendant la transition, puis s'éteint tout seul.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"fmt"
+	"time"
+)
+
+type entry struct {
+	hash    [32]byte
+	expires time.Time // zéro : sans limite
+}
+
+type Keys struct{ entries map[string]entry } // par identifiant public, journalisable
+
+func (k *Keys) Create(id string) (secret string) {
+	secret = rand.Text()
+	k.entries[id] = entry{hash: sha256.Sum256([]byte(secret))}
+	return secret // montré une seule fois : le service ne peut plus le retrouver
+}
+
+// Rotate crée le nouveau secret et laisse à l'ancien un délai de grâce.
+func (k *Keys) Rotate(old, id string, now time.Time, grace time.Duration) string {
+	e := k.entries[old]
+	e.expires = now.Add(grace)
+	k.entries[old] = e
+	return k.Create(id)
+}
+
+func (k *Keys) Revoke(id string) { delete(k.entries, id) } // effet immédiat
+
+func (k *Keys) Check(secret string, now time.Time) (id string, ok bool) {
+	h := sha256.Sum256([]byte(secret))
+	for name, e := range k.entries { // toutes les entrées, sans s'arrêter à la première qui convient
+		match := subtle.ConstantTimeCompare(h[:], e.hash[:]) == 1
+		if match && (e.expires.IsZero() || now.Before(e.expires)) {
+			id, ok = name, true
+		}
+	}
+	return id, ok
+}
+
+func main() {
+	k := &Keys{entries: map[string]entry{}}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	v1 := k.Create("k1")
+	v2 := k.Rotate("k1", "k2", now, time.Hour)
+	fmt.Println("longueur :", len(v1), "; différents :", v1 != v2)
+	for _, d := range []time.Duration{time.Minute, 2 * time.Hour} {
+		id1, ok1 := k.Check(v1, now.Add(d))
+		id2, ok2 := k.Check(v2, now.Add(d))
+		fmt.Printf("après %-7v ancien %q %v, nouveau %q %v\n", d, id1, ok1, id2, ok2)
+	}
+	k.Revoke("k2") // compromis : pas de délai de grâce
+	_, ok := k.Check(v2, now)
+	fmt.Println("révoqué :", ok)
+}
+```
+
+Sortie :
+
+```
+longueur : 26 ; différents : true
+après 1m0s    ancien "k1" true, nouveau "k2" true
+après 2h0m0s  ancien "" false, nouveau "k2" true
+révoqué : false
+```
+
 ### Un secret dans Git est compromis
 
 Supprimer un fichier `.env` dans un commit ne le retire pas de l'**historique**. L'exemple le montre :
@@ -107,6 +342,73 @@ La prévention : un `.gitignore` dès le premier commit (leçon 1), et un **anal
 avant chaque commit. Il en existe plusieurs, libres. Ils reconnaissent les formats de clés connus et les
 chaînes à forte entropie.
 
+Le principe d'un analyseur de secrets : un format connu (ici, un mot de passe dans une URL ou une clé privée PEM), ou une longue chaîne à forte **entropie**, c'est-à-dire dont les caractères sont très variés. Un vrai analyseur connaît beaucoup plus de formats, et parcourt aussi l'historique.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"math"
+	"regexp"
+	"strings"
+)
+
+var formats = map[string]*regexp.Regexp{
+	"mot de passe dans une URL": regexp.MustCompile(`://[^:/\s]+:[^@\s]+@`),
+	"clé privée":                regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`),
+}
+var word = regexp.MustCompile(`[A-Za-z0-9+/_-]{20,}`)
+
+// entropy : bits d'information par caractère, d'après la fréquence de chacun.
+func entropy(s string) (e float64) {
+	for _, r := range uniq(s) {
+		p := float64(strings.Count(s, string(r))) / float64(len(s))
+		e -= p * math.Log2(p)
+	}
+	return e
+}
+
+func uniq(s string) (out []rune) {
+	for _, r := range s {
+		if !strings.ContainsRune(string(out), r) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func main() {
+	content := `ADDR=:8080
+DATABASE_URL=postgres://app:Pr0d-s3cr3t@db.interne/app
+API_KEY=Q7ZK2MWX9TBVLR4HNC6PJDFG3S
+SEPARATEUR=========================
+NOM=aaaaaaaaaaaaaaaaaaaaaaaa
+-----BEGIN PRIVATE KEY-----`
+	for i, line := range strings.Split(content, "\n") {
+		for name, re := range formats {
+			if re.MatchString(line) {
+				fmt.Printf("ligne %d : %s\n", i+1, name)
+			}
+		}
+		for _, w := range word.FindAllString(line, -1) {
+			fmt.Printf("ligne %d : chaîne de %d caractères, entropie %.1f, suspecte=%v\n", i+1, len(w), entropy(w), entropy(w) > 4)
+		}
+	}
+}
+```
+
+Sortie :
+
+```
+ligne 2 : mot de passe dans une URL
+ligne 3 : chaîne de 26 caractères, entropie 4.7, suspecte=true
+ligne 5 : chaîne de 24 caractères, entropie 0.0, suspecte=false
+ligne 6 : clé privée
+```
+
 ### Vérifier un jeton en temps constant
 
 N7 L8 l'a posé comme règle ; l'exemple le mesure. Pour un jeton attendu de 4 096 octets :
@@ -116,9 +418,15 @@ N7 L8 l'a posé comme règle ; l'exemple le mesure. Pour un jeton attendu de 4 0
 | `got == want` | 3,9 ns | 65 ns |
 | `subtle.ConstantTimeCompare` sur les empreintes SHA-256 | 12,7 µs | 12,7 µs |
 
-La comparaison ordinaire s'arrête au premier octet différent. Son temps révèle **combien d'octets du début
-sont corrects**. En mesurant beaucoup de requêtes, un attaquant devine le jeton octet par octet. La
-comparaison en temps constant prend le même temps quelle que soit la position de la différence.
+La comparaison ordinaire s'arrête dès qu'elle trouve une différence. Son temps révèle donc **à peu près combien
+de caractères du début sont corrects**. « À peu près », car sur cette machine (amd64) elle avance par **blocs**
+de plusieurs octets, et non octet par octet. Mesuré, pour 4 096 octets : une différence en position 0 ou 63
+prend le même temps (3,8 ns), en position 64 un peu plus (5,1 ns), en position 1 024 bien plus (19 ns). Avec un
+jeton de 26 caractères, l'écart se réduit à 3,3 ns contre 5,9 ns.
+
+Exploiter une si petite différence à travers un réseau est difficile. Mais la règle ne dépend pas de cette
+difficulté : la fuite existe, elle change avec la machine et la version de Go, et la corriger tient en une ligne.
+La comparaison en temps constant prend le même temps quelle que soit la position de la différence.
 
 Comparer les **empreintes** (SHA-256) plutôt que les jetons a deux avantages :
 
@@ -127,6 +435,56 @@ Comparer les **empreintes** (SHA-256) plutôt que les jetons a deux avantages :
 - le service ne garde en mémoire que l'empreinte.
 
 Le coût (12,7 µs ici) vient du hachage de 4 Kio. Pour un jeton réaliste de 26 caractères, il est négligeable.
+
+Les fonctions de la bibliothèque standard et leurs limites. `ConstantTimeCompare` renvoie tout de suite 0 si les longueurs diffèrent : comparer des empreintes de 32 octets l'évite. Pour la signature d'un message, on compare des HMAC avec `hmac.Equal`.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"fmt"
+)
+
+func sign(key, msg []byte) []byte {
+	m := hmac.New(sha256.New, key)
+	m.Write(msg)
+	return m.Sum(nil)
+}
+
+func main() {
+	want := []byte("JETON-ATTENDU")
+	for _, got := range []string{"JETON-ATTENDU", "XETON-ATTENDU", "JETON-ATTENDX", "JETON"} {
+		direct := subtle.ConstantTimeCompare([]byte(got), want)
+		g, w := sha256.Sum256([]byte(got)), sha256.Sum256(want)
+		hashed := subtle.ConstantTimeCompare(g[:], w[:])
+		fmt.Printf("%-14s direct=%d empreintes=%d\n", got, direct, hashed)
+	}
+
+	// Un appel entrant signé (webhook) : la signature arrive en hexadécimal, dans un en-tête.
+	key, body := []byte("clé partagée"), []byte(`{"amount":10}`)
+	header := hex.EncodeToString(sign(key, body))
+	got, err := hex.DecodeString(header)
+	fmt.Println("signature valable :", err == nil && hmac.Equal(got, sign(key, body)))
+	fmt.Println("corps modifié     :", hmac.Equal(got, sign(key, []byte(`{"amount":99}`))))
+}
+```
+
+Sortie :
+
+```
+JETON-ATTENDU  direct=1 empreintes=1
+XETON-ATTENDU  direct=0 empreintes=0
+JETON-ATTENDX  direct=0 empreintes=0
+JETON          direct=0 empreintes=0
+signature valable : true
+corps modifié     : false
+```
 
 ### Réduire la surface d'attaque
 
@@ -148,6 +506,60 @@ qui rassemble le niveau :
 | requêtes SQL paramétrées | N8 L2 |
 | URL sortantes validées (SSRF) | N7 L9 |
 
+Une partie de la liste peut se vérifier par le code, au démarrage ou dans un test : ici les délais, les limites et l'adresse d'administration d'un `http.Server`.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"net"
+	"net/http"
+	"time"
+)
+
+// audit renvoie les points faibles d'une configuration ; une liste vide ne prouve pas que tout va bien.
+func audit(public, admin *http.Server) (issues []string) {
+	add := func(bad bool, msg string) {
+		if bad {
+			issues = append(issues, msg)
+		}
+	}
+	add(public.ReadHeaderTimeout == 0 && public.ReadTimeout == 0, "aucun délai de lecture des en-têtes (Slowloris)")
+	add(public.IdleTimeout == 0 && public.ReadTimeout == 0, "connexions inactives gardées sans limite")
+	add(public.Handler == nil, "Handler nil : http.DefaultServeMux, où net/http/pprof s'enregistre")
+	host, _, err := net.SplitHostPort(admin.Addr)
+	ip := net.ParseIP(host)
+	add(err != nil || ip == nil || !ip.IsLoopback(), "administration ouverte au-delà de la machine : "+admin.Addr)
+	return issues
+}
+
+func main() {
+	fmt.Println("== par défaut")
+	for _, i := range audit(&http.Server{Addr: ":8080"}, &http.Server{Addr: ":6060"}) {
+		fmt.Println("-", i)
+	}
+	fmt.Println("== durcie")
+	public := &http.Server{Addr: ":8080", Handler: http.NewServeMux(),
+		ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute}
+	fmt.Println(len(audit(public, &http.Server{Addr: "127.0.0.1:6060"})), "point")
+}
+```
+
+Sortie :
+
+```
+== par défaut
+- aucun délai de lecture des en-têtes (Slowloris)
+- connexions inactives gardées sans limite
+- Handler nil : http.DefaultServeMux, où net/http/pprof s'enregistre
+- administration ouverte au-delà de la machine : :6060
+== durcie
+0 point
+```
+
 ### Signer ce qu'on publie
 
 `SHA256SUMS` (leçon 2) prouve qu'un fichier n'a pas été modifié **depuis** la publication du fichier de
@@ -158,6 +570,60 @@ journal public. L'utilisateur vérifie que l'artefact a été signé par **ce** 
 
 Cette partie n'a pas été exécutée pour le cours : elle demande une vraie CI et un vrai registre. L'exercice
 défi la met en œuvre dans ton dépôt de test.
+
+La différence entre une somme et une signature, avec `crypto/ed25519`. L'attaquant qui remplace le fichier recalcule la somme sans peine ; il ne peut pas refaire la signature sans la clé privée. (Sigstore ajoute à ce principe la gestion des identités et un journal public.)
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"crypto/ed25519"
+	"crypto/sha256"
+	"fmt"
+	"log"
+)
+
+func sums(name string, content []byte) []byte {
+	return fmt.Appendf(nil, "%x  %s\n", sha256.Sum256(content), name)
+}
+
+func main() {
+	pub, priv, err := ed25519.GenerateKey(nil) // nil : la source aléatoire sûre du système
+	if err != nil {
+		log.Fatal(err)
+	}
+	binary := []byte("binaire v1.3.0")
+	list := sums("svc", binary)
+	sig := ed25519.Sign(priv, list) // publiée à côté de SHA256SUMS
+
+	fmt.Println("== authentique")
+	check(pub, binary, list, sig)
+
+	fmt.Println("== fichier ET sommes remplacés")
+	evil := []byte("binaire piégé")
+	check(pub, evil, sums("svc", evil), sig)
+	fmt.Println("tailles : clé publique", len(pub), "octets, signature", len(sig), "octets")
+}
+
+func check(pub ed25519.PublicKey, binary, list, sig []byte) {
+	fmt.Println("somme correcte     :", string(sums("svc", binary)) == string(list))
+	fmt.Println("signature correcte :", ed25519.Verify(pub, list, sig))
+}
+```
+
+Sortie :
+
+```
+== authentique
+somme correcte     : true
+signature correcte : true
+== fichier ET sommes remplacés
+somme correcte     : true
+signature correcte : false
+tailles : clé publique 32 octets, signature 64 octets
+```
 
 ## Exemple
 
@@ -291,7 +757,7 @@ func (v Verifier) Check(got string) bool {
 	return subtle.ConstantTimeCompare(h[:], v.want[:]) == 1
 }
 
-// CheckNaive : la comparaison ordinaire s'arrête au premier octet différent.
+// CheckNaive : la comparaison ordinaire s'arrête au premier bloc différent.
 func CheckNaive(got, want string) bool { return got == want }
 ```
 
@@ -317,7 +783,7 @@ func TestCheck(t *testing.T) {
 
 var sink bool
 
-// Le temps de la comparaison naïve révèle combien d'octets du début sont corrects.
+// Le temps de la comparaison naïve dépend de la position de la première différence.
 func BenchmarkCompare(b *testing.B) {
 	want := strings.Repeat("a", 4096)
 	early := "b" + want[1:]          // différent dès le premier octet
@@ -372,6 +838,56 @@ BenchmarkCompare/constant/dernier-octet-8   12728 ns/op
 8. **Des modules privés interrogés sur le proxy public** : leurs noms fuient, et le téléchargement échoue.
 9. **Ne jamais changer de version corrective de Go** : les failles de la bibliothèque standard restent.
 
+L'erreur 6. Un jeton tiré avec `math/rand` et une graine devinable, ici l'heure de démarrage à la seconde près : l'attaquant essaie toutes les graines d'une heure et retrouve le jeton.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	crand "crypto/rand"
+	"fmt"
+	"math/rand/v2"
+	"time"
+)
+
+const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+
+func weak(seed int64) string {
+	r := rand.New(rand.NewPCG(uint64(seed), 0))
+	b := make([]byte, 26)
+	for i := range b {
+		b[i] = letters[r.IntN(len(letters))]
+	}
+	return string(b)
+}
+
+func main() {
+	started := time.Date(2026, 1, 1, 9, 41, 7, 0, time.UTC)
+	token := weak(started.Unix())
+	fmt.Println("jeton faible :", token) // il a l'air aléatoire
+
+	// L'attaquant sait seulement que le service a démarré entre 9 h et 10 h.
+	from := time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC).Unix()
+	for i := range int64(3600) {
+		if weak(from+i) == token {
+			fmt.Println("retrouvé après", i+1, "essais")
+			break
+		}
+	}
+	fmt.Println("crypto/rand  :", len(crand.Text()), "caractères, aucune graine à deviner")
+}
+```
+
+Sortie :
+
+```
+jeton faible : JQTHWZ45267LCMTCQCHRJZGJZD
+retrouvé après 2468 essais
+crypto/rand  : 26 caractères, aucune graine à deviner
+```
+
 ## Bonnes pratiques Go
 
 - `govulncheck ./...` en CI ; `-mode binary` sur les binaires publiés quand une alerte tombe.
@@ -383,6 +899,81 @@ BenchmarkCompare/constant/dernier-octet-8   12728 ns/op
 - Un analyseur de secrets en CI ; en cas de fuite : révoquer d'abord, nettoyer ensuite.
 - `subtle.ConstantTimeCompare` (ou `hmac.Equal`) sur des empreintes pour tout secret comparé.
 - La liste de durcissement relue à chaque nouveau service.
+
+Le chargement d'un secret par fichier, avec les contrôles utiles : droits, longueur, et un type qui ne s'affiche jamais, ni par `fmt` ni en JSON ni dans un journal.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// Secret garde sa valeur privée ; toutes les façons courantes de l'afficher donnent un masque.
+type Secret struct{ v string }
+
+func (Secret) String() string               { return "[masqué]" }
+func (Secret) GoString() string             { return "[masqué]" } // %#v
+func (Secret) MarshalText() ([]byte, error) { return []byte("[masqué]"), nil }
+func (Secret) LogValue() slog.Value         { return slog.StringValue("[masqué]") }
+func (s Secret) Reveal() string             { return s.v } // facile à chercher dans une revue
+
+func Load(path string) (Secret, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return Secret{}, err
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		return Secret{}, fmt.Errorf("%s : droits %o, lisible par d'autres", filepath.Base(path), perm)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return Secret{}, err
+	}
+	s := strings.TrimSpace(string(b))
+	if len(s) < 20 {
+		return Secret{}, fmt.Errorf("%s : %d caractères, 20 au moins", filepath.Base(path), len(s)) // jamais la valeur
+	}
+	return Secret{s}, nil
+}
+
+func main() {
+	dir, err := os.MkdirTemp("", "secret")
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	defer os.RemoveAll(dir)
+	p := filepath.Join(dir, "api_token")
+	os.WriteFile(p, []byte(rand.Text()+"\n"), 0o600)
+	s, err := Load(p)
+	fmt.Println("chargé :", s, err, "; longueur", len(s.Reveal()))
+	fmt.Printf("%v %+v %#v\n", s, s, s)
+	b, _ := json.Marshal(map[string]any{"token": s})
+	fmt.Println(string(b))
+
+	os.Chmod(p, 0o644)
+	_, err = Load(p)
+	fmt.Println(err)
+}
+```
+
+Sortie :
+
+```
+chargé : [masqué] <nil> ; longueur 26
+[masqué] [masqué] [masqué]
+{"token":"[masqué]"}
+api_token : droits 644, lisible par d'autres
+```
 
 ## Ce que je dois retenir
 
