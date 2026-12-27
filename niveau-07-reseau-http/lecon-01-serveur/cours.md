@@ -39,6 +39,53 @@ func (f HandlerFunc) ServeHTTP(w http.ResponseWriter, r *http.Request) { f(w, r)
 Un type **fonction** avec une méthode (N1 L11 + N2 L3) : une fonction de la bonne signature devient
 un `Handler` par simple conversion. Ce petit adaptateur est au cœur de tout l'écosystème HTTP de Go.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+)
+
+// Counter est un Handler parce qu'il a la méthode ServeHTTP ; rien d'autre à déclarer.
+type Counter struct{ hits int }
+
+func (c *Counter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	c.hits++ // une seule requête à la fois dans ce programme ; sinon : verrou ou atomique
+	fmt.Fprintf(w, "%s %s : visite %d", r.Method, r.URL.Path, c.hits)
+}
+
+func hello(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "bonjour") }
+
+// call appelle un handler sans réseau (httptest, plus bas dans cette leçon).
+func call(h http.Handler, path string) string {
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+	return rec.Body.String()
+}
+
+func main() {
+	c := &Counter{}
+	fmt.Println(call(c, "/a"))
+	fmt.Println(call(c, "/b"))
+
+	// hello est une fonction ; la conversion en fait un Handler.
+	fmt.Println(call(http.HandlerFunc(hello), "/"))
+	// call(hello, "/") // ERREUR : cannot use hello (value of type func(w http.ResponseWriter, r *http.Request)) as http.Handler value in argument to call: func(w http.ResponseWriter, r *http.Request) does not implement http.Handler (missing method ServeHTTP)
+}
+```
+
+Sortie :
+
+```
+GET /a : visite 1
+GET /b : visite 2
+bonjour
+```
+
 ### Le routeur : `http.ServeMux`
 
 ```go
@@ -71,6 +118,68 @@ l'autre et qui se chevauchent font **paniquer** l'enregistrement — au démarra
 Ce routeur couvre la grande majorité des besoins. Les routeurs tiers (`chi`, `gorilla/mux`) restent
 utiles pour des cas plus riches, mais ne sont plus nécessaires par défaut.
 
+Les hôtes et la précédence entre motifs sont repris dans les exercices ; ici, chaque élément de motif séparément.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+)
+
+func main() {
+	mux := http.NewServeMux()
+	handle := func(pattern string) {
+		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+			// r.Pattern : le motif qui a été choisi.
+			fmt.Fprintf(w, "[%s] id=%q reste=%q", r.Pattern, r.PathValue("id"), r.PathValue("reste"))
+		})
+	}
+	handle("GET /users/{id}")
+	handle("POST /users")
+	handle("/docs/{reste...}")
+	handle("/admin/") // finit par / : tout le sous-arbre
+	handle("/{$}")
+
+	for _, req := range [][2]string{
+		{"GET", "/users/7"}, {"HEAD", "/users/7"}, {"DELETE", "/users/7"}, {"GET", "/users"}, {"POST", "/users"},
+		{"GET", "/docs/go/spec.html"}, {"GET", "/admin/logs/1"}, {"GET", "/admin"}, {"GET", "/"}, {"GET", "/nulle-part"},
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(req[0], req[1], nil))
+		out := rec.Body.String()
+		switch rec.Code {
+		case http.StatusMethodNotAllowed:
+			out = "Allow: " + rec.Header().Get("Allow")
+		case http.StatusTemporaryRedirect:
+			out = "Location: " + rec.Header().Get("Location")
+		case http.StatusNotFound:
+			out = "(inconnue)"
+		}
+		fmt.Printf("%-6s %-19s %d %s\n", req[0], req[1], rec.Code, out)
+	}
+}
+```
+
+Sortie :
+
+```
+GET    /users/7            200 [GET /users/{id}] id="7" reste=""
+HEAD   /users/7            200 [GET /users/{id}] id="7" reste=""
+DELETE /users/7            405 Allow: GET, HEAD
+GET    /users              405 Allow: POST
+POST   /users              200 [POST /users] id="" reste=""
+GET    /docs/go/spec.html  200 [/docs/{reste...}] id="" reste="go/spec.html"
+GET    /admin/logs/1       200 [/admin/] id="" reste=""
+GET    /admin              307 Location: /admin/
+GET    /                   200 [/{$}] id="" reste=""
+GET    /nulle-part         404 (inconnue)
+```
+
 ### Démarrer
 
 ```go
@@ -79,6 +188,59 @@ log.Fatal(http.ListenAndServe(":8080", mux))
 
 Pour la production, on construit un `http.Server` avec des **délais** (leçon 9) — la ligne ci-dessus
 n'en a aucun. Et on l'arrête proprement avec `Shutdown` (leçon 7).
+
+Le programme choisit un port libre, démarre, s'appelle lui-même, puis s'arrête ; la forme complète est à la leçon 7.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"time"
+)
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok") })
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0") // port 0 : le système en choisit un libre
+	if err != nil {
+		panic(err)
+	}
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }() // Serve bloque, comme ListenAndServe
+
+	resp, err := http.Get("http://" + ln.Addr().String() + "/health")
+	if err != nil {
+		panic(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	fmt.Println(resp.Status, resp.Proto, string(body))
+
+	// Un port déjà pris : ListenAndServe rend l'erreur, d'où le log.Fatal habituel.
+	fmt.Println("port occupé :", http.ListenAndServe(ln.Addr().String(), mux) != nil)
+
+	srv.Shutdown(context.Background())
+	fmt.Println("Serve a rendu ErrServerClosed :", errors.Is(<-done, http.ErrServerClosed))
+}
+```
+
+Sortie :
+
+```
+200 OK HTTP/1.1 ok
+port occupé : true
+Serve a rendu ErrServerClosed : true
+```
 
 ### Une goroutine par requête
 
@@ -91,6 +253,84 @@ transporte plusieurs à la fois, chaque requête a sa propre goroutine. Conséqu
 - un handler lent ne bloque pas les autres ;
 - une panique dans un handler est récupérée par le serveur, qui ferme **cette** connexion et
   journalise la pile (N6 L12) — le programme continue.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"time"
+)
+
+type Presence struct {
+	mu   sync.Mutex
+	seen map[string]int // protégé par mu
+}
+
+func (p *Presence) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	name := r.URL.Query().Get("nom")
+	switch name {
+	case "lent":
+		time.Sleep(200 * time.Millisecond)
+	case "bug":
+		panic("handler défaillant")
+	}
+	p.mu.Lock()
+	p.seen[name]++
+	p.mu.Unlock()
+}
+
+func main() {
+	p := &Presence{seen: map[string]int{}}
+	srv := httptest.NewUnstartedServer(p)
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0) // fait taire la pile de la panique, pour ce programme
+	srv.Start()
+	defer srv.Close()
+
+	get := func(name string) error {
+		resp, err := http.Get(srv.URL + "/?nom=" + name)
+		if err == nil {
+			resp.Body.Close()
+		}
+		return err
+	}
+
+	start := time.Now()
+	var wg sync.WaitGroup
+	wg.Go(func() { get("lent") })
+	var fast time.Duration
+	wg.Go(func() {
+		for range 50 {
+			get("awa")
+		}
+		fast = time.Since(start)
+	})
+	wg.Wait()
+	fmt.Println("50 requêtes servies pendant la lente :", fast < 200*time.Millisecond)
+
+	fmt.Println("panique, vue du client : erreur =", get("bug") != nil)
+	fmt.Println("le serveur répond encore : erreur =", get("awa") != nil)
+	p.mu.Lock()
+	fmt.Println(p.seen)
+	p.mu.Unlock()
+}
+```
+
+Sortie :
+
+```
+50 requêtes servies pendant la lente : true
+panique, vue du client : erreur = true
+le serveur répond encore : erreur = false
+map[awa:51 lent:1]
+```
 
 ### Tester sans réseau : `httptest`
 
@@ -105,11 +345,146 @@ Un handler est une fonction : on l'appelle directement, sans ouvrir de port, en 
 microsecondes. Pour un test de bout en bout à travers le vrai réseau local, `httptest.NewServer(h)`
 démarre un serveur sur un port libre et fournit son URL (`srv.URL`).
 
+#### Programme complet
+
+```go
+// Fichier : greet.go
+package greet
+
+import (
+	"fmt"
+	"net/http"
+)
+
+func Greet(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if len(name) > 20 {
+		http.Error(w, "nom trop long", http.StatusBadRequest)
+		return
+	}
+	w.Header().Set("Content-Language", "fr")
+	fmt.Fprintf(w, "bonjour %s", name)
+}
+```
+
+```go
+// Fichier : greet_test.go
+package greet
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestGreet(t *testing.T) {
+	for _, tt := range []struct {
+		name, want string
+		status     int
+	}{
+		{"awa", "bonjour awa", 200},
+		{strings.Repeat("a", 21), "nom trop long\n", 400},
+	} {
+		req := httptest.NewRequest("GET", "/", nil)
+		req.SetPathValue("name", tt.name) // sans routeur : on fixe le joker soi-même
+		rec := httptest.NewRecorder()
+		Greet(rec, req)
+		if rec.Code != tt.status || rec.Body.String() != tt.want {
+			t.Errorf("%q : %d %q", tt.name, rec.Code, rec.Body)
+		}
+	}
+}
+
+// À travers le routeur et une vraie connexion locale.
+func TestGreetServer(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /hello/{name}", Greet)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/hello/awa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != "bonjour awa" || resp.Header.Get("Content-Language") != "fr" {
+		t.Errorf("%q, en-têtes %v", body, resp.Header)
+	}
+}
+```
+
+Sortie :
+
+```
+$ go test -v .
+=== RUN   TestGreet
+--- PASS: TestGreet (0.00s)
+=== RUN   TestGreetServer
+--- PASS: TestGreetServer (0.00s)
+PASS
+ok  	exemple	(cached)
+```
+
 ### Le handler comme méthode d'un type
 
 L'exemple attache l'état (les notes, le verrou) à un type `Server` et enregistre ses **méthodes**
 comme handlers (`s.mux.HandleFunc("GET /notes", s.list)` — une valeur de méthode, N2 L3). C'est la
 forme la plus courante : pas de variable globale, et chaque test crée son propre `Server` neuf.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+)
+
+// App porte l'état et les dépendances ; ses méthodes sont les handlers.
+type App struct {
+	name string
+	hits atomic.Int64
+}
+
+func NewApp(name string) *App { return &App{name: name} }
+
+func (a *App) Routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", a.home) // valeur de méthode : a est lié
+	mux.HandleFunc("GET /hits", a.count)
+	return mux
+}
+
+func (a *App) home(w http.ResponseWriter, _ *http.Request) {
+	a.hits.Add(1)
+	fmt.Fprint(w, "bienvenue sur ", a.name)
+}
+
+func (a *App) count(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, a.hits.Load()) }
+
+func main() {
+	get := func(h http.Handler, path string) string {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		return rec.Body.String()
+	}
+	one, two := NewApp("alpha").Routes(), NewApp("beta").Routes()
+	fmt.Println(get(one, "/"), "|", get(one, "/"), "|", get(two, "/"))
+	fmt.Println("visites :", get(one, "/hits"), "et", get(two, "/hits")) // aucun état partagé
+}
+```
+
+Sortie :
+
+```
+bienvenue sur alpha | bienvenue sur alpha | bienvenue sur beta
+visites : 2 et 1
+```
 
 ## Exemple
 
@@ -161,13 +536,15 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) list(w http.ResponseWriter, r *http.Request) {
+	var b strings.Builder
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for id := 1; id < s.next; id++ {
 		if n, ok := s.notes[id]; ok {
-			fmt.Fprintf(w, "%d\t%s\n", id, n)
+			fmt.Fprintf(&b, "%d\t%s\n", id, n)
 		}
 	}
+	s.mu.Unlock()
+	io.WriteString(w, b.String()) // hors verrou : un client lent ne bloque pas les autres (N6 L6)
 }
 
 func (s *Server) create(w http.ResponseWriter, r *http.Request) {
@@ -343,6 +720,62 @@ Pour l'essayer à la main, un `main` de trois lignes suffit :
 7. **Écrire le statut après le corps** (leçon 2).
 8. **Un routeur tiers par habitude** alors que `ServeMux` suffit.
 
+Erreurs 3 et 4.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+)
+
+func main() {
+	text := func(s string) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, s) }
+	}
+	get := func(h http.Handler, path string) string {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		return fmt.Sprint(rec.Code, " ", rec.Body)
+	}
+
+	greedy, exact := http.NewServeMux(), http.NewServeMux()
+	greedy.Handle("/", text("accueil"))
+	exact.Handle("/{$}", text("accueil"))
+	fmt.Printf("/     : %q\n/{$}  : %q\n", get(greedy, "/faute-de-frappe"), get(exact, "/faute-de-frappe"))
+
+	items := []string{"vis", "clou"}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /items/{i}", func(w http.ResponseWriter, r *http.Request) {
+		i, err := strconv.Atoi(r.PathValue("i")) // le joker accepte n'importe quel texte
+		if err != nil || i < 0 || i >= len(items) {
+			http.Error(w, "indice invalide", http.StatusBadRequest)
+			return
+		}
+		fmt.Fprint(w, items[i])
+	})
+	for _, p := range []string{"/items/1", "/items/x", "/items/-1", "/items/99"} {
+		fmt.Printf("%s : %q\n", p, get(mux, p))
+	}
+}
+```
+
+Sortie :
+
+```
+/     : "200 accueil"
+/{$}  : "404 404 page not found\n"
+/items/1 : "200 clou"
+/items/x : "400 indice invalide\n"
+/items/-1 : "400 indice invalide\n"
+/items/99 : "400 indice invalide\n"
+```
+
 ## Bonnes pratiques Go
 
 - Un type qui porte l'état et les dépendances ; ses méthodes sont les handlers ; un constructeur qui
@@ -351,6 +784,115 @@ Pour l'essayer à la main, un `main` de trois lignes suffit :
 - Un test `httptest` par handler, en table.
 - Aucun état global ; un `Server` neuf par test.
 - `http.Server` avec délais et `Shutdown` en production (leçons 7 et 9).
+
+#### Programme complet
+
+```go
+// Fichier : todo.go
+package todo
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+)
+
+// Server porte l'état ; il est lui-même un http.Handler.
+type Server struct {
+	http.Handler // le routeur, embarqué (N2 L5)
+	mu           sync.Mutex
+	items        []string // protégé par mu
+}
+
+func New() *Server {
+	s := &Server{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /items", s.list)
+	mux.HandleFunc("POST /items", s.add)
+	s.Handler = mux
+	return s
+}
+
+func (s *Server) list(w http.ResponseWriter, _ *http.Request) {
+	s.mu.Lock()
+	text := strings.Join(s.items, ",")
+	s.mu.Unlock()
+	fmt.Fprint(w, text) // on écrit sur le réseau hors verrou
+}
+
+func (s *Server) add(w http.ResponseWriter, r *http.Request) {
+	b, err := io.ReadAll(io.LimitReader(r.Body, 100))
+	if err != nil || len(b) == 0 {
+		http.Error(w, "élément vide", http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	s.items = append(s.items, string(b))
+	s.mu.Unlock()
+	w.WriteHeader(http.StatusCreated)
+}
+```
+
+```go
+// Fichier : todo_test.go
+package todo
+
+import (
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestServer(t *testing.T) {
+	tests := []struct {
+		name     string
+		requests [][2]string // méthode, corps ; toutes sur /items
+		status   int         // de la dernière
+		body     string
+	}{
+		{"vide", [][2]string{{"GET", ""}}, 200, ""},
+		{"ajout", [][2]string{{"POST", "pain"}}, 201, ""},
+		{"ajout puis liste", [][2]string{{"POST", "pain"}, {"POST", "lait"}, {"GET", ""}}, 200, "pain,lait"},
+		{"corps vide", [][2]string{{"POST", ""}}, 400, "élément vide\n"},
+		{"méthode refusée", [][2]string{{"PUT", "x"}}, 405, "Method Not Allowed\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := New() // un serveur neuf par test : aucun état hérité
+			var rec *httptest.ResponseRecorder
+			for _, r := range tt.requests {
+				rec = httptest.NewRecorder()
+				s.ServeHTTP(rec, httptest.NewRequest(r[0], "/items", strings.NewReader(r[1])))
+			}
+			if rec.Code != tt.status || rec.Body.String() != tt.body {
+				t.Errorf("%d %q, attendu %d %q", rec.Code, rec.Body, tt.status, tt.body)
+			}
+		})
+	}
+}
+```
+
+Sortie :
+
+```
+$ go test -race -v .
+=== RUN   TestServer
+=== RUN   TestServer/vide
+=== RUN   TestServer/ajout
+=== RUN   TestServer/ajout_puis_liste
+=== RUN   TestServer/corps_vide
+=== RUN   TestServer/méthode_refusée
+--- PASS: TestServer (0.00s)
+    --- PASS: TestServer/vide (0.00s)
+    --- PASS: TestServer/ajout (0.00s)
+    --- PASS: TestServer/ajout_puis_liste (0.00s)
+    --- PASS: TestServer/corps_vide (0.00s)
+    --- PASS: TestServer/méthode_refusée (0.00s)
+PASS
+ok  	exemple	(cached)
+```
 
 ## Ce que je dois retenir
 

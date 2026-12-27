@@ -26,6 +26,111 @@
 TLS ne protège **pas** ce qui se passe aux extrémités (un serveur compromis lit tout), et il
 n'authentifie pas le **client** — sauf en TLS mutuel.
 
+Les programmes de cette leçon fabriquent leurs certificats en mémoire. Ici on se place **sur le chemin** : un relais enregistre ce qui passe, puis modifie un octet.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"bytes"
+	"crypto/tls"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+)
+
+// tap est la connexion vue par un espion : il note tout, et peut altérer.
+type tap struct {
+	net.Conn
+	seen   bytes.Buffer
+	tamper bool
+}
+
+func (t *tap) Write(p []byte) (int, error) {
+	t.seen.Write(p)
+	if t.tamper {
+		p = bytes.Clone(p)
+		p[len(p)-1] ^= 1 // un seul bit
+	}
+	return t.Conn.Write(p)
+}
+
+// newServer lit tout ce qu'on lui envoie et rend le résultat de sa lecture.
+func newServer(conf *tls.Config) (addr string, result chan string) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	result = make(chan string, 1)
+	go func() {
+		defer ln.Close()
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		if conf != nil {
+			conn = tls.Server(conn, conf)
+		}
+		defer conn.Close()
+		b, err := io.ReadAll(conn)
+		result <- fmt.Sprintf("reçu %q, erreur %v", b, err)
+	}()
+	return ln.Addr().String(), result
+}
+
+func main() {
+	// Certificat de test de httptest, et le client qui lui fait confiance.
+	src := httptest.NewTLSServer(nil)
+	defer src.Close()
+	serverConf := &tls.Config{Certificates: src.TLS.Certificates}
+	clientConf := src.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	clientConf.ServerName = "example.com" // un des noms de ce certificat
+
+	secret := []byte("code 4321")
+	for _, c := range []struct {
+		name        string
+		tls, tamper bool
+	}{{"TCP", false, false}, {"TCP altéré", false, true}, {"TLS", true, false}, {"TLS altéré", true, true}} {
+		conf := serverConf
+		if !c.tls {
+			conf = nil
+		}
+		addr, result := newServer(conf)
+		raw, err := net.Dial("tcp", addr)
+		if err != nil {
+			panic(err)
+		}
+		spy := &tap{Conn: raw}
+		var conn net.Conn = spy
+		if c.tls {
+			tc := tls.Client(spy, clientConf)
+			if err := tc.Handshake(); err != nil {
+				panic(err)
+			}
+			conn = tc
+		}
+		spy.tamper = c.tamper
+		conn.Write(secret)
+		spy.tamper = false
+		conn.Close()
+		fmt.Printf("%-10s lisible par l'espion : %-5t → %s\n", c.name, bytes.Contains(spy.seen.Bytes(), secret), <-result)
+	}
+}
+```
+
+Sortie :
+
+```
+TCP        lisible par l'espion : true  → reçu "code 4321", erreur <nil>
+TCP altéré lisible par l'espion : true  → reçu "code 4320", erreur <nil>
+TLS        lisible par l'espion : false → reçu "code 4321", erreur <nil>
+TLS altéré lisible par l'espion : false → reçu "", erreur local error: tls: bad record MAC
+```
+
 ### Serveur et client
 
 ```go
@@ -48,6 +153,103 @@ obsolètes désactivées, TLS 1.3 privilégié. Les règles :
 En test, `httptest.NewTLSServer` fournit un serveur TLS et `srv.Client()` un client qui lui fait
 confiance.
 
+Le parcours réel, avec un certificat et une clé au format PEM. Le certificat est ici **auto-signé** : il est sa propre autorité, et c'est donc lui qu'on place dans `RootCAs`.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"log"
+	"math/big"
+	"net"
+	"net/http"
+	"time"
+)
+
+// selfSigned rend un certificat et sa clé en PEM, comme deux fichiers cert.pem et key.pem.
+func selfSigned(ip string) (certPEM, keyPEM []byte) {
+	pub, key, err := ed25519.GenerateKey(nil) // nil : crypto/rand
+	if err != nil {
+		panic(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "demo"},
+		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
+		IPAddresses: []net.IP{net.ParseIP(ip)}, // ce que le client vérifie
+		IsCA:        true, BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, key)
+	if err != nil {
+		panic(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		panic(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+}
+
+func main() {
+	certPEM, keyPEM := selfSigned("127.0.0.1")
+	cert, err := tls.X509KeyPair(certPEM, keyPEM) // ListenAndServeTLS fait de même depuis les fichiers
+	if err != nil {
+		panic(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	srv := &http.Server{
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12},
+		Handler:   http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, r.Proto) }),
+		ErrorLog:  log.New(io.Discard, "", 0), ReadHeaderTimeout: 5 * time.Second,
+	}
+	defer srv.Close()
+	go srv.ServeTLS(ln, "", "") // noms vides : le certificat est déjà dans TLSConfig
+
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(certPEM)
+	for _, c := range []struct {
+		name string
+		conf *tls.Config
+	}{
+		{"autorité connue", &tls.Config{RootCAs: pool}},
+		{"autorité inconnue", &tls.Config{}}, // autorités du système
+		{"TLS 1.1 au plus", &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS10, MaxVersion: tls.VersionTLS11}},
+	} {
+		client := &http.Client{Timeout: 5 * time.Second,
+			Transport: &http.Transport{TLSClientConfig: c.conf, ForceAttemptHTTP2: true}}
+		resp, err := client.Get("https://" + ln.Addr().String())
+		if err != nil {
+			fmt.Printf("%-18s refusé\n", c.name)
+			continue
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		fmt.Printf("%-18s %s, %s\n", c.name, tls.VersionName(resp.TLS.Version), body)
+	}
+}
+```
+
+Sortie :
+
+```
+autorité connue    TLS 1.3, HTTP/2.0
+autorité inconnue  refusé
+TLS 1.1 au plus    refusé
+```
+
 ### Le TLS mutuel (mTLS)
 
 Entre services, le **client** présente aussi un certificat, que le serveur vérifie :
@@ -64,6 +266,110 @@ jeton à faire circuler. C'est le socle des architectures « zéro confiance » 
 services (*service mesh*). La difficulté n'est pas le code mais l'**exploitation** : émettre, renouveler
 et révoquer les certificats de chaque service.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"fmt"
+	"io"
+	"log"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"time"
+)
+
+type authority struct {
+	cert *x509.Certificate
+	key  ed25519.PrivateKey
+}
+
+func newAuthority() *authority {
+	pub, key, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		panic(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "AC interne"},
+		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, key)
+	if err != nil {
+		panic(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		panic(err)
+	}
+	return &authority{cert, key}
+}
+
+// client signe un certificat de CLIENT au nom du service.
+func (a *authority) client(name string) tls.Certificate {
+	pub, key, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		panic(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: name},
+		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, a.cert, pub, a.key)
+	if err != nil {
+		panic(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+func main() {
+	ours, other := newAuthority(), newAuthority()
+	pool := x509.NewCertPool()
+	pool.AddCert(ours.cert)
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "bonjour, service ", r.TLS.PeerCertificates[0].Subject.CommonName)
+	}))
+	srv.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: pool}
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	srv.StartTLS()
+	defer srv.Close()
+
+	for _, c := range []struct {
+		name  string
+		certs []tls.Certificate
+	}{
+		{"signé par notre AC", []tls.Certificate{ours.client("facturation")}},
+		{"sans certificat", nil},
+		{"signé par une autre", []tls.Certificate{other.client("facturation")}}, // même nom, autre signature
+	} {
+		tr := srv.Client().Transport.(*http.Transport).Clone() // fait confiance au serveur de test
+		tr.TLSClientConfig.Certificates = c.certs
+		resp, err := (&http.Client{Transport: tr}).Get(srv.URL)
+		if err != nil {
+			fmt.Printf("%-20s connexion refusée\n", c.name)
+			continue
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		tr.CloseIdleConnections()
+		fmt.Printf("%-20s %s\n", c.name, body)
+	}
+}
+```
+
+Sortie :
+
+```
+signé par notre AC   bonjour, service facturation
+sans certificat      connexion refusée
+signé par une autre  connexion refusée
+```
+
 ### Le post-quantique, par défaut
 
 Un ordinateur quantique suffisamment puissant casserait les échanges de clés actuels (courbes
@@ -79,6 +385,60 @@ Go 1.27 négocie `X25519MLKEM768`, sans aucune configuration. `r.TLS.CurveID` (G
 vérifier. Les **signatures** des certificats, elles, restent le plus souvent classiques. Go 1.27 sait
 pourtant utiliser ML-DSA (post-quantique, FIPS 204) dans `crypto/x509` et, en TLS 1.3, dans `crypto/tls` :
 la migration dépend désormais des autorités de certification.
+
+Un client récent et un client ancien (qui ne connaît que les courbes classiques) face au même serveur : l'hybride est choisi quand les **deux** le proposent.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"crypto/tls"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+)
+
+func main() {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Println("  serveur :", tls.VersionName(r.TLS.Version), r.TLS.CurveID)
+	}))
+	defer srv.Close()
+
+	get := func(name string, curves ...tls.CurveID) {
+		fmt.Println(name)
+		tr := srv.Client().Transport.(*http.Transport).Clone()
+		tr.TLSClientConfig.CurvePreferences = curves // nil : les choix par défaut de Go
+		resp, err := (&http.Client{Transport: tr}).Get(srv.URL)
+		if err != nil {
+			fmt.Println("  erreur :", err)
+			return
+		}
+		resp.Body.Close()
+		tr.CloseIdleConnections()
+		switch resp.TLS.CurveID {
+		case tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024:
+			fmt.Println("  hybride : une capture d'aujourd'hui résiste à un futur ordinateur quantique")
+		default:
+			fmt.Println("  classique seulement")
+		}
+	}
+	get("client par défaut")
+	get("client ancien", tls.X25519)
+}
+```
+
+Sortie :
+
+```
+client par défaut
+  serveur : TLS 1.3 X25519MLKEM768
+  hybride : une capture d'aujourd'hui résiste à un futur ordinateur quantique
+client ancien
+  serveur : TLS 1.3 X25519
+  classique seulement
+```
 
 ### La mise à niveau de connexion
 
@@ -103,6 +463,99 @@ Après `Hijack`, le serveur HTTP n'est plus responsable de rien : ni délais, ni
 gracieux (`Shutdown` ignore les connexions détournées, leçon 7). Côté client, après un 101, `resp.Body`
 implémente aussi `io.Writer` : c'est un canal dans les deux sens.
 
+Après `Hijack`, trois choses à savoir : `w` ne sert plus, `brw` peut déjà contenir des octets lus d'avance, et `Shutdown` ignore cette connexion.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"time"
+)
+
+func countdown(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Upgrade") != "compte/1" {
+		w.Header().Set("Upgrade", "compte/1")
+		http.Error(w, "protocole compte/1 attendu", http.StatusUpgradeRequired)
+		return
+	}
+	conn, brw, err := http.NewResponseController(w).Hijack()
+	if err != nil {
+		http.Error(w, "détournement impossible", http.StatusInternalServerError)
+		return
+	}
+	defer conn.Close()                                // à nous de fermer…
+	conn.SetDeadline(time.Now().Add(5 * time.Second)) // … et de borner
+	_, err = w.Write([]byte("x"))
+	fmt.Println("serveur, w.Write :", errors.Is(err, http.ErrHijacked))
+
+	brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: compte/1\r\n\r\n")
+	brw.Flush()
+	for { // une ligne reçue, une ligne rendue
+		line, err := brw.ReadString('\n') // brw, pas conn : des octets peuvent déjà être dans son buffer
+		if err != nil {
+			return
+		}
+		fmt.Fprintf(brw, "%d octets\n", len(line)-1)
+		brw.Flush()
+	}
+}
+
+func main() {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(countdown))
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0) // le serveur signale aussi l'écriture fautive dans son journal
+	srv.Start()
+	resp, err := http.Get(srv.URL)
+	if err != nil {
+		panic(err)
+	}
+	resp.Body.Close()
+	fmt.Println("sans Upgrade :", resp.Status)
+
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		panic(err)
+	}
+	defer conn.Close()
+	// La première ligne part dans le même envoi que la requête.
+	fmt.Fprint(conn, "GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: compte/1\r\n\r\nbonjour\n")
+	r := bufio.NewReader(conn)
+	resp, err = http.ReadResponse(r, nil)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println("avec Upgrade :", resp.Status)
+	line, _ := r.ReadString('\n')
+	fmt.Print("client : ", line)
+
+	fmt.Println("Shutdown :", srv.Config.Shutdown(context.Background()))
+	fmt.Fprint(conn, "toujours là\n")
+	line, _ = r.ReadString('\n')
+	fmt.Print("client, après Shutdown : ", line)
+}
+```
+
+Sortie :
+
+```
+sans Upgrade : 426 Upgrade Required
+serveur, w.Write : true
+avec Upgrade : 101 Switching Protocols
+client : 7 octets
+Shutdown : <nil>
+client, après Shutdown : 12 octets
+```
+
 ### Les WebSockets
 
 Le protocole WebSocket (RFC 6455) ajoute à ce mécanisme une poignée de main avec un en-tête de
@@ -116,6 +569,76 @@ taille des messages, poser des délais, envoyer des *pings*.
 Si le serveur seul doit pousser des données (notifications, progression), les **Server-Sent Events**
 suffisent : une réponse HTTP ordinaire en `text/event-stream`, streamée avec `Flush` (leçon 2), sans
 mise à niveau.
+
+Ce que fait une bibliothèque, sur les deux exemples donnés par la RFC 6455 elle-même : la réponse à la poignée de main (section 1.3) et une trame masquée (section 5.7). C'est pour comprendre ; en production, on utilise la bibliothèque.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"crypto/sha1"
+	"encoding/base64"
+	"errors"
+	"fmt"
+)
+
+// accept prouve au client que le serveur a compris la demande. (SHA-1 n'a ici aucun rôle de sécurité.)
+func accept(key string) string {
+	sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")) // constante fixée par la RFC
+	return base64.StdEncoding.EncodeToString(sum[:])
+}
+
+// decode lit une trame courte (moins de 126 octets).
+func decode(b []byte) (final bool, opcode byte, payload []byte, err error) {
+	if len(b) < 2 {
+		return false, 0, nil, errors.New("trame incomplète")
+	}
+	final, opcode = b[0]&0x80 != 0, b[0]&0x0f
+	masked, n := b[1]&0x80 != 0, int(b[1]&0x7f)
+	if n > 125 {
+		return false, 0, nil, errors.New("longueur étendue : non traitée ici")
+	}
+	b = b[2:]
+	if !masked {
+		if len(b) < n {
+			return false, 0, nil, errors.New("trame incomplète")
+		}
+		return final, opcode, b[:n], nil
+	}
+	if len(b) < 4+n {
+		return false, 0, nil, errors.New("trame incomplète")
+	}
+	mask, data := b[:4], b[4:4+n]
+	payload = make([]byte, n)
+	for i := range data {
+		payload[i] = data[i] ^ mask[i%4]
+	}
+	return final, opcode, payload, nil
+}
+
+func main() {
+	fmt.Println("Sec-WebSocket-Accept:", accept("dGhlIHNhbXBsZSBub25jZQ=="))
+	for _, frame := range [][]byte{
+		{0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f},                         // serveur → client
+		{0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58}, // client → serveur : masquée
+		{0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f},                         // coupée
+	} {
+		final, opcode, payload, err := decode(frame)
+		fmt.Printf("finale=%t type=%d %q %v\n", final, opcode, payload, err)
+	}
+}
+```
+
+Sortie :
+
+```
+Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+finale=true type=1 "Hello" <nil>
+finale=true type=1 "Hello" <nil>
+finale=false type=0 "" trame incomplète
+```
 
 ## Exemple
 
@@ -392,6 +915,60 @@ secure_test.go:45: bonjour service-facturation (TLS 1.3, échange X25519MLKEM768
 7. **WebSocket sans vérification de l'`Origin`.**
 8. **WebSocket là où des Server-Sent Events suffisent.**
 
+Erreur 1 : un imposteur, avec son propre certificat, prend la place du serveur.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+)
+
+func main() {
+	impostor := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Println("  l'imposteur lit :", r.Header.Get("Authorization"))
+	}))
+	impostor.Config.ErrorLog = log.New(io.Discard, "", 0)
+	impostor.StartTLS() // certificat que rien ne relie à une autorité connue
+	defer impostor.Close()
+
+	for _, skip := range []bool{false, true} {
+		fmt.Println("InsecureSkipVerify:", skip)
+		client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: skip}}}
+		req, err := http.NewRequest("GET", impostor.URL, nil)
+		if err != nil {
+			panic(err)
+		}
+		req.Header.Set("Authorization", "Bearer secret")
+		resp, err := client.Do(req)
+		if err != nil {
+			_, unknown := errors.AsType[x509.UnknownAuthorityError](err)
+			fmt.Println("  refusé avant tout envoi, autorité inconnue :", unknown)
+			continue
+		}
+		resp.Body.Close()
+	}
+}
+```
+
+Sortie :
+
+```
+InsecureSkipVerify: false
+  refusé avant tout envoi, autorité inconnue : true
+InsecureSkipVerify: true
+  l'imposteur lit : Bearer secret
+```
+
 ## Bonnes pratiques Go
 
 - Garder les valeurs par défaut de `crypto/tls` ; au plus `MinVersion: tls.VersionTLS12` ou `13`.
@@ -399,6 +976,88 @@ secure_test.go:45: bonjour service-facturation (TLS 1.3, échange X25519MLKEM768
 - mTLS entre services, avec rotation automatique des certificats.
 - Tests avec `httptest.NewTLSServer` ou une PKI de test générée en mémoire.
 - Une bibliothèque éprouvée pour les WebSockets ; délais, tailles et origines contrôlés.
+
+Erreur 4 évitée par un test : surveiller l'échéance des certificats, à partir de ce que le serveur présente réellement.
+
+#### Programme complet
+
+```go
+// Fichier : expiry.go
+package expiry
+
+import (
+	"crypto/tls"
+	"fmt"
+	"time"
+)
+
+// Check rend une erreur si un des certificats présentés expire dans moins de margin.
+func Check(state *tls.ConnectionState, now time.Time, margin time.Duration) error {
+	if state == nil {
+		return fmt.Errorf("connexion sans TLS")
+	}
+	for _, c := range state.PeerCertificates {
+		if left := c.NotAfter.Sub(now); left < margin {
+			return fmt.Errorf("certificat %v : %v avant expiration, minimum %v", c.Subject, left, margin)
+		}
+	}
+	return nil
+}
+```
+
+```go
+// Fichier : expiry_test.go
+package expiry
+
+import (
+	"crypto/tls"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+)
+
+func TestCheck(t *testing.T) {
+	srv := httptest.NewTLSServer(http.NotFoundHandler())
+	defer srv.Close()
+	resp, err := srv.Client().Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.TLS.Version != tls.VersionTLS13 {
+		t.Errorf("version %s", tls.VersionName(resp.TLS.Version))
+	}
+	end := srv.Certificate().NotAfter
+	const month = 30 * 24 * time.Hour
+	for _, tt := range []struct {
+		name    string
+		now     time.Time
+		wantErr bool
+	}{
+		{"deux mois avant", end.Add(-2 * month), false},
+		{"une semaine avant", end.Add(-7 * 24 * time.Hour), true},
+		{"expiré", end.Add(time.Hour), true},
+	} {
+		if err := Check(resp.TLS, tt.now, month); (err != nil) != tt.wantErr {
+			t.Errorf("%s : %v", tt.name, err)
+		}
+	}
+	if Check(nil, end, month) == nil {
+		t.Error("HTTP en clair accepté")
+	}
+}
+```
+
+Sortie :
+
+```
+$ go test -v .
+=== RUN   TestCheck
+--- PASS: TestCheck (0.05s)
+PASS
+ok  	exemple	(cached)
+```
 
 ## Ce que je dois retenir
 

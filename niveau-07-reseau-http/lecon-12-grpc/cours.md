@@ -35,6 +35,92 @@ le nom. D'où les règles d'évolution : on peut **ajouter** des champs, **renom
 casser le format binaire (le JSON et le code Go généré, eux, changent), mais **jamais réutiliser** un numéro ni changer le type d'un champ existant (on marque les
 anciens numéros `reserved`). Un champ absent vaut sa zéro-valeur, comme en Go.
 
+Sans rien générer : le paquet officiel `protowire` écrit et lit les octets d'un message. On y voit que seul le **numéro** voyage, jamais le nom.
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple
+
+go 1.27
+
+require google.golang.org/protobuf v1.36.11
+```
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+
+	"google.golang.org/protobuf/encoding/protowire"
+)
+
+// encode écrit : sku = 1 (string), price_cents = 3 (int64), et description = 5 si elle est fournie.
+func encode(sku string, price uint64, description string) []byte {
+	b := protowire.AppendTag(nil, 1, protowire.BytesType)
+	b = protowire.AppendString(b, sku)
+	b = protowire.AppendTag(b, 3, protowire.VarintType)
+	b = protowire.AppendVarint(b, price)
+	if description != "" { // en proto3, une valeur zéro n'est pas envoyée
+		b = protowire.AppendTag(b, 5, protowire.BytesType)
+		b = protowire.AppendString(b, description)
+	}
+	return b
+}
+
+// decode est un ANCIEN lecteur : il connaît 1, 3 et 4, et saute le reste.
+func decode(b []byte) (sku string, price, stock uint64, err error) {
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return "", 0, 0, protowire.ParseError(n)
+		}
+		b = b[n:]
+		switch {
+		case num == 1 && typ == protowire.BytesType:
+			sku, n = protowire.ConsumeString(b)
+		case num == 3 && typ == protowire.VarintType:
+			price, n = protowire.ConsumeVarint(b)
+		case num == 4 && typ == protowire.VarintType:
+			stock, n = protowire.ConsumeVarint(b)
+		default:
+			n = protowire.ConsumeFieldValue(num, typ, b) // inconnu : sauté sans erreur
+		}
+		if n < 0 {
+			return "", 0, 0, protowire.ParseError(n)
+		}
+		b = b[n:]
+	}
+	return sku, price, stock, nil
+}
+
+func main() {
+	b := encode("KB-01", 4990, "")
+	j, _ := json.Marshal(map[string]any{"sku": "KB-01", "price_cents": 4990})
+	fmt.Printf("% x\n%d octets, contre %d en JSON\n", b, len(b), len(j))
+	fmt.Println(decode(b)) // stock absent : zéro
+
+	b = encode("KB-01", 4990, "clavier mécanique") // un écrivain plus récent
+	fmt.Println(decode(b))
+	_, _, _, err := decode(b[:4])
+	fmt.Println("message coupé :", err)
+}
+```
+
+Sortie :
+
+```
+0a 05 4b 42 2d 30 31 18 fe 26
+10 octets, contre 34 en JSON
+KB-01 4990 0 <nil>
+KB-01 4990 0 <nil>
+message coupé : unexpected EOF
+```
+
 ### Générer le code
 
 ```bash
@@ -51,6 +137,76 @@ Ils commencent par `// Code generated … DO NOT EDIT.` (N4 L8) et se **commiten
 remplace avantageusement `protoc` dans les projets réels (configuration, *lint* et détection des
 changements incompatibles du `.proto`).
 
+Pour essayer sans installer `protoc` : le module gRPC contient un service **déjà généré**, `grpc_health_v1` (le contrôle de santé standard : `Check`, unaire, et `Watch`, un flux). Tous les programmes qui suivent s'en servent ; votre propre code généré s'emploie de la même manière.
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple
+
+go 1.27
+
+require google.golang.org/grpc v1.82.0
+
+require (
+	golang.org/x/net v0.53.0 // indirect
+	golang.org/x/sys v0.43.0 // indirect
+	golang.org/x/text v0.36.0 // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20260414002931-afd174a4e478 // indirect
+	google.golang.org/protobuf v1.36.11 // indirect
+)
+```
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"fmt"
+
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+)
+
+// Vérifié à la compilation : mon type remplit-il l'interface générée ?
+type myServer struct {
+	healthpb.UnimplementedHealthServer
+}
+
+var _ healthpb.HealthServer = myServer{}
+
+func main() {
+	req := &healthpb.HealthCheckRequest{Service: "stock"} // une struct Go ordinaire, avec des accesseurs
+	fmt.Printf("%q\n", req.GetService())
+
+	var none *healthpb.HealthCheckRequest
+	fmt.Printf("accesseur sur nil : %q\n", none.GetService()) // none.Service paniquerait
+
+	status := healthpb.HealthCheckResponse_SERVING // un enum : un entier nommé
+	fmt.Println(int32(status), status)
+
+	// La description du service, produite elle aussi par le générateur.
+	desc := healthpb.Health_ServiceDesc
+	fmt.Print(desc.ServiceName, " :")
+	for _, m := range desc.Methods {
+		fmt.Print(" ", m.MethodName, " (unaire)")
+	}
+	for _, s := range desc.Streams {
+		fmt.Print(" ", s.StreamName, " (flux)")
+	}
+	fmt.Println()
+}
+```
+
+Sortie :
+
+```
+"stock"
+accesseur sur nil : ""
+1 SERVING
+grpc.health.v1.Health : Check (unaire) List (unaire) Watch (flux)
+```
+
 ### Le serveur
 
 On implémente l'interface générée en **embarquant** `UnimplementedInventoryServiceServer` : si le
@@ -63,6 +219,91 @@ inventoryv1.RegisterInventoryServiceServer(srv, impl)
 srv.Serve(lis)                 // lis : un net.Listener (leçon 10)
 ```
 
+Un vrai port, cette fois, et un arrêt gracieux : `GracefulStop` est le `Shutdown` de gRPC.
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple
+
+go 1.27
+
+require google.golang.org/grpc v1.82.0
+
+require (
+	golang.org/x/net v0.53.0 // indirect
+	golang.org/x/sys v0.43.0 // indirect
+	golang.org/x/text v0.36.0 // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20260414002931-afd174a4e478 // indirect
+	google.golang.org/protobuf v1.36.11 // indirect
+)
+```
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
+)
+
+type server struct {
+	healthpb.UnimplementedHealthServer // fournit les méthodes que nous n'écrivons pas
+}
+
+func (server) Check(_ context.Context, req *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
+	fmt.Println("  serveur : Check", req.GetService())
+	return &healthpb.HealthCheckResponse{Status: healthpb.HealthCheckResponse_SERVING}, nil
+}
+
+func main() {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	srv := grpc.NewServer()
+	healthpb.RegisterHealthServer(srv, server{})
+	served := make(chan error)
+	go func() { served <- srv.Serve(lis) }()
+
+	// NewClient ne se connecte pas encore : la connexion s'ouvre au premier appel, puis elle est réutilisée.
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		panic(err)
+	}
+	defer conn.Close()
+	client := healthpb.NewHealthClient(conn)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resp, err := client.Check(ctx, &healthpb.HealthCheckRequest{Service: "stock"})
+	fmt.Println(resp.GetStatus(), err)
+	_, err = client.List(ctx, &healthpb.HealthListRequest{}) // méthode du contrat, absente de notre type
+	fmt.Println("List :", status.Code(err))
+
+	srv.GracefulStop() // attend la fin des appels en cours
+	fmt.Println("Serve :", <-served)
+}
+```
+
+Sortie :
+
+```
+  serveur : Check stock
+SERVING <nil>
+List : Unimplemented
+Serve : <nil>
+```
+
 ### Les erreurs : des codes, pas des statuts HTTP
 
 Une méthode rend une `error` construite avec `status.Error(codes.X, msg)`. Les codes correspondent aux
@@ -72,11 +313,226 @@ réessayable), `DeadlineExceeded` (504), `Internal` (500). Côté client : `stat
 qu'en HTTP : la traduction erreur métier → code se fait **à un seul endroit**, et aucun détail interne ne
 sort.
 
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple
+
+go 1.27
+
+require google.golang.org/grpc v1.82.0
+
+require (
+	golang.org/x/net v0.53.0 // indirect
+	golang.org/x/sys v0.43.0 // indirect
+	golang.org/x/text v0.36.0 // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20260414002931-afd174a4e478 // indirect
+	google.golang.org/protobuf v1.36.11 // indirect
+)
+```
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+)
+
+var (
+	errUnknown = errors.New("service inconnu") // erreurs du domaine
+	errBusy    = errors.New("trop de demandes")
+)
+
+// toStatus est le seul endroit où une erreur métier devient un code.
+func toStatus(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, errUnknown):
+		return status.Error(codes.NotFound, "service inconnu")
+	case errors.Is(err, errBusy):
+		return status.Error(codes.ResourceExhausted, "réessayez plus tard")
+	default:
+		return status.Error(codes.Internal, "erreur interne") // le détail va au journal, pas au client
+	}
+}
+
+func lookup(name string) error {
+	switch name {
+	case "stock":
+		return nil
+	case "charge":
+		return fmt.Errorf("file pleine : %w", errBusy)
+	case "panne":
+		return errors.New("dial tcp 10.0.3.7:5432: connection refused")
+	}
+	return fmt.Errorf("recherche de %q : %w", name, errUnknown)
+}
+
+type server struct {
+	healthpb.UnimplementedHealthServer
+}
+
+func (server) Check(_ context.Context, req *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
+	if err := lookup(req.GetService()); err != nil {
+		return nil, toStatus(err)
+	}
+	return &healthpb.HealthCheckResponse{Status: healthpb.HealthCheckResponse_SERVING}, nil
+}
+
+// start sert s en mémoire et rend un client. (bufconn est expliqué plus bas.)
+func start(s healthpb.HealthServer, opts ...grpc.ServerOption) (healthpb.HealthClient, func()) {
+	lis := bufconn.Listen(1 << 20)
+	srv := grpc.NewServer(opts...)
+	healthpb.RegisterHealthServer(srv, s)
+	go srv.Serve(lis)
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		panic(err)
+	}
+	return healthpb.NewHealthClient(conn), func() { conn.Close(); srv.Stop() }
+}
+
+func main() {
+	client, stop := start(server{})
+	defer stop()
+	for _, name := range []string{"stock", "xyz", "charge", "panne"} {
+		_, err := client.Check(context.Background(), &healthpb.HealthCheckRequest{Service: name})
+		st, _ := status.FromError(err) // code et message ; Code(nil) vaut OK
+		fmt.Printf("%-7s %-18v %q\n", name, st.Code(), st.Message())
+	}
+}
+```
+
+Sortie :
+
+```
+stock   OK                 ""
+xyz     NotFound           "service inconnu"
+charge  ResourceExhausted  "réessayez plus tard"
+panne   Internal           "erreur interne"
+```
+
 ### Le contexte traverse gRPC
 
 Le client passe un `context.Context` à chaque appel ; son **échéance** est transmise au serveur dans la
 requête, et son annulation interrompt l'appel des deux côtés. Tout ce que la leçon 7 a dit du contexte
 de bout en bout s'applique, sans code supplémentaire.
+
+Contrairement à HTTP (leçon 7), l'échéance elle-même est transmise : le serveur sait combien de temps il lui reste. (Le dépassement est l'exercice E3 ; ici, le client **annule**.)
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple
+
+go 1.27
+
+require google.golang.org/grpc v1.82.0
+
+require (
+	golang.org/x/net v0.53.0 // indirect
+	golang.org/x/sys v0.43.0 // indirect
+	golang.org/x/text v0.36.0 // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20260414002931-afd174a4e478 // indirect
+	google.golang.org/protobuf v1.36.11 // indirect
+)
+```
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+)
+
+type server struct {
+	healthpb.UnimplementedHealthServer
+	gone chan error
+}
+
+func (s server) Check(ctx context.Context, req *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
+	if d, ok := ctx.Deadline(); ok {
+		fmt.Println("  serveur : il reste", time.Until(d).Round(time.Second))
+	} else {
+		fmt.Println("  serveur : aucune échéance")
+	}
+	if req.GetService() == "lent" {
+		<-ctx.Done()
+		s.gone <- ctx.Err()
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
+	return &healthpb.HealthCheckResponse{}, nil
+}
+
+// start sert s en mémoire et rend un client. (bufconn est expliqué plus bas.)
+func start(s healthpb.HealthServer, opts ...grpc.ServerOption) (healthpb.HealthClient, func()) {
+	lis := bufconn.Listen(1 << 20)
+	srv := grpc.NewServer(opts...)
+	healthpb.RegisterHealthServer(srv, s)
+	go srv.Serve(lis)
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		panic(err)
+	}
+	return healthpb.NewHealthClient(conn), func() { conn.Close(); srv.Stop() }
+}
+
+func main() {
+	s := server{gone: make(chan error, 1)}
+	client, stop := start(s)
+	defer stop()
+
+	client.Check(context.Background(), &healthpb.HealthCheckRequest{})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	client.Check(ctx, &healthpb.HealthCheckRequest{})
+
+	time.AfterFunc(100*time.Millisecond, cancel)
+	_, err := client.Check(ctx, &healthpb.HealthCheckRequest{Service: "lent"})
+	fmt.Println("client :", status.Code(err), status.Code(err) == codes.Canceled)
+	fmt.Println("serveur prévenu :", <-s.gone)
+}
+```
+
+Sortie :
+
+```
+  serveur : aucune échéance
+  serveur : il reste 30s
+  serveur : il reste 30s
+client : Canceled true
+serveur prévenu : context canceled
+```
 
 ### Le streaming
 
@@ -90,16 +546,319 @@ de bout en bout s'applique, sans code supplémentaire.
 Côté serveur, `stream.Send` envoie ; côté client, `stream.Recv` reçoit jusqu'à `io.EOF`, la fin normale
 du flux.
 
+Un flux serveur sans fin prévue : c'est le client qui décide de s'arrêter, en annulant son contexte. (Les flux bidirectionnels sont le sujet du défi.)
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple
+
+go 1.27
+
+require google.golang.org/grpc v1.82.0
+
+require (
+	golang.org/x/net v0.53.0 // indirect
+	golang.org/x/sys v0.43.0 // indirect
+	golang.org/x/text v0.36.0 // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20260414002931-afd174a4e478 // indirect
+	google.golang.org/protobuf v1.36.11 // indirect
+)
+```
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+)
+
+type server struct {
+	healthpb.UnimplementedHealthServer
+	ended chan error
+}
+
+func (s server) Watch(req *healthpb.HealthCheckRequest, stream grpc.ServerStreamingServer[healthpb.HealthCheckResponse]) error {
+	for i := 0; ; i++ {
+		if req.GetService() == "fini" && i == 2 {
+			return nil // le client recevra io.EOF
+		}
+		// Send peut bloquer : si le client ne lit pas, le contrôle de flux freine le serveur.
+		if err := stream.Send(&healthpb.HealthCheckResponse{Status: healthpb.HealthCheckResponse_ServingStatus(i % 3)}); err != nil {
+			s.ended <- stream.Context().Err()
+			return err
+		}
+	}
+}
+
+// start sert s en mémoire et rend un client. (bufconn est expliqué plus bas.)
+func start(s healthpb.HealthServer, opts ...grpc.ServerOption) (healthpb.HealthClient, func()) {
+	lis := bufconn.Listen(1 << 20)
+	srv := grpc.NewServer(opts...)
+	healthpb.RegisterHealthServer(srv, s)
+	go srv.Serve(lis)
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		panic(err)
+	}
+	return healthpb.NewHealthClient(conn), func() { conn.Close(); srv.Stop() }
+}
+
+func main() {
+	s := server{ended: make(chan error, 1)}
+	client, stop := start(s)
+	defer stop()
+
+	stream, err := client.Watch(context.Background(), &healthpb.HealthCheckRequest{Service: "fini"})
+	if err != nil {
+		panic(err)
+	}
+	for {
+		ev, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			fmt.Println("fin normale")
+			break
+		}
+		if err != nil {
+			panic(err)
+		}
+		fmt.Println("reçu", ev.GetStatus())
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	stream, err = client.Watch(ctx, &healthpb.HealthCheckRequest{Service: "infini"})
+	if err != nil {
+		panic(err)
+	}
+	for range 3 {
+		if _, err := stream.Recv(); err != nil {
+			panic(err)
+		}
+	}
+	cancel() // abandonner un flux sans l'annuler laisserait fuir ses ressources
+	fmt.Println("serveur arrêté :", <-s.ended)
+	for err == nil { // vider ce qui était déjà arrivé
+		_, err = stream.Recv()
+	}
+	fmt.Println("client :", status.Code(err) == codes.Canceled)
+}
+```
+
+Sortie :
+
+```
+reçu UNKNOWN
+reçu SERVING
+fin normale
+serveur arrêté : context canceled
+client : true
+```
+
 ### Les intercepteurs
 
 L'équivalent des middlewares (leçon 3) : une fonction qui enveloppe chaque appel, pour la
 journalisation, l'authentification (lire les métadonnées, l'équivalent des en-têtes), les métriques,
 le traçage (niveau 12), la récupération de panique. Unaires et de flux, côté serveur et côté client.
 
+Un intercepteur de chaque côté : le client ajoute une métadonnée (l'équivalent d'un en-tête), le serveur la lit et mesure. L'authentification et la récupération de panique sont l'exercice intermédiaire.
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple
+
+go 1.27
+
+require google.golang.org/grpc v1.82.0
+
+require (
+	golang.org/x/net v0.53.0 // indirect
+	golang.org/x/sys v0.43.0 // indirect
+	golang.org/x/text v0.36.0 // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20260414002931-afd174a4e478 // indirect
+	google.golang.org/protobuf v1.36.11 // indirect
+)
+```
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"context"
+	"fmt"
+	"net"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+)
+
+type server struct {
+	healthpb.UnimplementedHealthServer
+}
+
+func (server) Check(context.Context, *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
+	fmt.Println("    méthode")
+	return &healthpb.HealthCheckResponse{}, nil
+}
+
+// named trace l'ordre, comme les middlewares de la leçon 3.
+func named(name string) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+		md, _ := metadata.FromIncomingContext(ctx)
+		fmt.Println("  "+name, "avant", info.FullMethod, md.Get("x-langue"))
+		resp, err := next(ctx, req)
+		fmt.Println("  "+name, "après", status.Code(err))
+		return resp, err
+	}
+}
+
+func withLang(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, next grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	ctx = metadata.AppendToOutgoingContext(ctx, "x-langue", "fr")
+	return next(ctx, method, req, reply, cc, opts...)
+}
+
+func main() {
+	lis := bufconn.Listen(1 << 20)
+	srv := grpc.NewServer(grpc.ChainUnaryInterceptor(named("A"), named("B"))) // le premier est à l'extérieur
+	healthpb.RegisterHealthServer(srv, server{})
+	go srv.Serve(lis)
+	defer srv.Stop()
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithUnaryInterceptor(withLang),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		panic(err)
+	}
+	defer conn.Close()
+	_, err = healthpb.NewHealthClient(conn).Check(context.Background(), &healthpb.HealthCheckRequest{})
+	fmt.Println("client :", err)
+}
+```
+
+Sortie :
+
+```
+  A avant /grpc.health.v1.Health/Check [fr]
+  B avant /grpc.health.v1.Health/Check [fr]
+    méthode
+  B après OK
+  A après OK
+client : <nil>
+```
+
 ### Tester sans réseau : `bufconn`
 
 `google.golang.org/grpc/test/bufconn` fournit un `net.Listener` **en mémoire** : le vrai serveur et le
 vrai client, sans port ni réseau. C'est l'équivalent gRPC de `httptest`.
+
+Le module fournit aussi une implémentation toute faite du service de santé (`grpc/health`) : on la teste ici comme on testerait la vôtre.
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple
+
+go 1.27
+
+require google.golang.org/grpc v1.82.0
+
+require (
+	golang.org/x/net v0.53.0 // indirect
+	golang.org/x/sys v0.43.0 // indirect
+	golang.org/x/text v0.36.0 // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20260414002931-afd174a4e478 // indirect
+	google.golang.org/protobuf v1.36.11 // indirect
+)
+```
+
+```go
+// Fichier : health_test.go
+package health_test
+
+import (
+	"context"
+	"net"
+	"testing"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+)
+
+func newClient(t *testing.T, impl healthpb.HealthServer) healthpb.HealthClient {
+	t.Helper()
+	lis := bufconn.Listen(1 << 20) // un net.Listener en mémoire
+	srv := grpc.NewServer()
+	healthpb.RegisterHealthServer(srv, impl)
+	go srv.Serve(lis)
+	t.Cleanup(srv.Stop)
+	conn, err := grpc.NewClient("passthrough:///bufnet", // passthrough : pas de résolution DNS
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return healthpb.NewHealthClient(conn)
+}
+
+func TestHealth(t *testing.T) {
+	impl := health.NewServer()
+	impl.SetServingStatus("stock", healthpb.HealthCheckResponse_NOT_SERVING)
+	c := newClient(t, impl)
+	for _, tt := range []struct {
+		service string
+		want    healthpb.HealthCheckResponse_ServingStatus
+		code    codes.Code
+	}{
+		{"", healthpb.HealthCheckResponse_SERVING, codes.OK}, // "" : le serveur dans son ensemble
+		{"stock", healthpb.HealthCheckResponse_NOT_SERVING, codes.OK},
+		{"inconnu", healthpb.HealthCheckResponse_UNKNOWN, codes.NotFound},
+	} {
+		resp, err := c.Check(t.Context(), &healthpb.HealthCheckRequest{Service: tt.service})
+		if resp.GetStatus() != tt.want || status.Code(err) != tt.code {
+			t.Errorf("%q : %v, %v", tt.service, resp.GetStatus(), err)
+		}
+	}
+}
+```
+
+Sortie :
+
+```
+$ go test -v .
+=== RUN   TestHealth
+--- PASS: TestHealth (0.00s)
+PASS
+ok  	exemple	(cached)
+```
 
 ### REST ou gRPC ?
 
@@ -114,6 +873,111 @@ vrai client, sans port ni réseau. C'est l'équivalent gRPC de `httptest`.
 Règle raisonnable : **REST pour ce qui est public, gRPC entre services internes** quand le contrat typé
 ou le streaming apportent quelque chose. Les deux peuvent coexister (`grpc-gateway` expose un service
 gRPC en REST).
+
+Le même résultat, servi des deux manières par la même logique : c'est la façade qui change.
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple
+
+go 1.27
+
+require (
+	google.golang.org/grpc v1.82.0
+	google.golang.org/protobuf v1.36.11
+)
+
+require (
+	golang.org/x/net v0.53.0 // indirect
+	golang.org/x/sys v0.43.0 // indirect
+	golang.org/x/text v0.36.0 // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20260414002931-afd174a4e478 // indirect
+)
+```
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/proto"
+)
+
+// ready est la logique métier : ni HTTP, ni gRPC.
+func ready(service string) bool { return service == "stock" }
+
+func rest(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]bool{"ready": ready(r.PathValue("name"))})
+}
+
+type server struct {
+	healthpb.UnimplementedHealthServer
+}
+
+func (server) Check(_ context.Context, req *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
+	s := healthpb.HealthCheckResponse_NOT_SERVING
+	if ready(req.GetService()) {
+		s = healthpb.HealthCheckResponse_SERVING
+	}
+	return &healthpb.HealthCheckResponse{Status: s}, nil
+}
+
+// start sert s en mémoire et rend un client. (bufconn est expliqué plus bas.)
+func start(s healthpb.HealthServer, opts ...grpc.ServerOption) (healthpb.HealthClient, func()) {
+	lis := bufconn.Listen(1 << 20)
+	srv := grpc.NewServer(opts...)
+	healthpb.RegisterHealthServer(srv, s)
+	go srv.Serve(lis)
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		panic(err)
+	}
+	return healthpb.NewHealthClient(conn), func() { conn.Close(); srv.Stop() }
+}
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/services/{name}/health", rest)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/services/stock/health", nil))
+	fmt.Printf("REST : %d octets, lisibles : %s", rec.Body.Len(), rec.Body)
+
+	client, stop := start(server{})
+	defer stop()
+	resp, err := client.Check(context.Background(), &healthpb.HealthCheckRequest{Service: "stock"})
+	if err != nil {
+		panic(err)
+	}
+	b, err := proto.Marshal(resp)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("gRPC : %d octets, à décoder : % x → %v\n", len(b), b, resp.GetStatus()) // charge seule, sans l'enveloppe
+}
+```
+
+Sortie :
+
+```
+REST : 15 octets, lisibles : {"ready":true}
+gRPC : 2 octets, à décoder : 08 01 → SERVING
+```
 
 ## Exemple
 
@@ -352,6 +1216,7 @@ require (
 | `stream.Send` et `stream.Context()` | Un flux respecte aussi l'annulation du client. |
 | `Logging` | Un intercepteur unaire : `info.FullMethod` donne `/paquet.Service/Méthode`. |
 | `bufconn` + `passthrough:///bufnet` | Le vrai client parle au vrai serveur, en mémoire. |
+| `items` sans verrou | La map et les articles ne sont que **lus** après `NewServer`. Dès qu'une méthode les modifie, il faut un verrou, et rendre une copie de l'article (voir le défi). |
 | `insecure.NewCredentials()` | Sans TLS : **seulement** en test. En production, `credentials.NewTLS` avec la configuration de la leçon 11, souvent en mTLS. |
 | `stream.Recv` jusqu'à `io.EOF` | La fin normale d'un flux serveur. |
 
@@ -366,6 +1231,74 @@ require (
 7. **Désactiver TLS en production** (`insecure`).
 8. **Ne pas commiter le code généré**, ou le modifier à la main.
 
+Erreur 5 : un serveur injoignable. Sans échéance, avec `WaitForReady`, l'appel n'aurait pas de fin ; avec une échéance, on obtient un code exploitable.
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple
+
+go 1.27
+
+require google.golang.org/grpc v1.82.0
+
+require (
+	golang.org/x/net v0.53.0 // indirect
+	golang.org/x/sys v0.43.0 // indirect
+	golang.org/x/text v0.36.0 // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20260414002931-afd174a4e478 // indirect
+	google.golang.org/protobuf v1.36.11 // indirect
+)
+```
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
+)
+
+func main() {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	addr := lis.Addr().String()
+	lis.Close() // plus personne n'écoute à cette adresse
+
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	fmt.Println("NewClient ne vérifie rien :", err)
+	defer conn.Close()
+	client := healthpb.NewHealthClient(conn)
+
+	_, err = client.Check(context.Background(), &healthpb.HealthCheckRequest{})
+	fmt.Println("par défaut      :", status.Code(err)) // échec rapide
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_, err = client.Check(ctx, &healthpb.HealthCheckRequest{}, grpc.WaitForReady(true)) // attend que le serveur revienne
+	fmt.Println("avec WaitForReady :", status.Code(err))
+}
+```
+
+Sortie :
+
+```
+NewClient ne vérifie rien : <nil>
+par défaut      : Unavailable
+avec WaitForReady : DeadlineExceeded
+```
+
 ## Bonnes pratiques Go
 
 - Le `.proto` est le contrat : versionné dans le chemin du paquet, numéros jamais réutilisés (`reserved`).
@@ -373,6 +1306,102 @@ require (
 - Erreurs métier traduites en codes gRPC à un seul endroit.
 - Contexte avec échéance sur chaque appel ; TLS (mTLS) entre services.
 - Intercepteurs pour les préoccupations transverses ; tests avec `bufconn`.
+
+Une échéance par défaut, posée une fois par un intercepteur client : aucun appel ne peut l'oublier.
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple
+
+go 1.27
+
+require google.golang.org/grpc v1.82.0
+
+require (
+	golang.org/x/net v0.53.0 // indirect
+	golang.org/x/sys v0.43.0 // indirect
+	golang.org/x/text v0.36.0 // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20260414002931-afd174a4e478 // indirect
+	google.golang.org/protobuf v1.36.11 // indirect
+)
+```
+
+```go
+// Fichier : deadline.go
+package deadline
+
+import (
+	"context"
+	"time"
+
+	"google.golang.org/grpc"
+)
+
+// Default borne les appels qui n'ont pas d'échéance ; il respecte celle de l'appelant s'il en a une.
+func Default(d time.Duration) grpc.UnaryClientInterceptor {
+	return func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, next grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if _, ok := ctx.Deadline(); !ok {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, d)
+			defer cancel()
+		}
+		return next(ctx, method, req, reply, cc, opts...)
+	}
+}
+```
+
+```go
+// Fichier : deadline_test.go
+package deadline
+
+import (
+	"context"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"google.golang.org/grpc"
+)
+
+// Un intercepteur est une fonction : on le teste en l'appelant, sans serveur.
+func TestDefault(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) { // horloge virtuelle : des durées exactes
+		var left time.Duration
+		next := func(ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+			d, ok := ctx.Deadline()
+			if !ok {
+				t.Error("aucune échéance")
+			}
+			left = time.Until(d)
+			return nil
+		}
+		mw := Default(5 * time.Second)
+
+		mw(t.Context(), "/svc/M", nil, nil, nil, next)
+		if left != 5*time.Second {
+			t.Errorf("par défaut : %v", left)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		mw(ctx, "/svc/M", nil, nil, nil, next)
+		if left != time.Second {
+			t.Errorf("celle de l'appelant : %v", left)
+		}
+	})
+}
+```
+
+Sortie :
+
+```
+$ go test -v .
+=== RUN   TestDefault
+--- PASS: TestDefault (0.00s)
+PASS
+ok  	exemple	(cached)
+```
 
 ## Ce que je dois retenir
 

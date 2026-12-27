@@ -35,6 +35,67 @@ Une action qui n'entre pas dans ce moule (« archiver », « envoyer ») se mod�
 changement d'état (`PATCH /v1/tasks/42` avec `{"archived": true}`), soit comme une sous-ressource
 créée (`POST /v1/invoices/9/sendings`). C'est un choix à faire **une fois** et à appliquer partout.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+)
+
+func main() {
+	mux := http.NewServeMux()
+	route := func(pattern string, status int, does string) {
+		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+			if status == http.StatusCreated {
+				w.Header().Set("Location", r.URL.Path+"/43")
+			}
+			w.WriteHeader(status)
+			if status != http.StatusNoContent {
+				fmt.Fprint(w, does)
+			}
+		})
+	}
+	// Un nom, plusieurs verbes : la même URL sert à lire, remplacer, modifier et supprimer.
+	route("GET /v1/tasks", 200, "liste")
+	route("POST /v1/tasks", 201, "créée")
+	route("GET /v1/tasks/{id}", 200, "lue")
+	route("PUT /v1/tasks/{id}", 200, "remplacée")
+	route("PATCH /v1/tasks/{id}", 200, "modifiée")
+	route("DELETE /v1/tasks/{id}", 204, "")
+	route("GET /v1/projects/{pid}/tasks", 200, "tâches du projet") // sous-ressource
+	route("POST /v1/invoices/{id}/sendings", 201, "envoi créé")    // une action devenue ressource
+
+	for _, c := range [][2]string{
+		{"GET", "/v1/tasks"}, {"POST", "/v1/tasks"}, {"GET", "/v1/tasks/42"}, {"PUT", "/v1/tasks/42"},
+		{"PATCH", "/v1/tasks/42"}, {"DELETE", "/v1/tasks/42"}, {"GET", "/v1/projects/7/tasks"},
+		{"POST", "/v1/invoices/9/sendings"}, {"DELETE", "/v1/tasks"},
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(c[0], c[1], nil))
+		fmt.Printf("%-6s %-24s %d %-18.18s %s%s\n", c[0], c[1], rec.Code, rec.Body,
+			rec.Header().Get("Location"), rec.Header().Get("Allow"))
+	}
+}
+```
+
+Sortie :
+
+```
+GET    /v1/tasks                200 liste              
+POST   /v1/tasks                201 créée              /v1/tasks/43
+GET    /v1/tasks/42             200 lue                
+PUT    /v1/tasks/42             200 remplacée          
+PATCH  /v1/tasks/42             200 modifiée           
+DELETE /v1/tasks/42             204                    
+GET    /v1/projects/7/tasks     200 tâches du projet   
+POST   /v1/invoices/9/sendings  201 envoi créé         /v1/invoices/9/sendings/43
+DELETE /v1/tasks                405 Method Not Allowed GET, HEAD, POST
+```
+
 ### Méthodes sûres et idempotentes
 
 | Méthode | Sûre (ne modifie rien) | Idempotente (N appels = 1 appel) |
@@ -51,11 +112,146 @@ simple pour un client qui réessaie. Un `POST` renvoyé crée **deux** ressource
 (paiement), une **clé d'idempotence** fournie par le client (`Idempotency-Key`), que le serveur mémorise
 pour rejouer la même réponse (N5 L3, exercice du paiement ; niveau 10).
 
+Chaque opération est rejouée trois fois, comme le ferait un client qui n'a pas reçu la réponse.
+
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+type store struct {
+	items map[int]string
+	next  int
+}
+
+func (s *store) put(id int, v string) int { s.items[id] = v; return 200 }
+
+func (s *store) post(v string) int { s.next++; s.items[s.next] = v; return 201 }
+
+// del rend 404 au second appel : l'EFFET reste le même, donc DELETE reste idempotent.
+func (s *store) del(id int) int {
+	if _, ok := s.items[id]; !ok {
+		return 404
+	}
+	delete(s.items, id)
+	return 204
+}
+
+// appendTo est un PATCH « ajoute à la fin » : légal, mais pas idempotent.
+func (s *store) appendTo(id int, v string) int { s.items[id] += v; return 200 }
+
+func main() {
+	ops := []struct {
+		name string
+		do   func(*store) int
+	}{
+		{"PUT", func(s *store) int { return s.put(1, "relire") }},
+		{"DELETE", func(s *store) int { return s.del(1) }},
+		{"POST", func(s *store) int { return s.post("lire") }},
+		{"PATCH", func(s *store) int { return s.appendTo(1, "!") }},
+	}
+	for _, op := range ops {
+		s := &store{items: map[int]string{1: "lire"}, next: 1}
+		var codes []int
+		var after1 string
+		for i := range 3 {
+			codes = append(codes, op.do(s))
+			if i == 0 {
+				after1 = fmt.Sprint(s.items)
+			}
+		}
+		fmt.Printf("%-6s statuts %v, idempotent : %-5t %s → %s\n", op.name, codes, after1 == fmt.Sprint(s.items), after1, fmt.Sprint(s.items))
+	}
+}
+```
+
+Sortie :
+
+```
+PUT    statuts [200 200 200], idempotent : true  map[1:relire] → map[1:relire]
+DELETE statuts [204 404 404], idempotent : true  map[] → map[]
+POST   statuts [201 201 201], idempotent : false map[1:lire 2:lire] → map[1:lire 2:lire 3:lire 4:lire]
+PATCH  statuts [200 200 200], idempotent : false map[1:lire!] → map[1:lire!!!]
+```
+
 ### PATCH : distinguer « absent » de « zéro »
 
 `{"done": false}` et `{}` ne veulent pas dire la même chose : le premier change `done`, le second ne
 le touche pas. Décodé dans un `bool`, les deux donnent `false`. En Go, on utilise des **pointeurs**
 dans la struct de décodage : `nil` = champ absent, pointeur vers `false` = valeur fournie.
+
+Un cas à connaître : `{"done": null}` donne aussi un pointeur `nil`. Avec de simples pointeurs, « mis à `null` » et « absent » se confondent ; si l'API doit permettre d'**effacer** un champ, il faut un type qui note le passage du décodeur.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+)
+
+type task struct {
+	Title string
+	Done  bool
+	Note  string
+}
+
+// field note s'il a été vu : UnmarshalJSON n'est appelée que si le champ est présent, null compris.
+type field[T any] struct {
+	Set, Null bool
+	V         T
+}
+
+func (f *field[T]) UnmarshalJSON(b []byte) error {
+	f.Set, f.Null = true, string(b) == "null"
+	return json.Unmarshal(b, &f.V) // null laisse la valeur zéro
+}
+
+type patch struct {
+	Title *string       `json:"title"`
+	Done  *bool         `json:"done"`
+	Note  field[string] `json:"note"`
+}
+
+func (p patch) apply(t task) task {
+	if p.Title != nil {
+		t.Title = *p.Title
+	}
+	if p.Done != nil {
+		t.Done = *p.Done
+	}
+	if p.Note.Set {
+		t.Note = p.Note.V // "" si null : la note est effacée
+	}
+	return t
+}
+
+func main() {
+	before := task{"lire", true, "page 12"}
+	for _, body := range []string{`{}`, `{"done":false}`, `{"done":null}`, `{"title":"relire"}`, `{"note":null}`, `{"note":"p. 40"}`} {
+		var p patch
+		if err := json.Unmarshal([]byte(body), &p); err != nil {
+			panic(err)
+		}
+		fmt.Printf("%-20s done fourni : %-5t → %+v\n", body, p.Done != nil, p.apply(before))
+	}
+}
+```
+
+Sortie :
+
+```
+{}                   done fourni : false → {Title:lire Done:true Note:page 12}
+{"done":false}       done fourni : true  → {Title:lire Done:false Note:page 12}
+{"done":null}        done fourni : false → {Title:lire Done:true Note:page 12}
+{"title":"relire"}   done fourni : false → {Title:relire Done:true Note:page 12}
+{"note":null}        done fourni : false → {Title:lire Done:true Note:}
+{"note":"p. 40"}     done fourni : false → {Title:lire Done:true Note:p. 40}
+```
 
 ### Le format des réponses
 
@@ -67,6 +263,66 @@ dans la struct de décodage : `nil` = champ absent, pointeur vers `false` = vale
 - des dates en **RFC 3339 UTC** (N4 L4) ; des identifiants `int64` en chaîne si des clients JavaScript
   sont visés (N4 L3) ; des montants en **entiers de centimes** (N4 L3) ;
 - des erreurs dans un format unique (leçon 5).
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"time"
+)
+
+type Order struct {
+	ID         int64     `json:"id,string"` // au-delà de 2^53, un nombre JavaScript perd des unités
+	TotalCents int64     `json:"total_cents"`
+	CreatedAt  time.Time `json:"created_at"`
+	Tags       []string  `json:"tags"`
+}
+
+type list[T any] struct {
+	Items      []T    `json:"items"`
+	NextCursor string `json:"next_cursor,omitempty"`
+}
+
+// newList garantit [] plutôt que null.
+func newList[T any](items []T, next string) list[T] {
+	if items == nil {
+		items = []T{}
+	}
+	return list[T]{items, next}
+}
+
+func show(v any) {
+	b, err := json.Marshal(v)
+	fmt.Println(string(b), err)
+}
+
+func main() {
+	zone := time.FixedZone("UTC+2", 2*3600)
+	o := Order{
+		ID: 9007199254740993, TotalCents: 1999,
+		CreatedAt: time.Date(2026, 3, 1, 10, 30, 0, 0, zone).UTC(), // toujours UTC en sortie
+		Tags:      []string{},
+	}
+	show(newList([]Order{o}, "42"))
+	show(newList[Order](nil, ""))
+	show(list[Order]{}) // ✗ sans le constructeur
+
+	fmt.Println("vu par un client en float64 :", int64(float64(o.ID)), "au lieu de", o.ID)
+}
+```
+
+Sortie :
+
+```
+{"items":[{"id":"9007199254740993","total_cents":1999,"created_at":"2026-03-01T08:30:00Z","tags":[]}],"next_cursor":"42"} <nil>
+{"items":[]} <nil>
+{"items":null} <nil>
+vu par un client en float64 : 9007199254740992 au lieu de 9007199254740993
+```
 
 ### Pagination : décalage contre curseur
 
@@ -81,10 +337,133 @@ page suivante commence **après** ce point : stable sous insertion, et efficace 
 
 Toujours **borner** `limit` (ici 1 à 100) : sans borne, un client demande un million d'éléments.
 
+La liste est triée du plus récent au plus ancien ; un élément est **inséré** entre deux pages. (La suppression est le sujet de l'exercice E4.)
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"slices"
+)
+
+// Les identifiants, du plus récent au plus ancien.
+func byOffset(ids []int, offset, limit int) []int {
+	lo := min(offset, len(ids))
+	return ids[lo:min(lo+limit, len(ids))]
+}
+
+// before : curseur, « les éléments d'identifiant plus petit que celui-ci ». 0 = début.
+func byCursor(ids []int, before, limit int) []int {
+	i := 0
+	if before > 0 {
+		i = slices.IndexFunc(ids, func(id int) bool { return id < before })
+		if i < 0 {
+			return nil
+		}
+	}
+	return ids[i:min(i+limit, len(ids))]
+}
+
+func main() {
+	const limit = 3
+	ids := []int{6, 5, 4, 3, 2, 1}
+	p1 := byOffset(ids, 0, limit)
+	c1 := byCursor(ids, 0, limit)
+
+	ids = slices.Insert(slices.Clone(ids), 0, 7) // une nouveauté arrive entre les deux pages
+
+	fmt.Println("décalage :", p1, byOffset(ids, limit, limit), "← 4 est rendu deux fois")
+	fmt.Println("curseur  :", c1, byCursor(ids, c1[limit-1], limit))
+
+	fmt.Println("suite    :", byCursor(ids, 1, limit), "fin de liste")
+	fmt.Println("limit demandée 1000000 → retenue", min(1000000, 100))
+}
+```
+
+Sortie :
+
+```
+décalage : [6 5 4] [4 3 2] ← 4 est rendu deux fois
+curseur  : [6 5 4] [3 2 1]
+suite    : [] fin de liste
+limit demandée 1000000 → retenue 100
+```
+
 ### Filtrer, trier, choisir les champs
 
 Par paramètres de requête, sur une liste **blanche** : `?done=false`, `?sort=-created_at`. Ne jamais
 passer un paramètre de tri ou de filtre tel quel à une requête SQL (injection, niveau 8).
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"cmp"
+	"fmt"
+	"maps"
+	"net/url"
+	"slices"
+	"strings"
+)
+
+type task struct {
+	ID      int
+	Title   string
+	Created int
+}
+
+// La liste blanche : seules ces clés existent. Une clé inconnue est refusée, jamais transmise.
+var sorters = map[string]func(a, b task) int{
+	"created_at": func(a, b task) int { return cmp.Compare(a.Created, b.Created) },
+	"title":      func(a, b task) int { return strings.Compare(a.Title, b.Title) },
+}
+
+func sortTasks(ts []task, spec string) error {
+	key, desc := strings.CutPrefix(spec, "-")
+	compare, ok := sorters[key]
+	if !ok {
+		return fmt.Errorf("sort : %q inconnu, valeurs possibles %v", key, slices.Sorted(maps.Keys(sorters)))
+	}
+	slices.SortFunc(ts, func(a, b task) int {
+		c := compare(a, b)
+		if desc {
+			c = -c
+		}
+		return cmp.Or(c, cmp.Compare(a.ID, b.ID)) // départage : ordre stable d'une page à l'autre
+	})
+	return nil
+}
+
+func main() {
+	tasks := []task{{1, "lire", 30}, {2, "écrire", 10}, {3, "cuire", 30}}
+	for _, raw := range []string{"sort=title", "sort=-created_at", "sort=password", "sort=id;drop"} {
+		q, err := url.ParseQuery(raw)
+		if err != nil {
+			fmt.Println(raw, "→ 400 :", err)
+			continue
+		}
+		if err := sortTasks(tasks, q.Get("sort")); err != nil {
+			fmt.Println(raw, "→ 400 :", err)
+			continue
+		}
+		fmt.Println(raw, "→", tasks)
+	}
+}
+```
+
+Sortie :
+
+```
+sort=title → [{3 cuire 30} {1 lire 30} {2 écrire 10}]
+sort=-created_at → [{1 lire 30} {3 cuire 30} {2 écrire 10}]
+sort=password → 400 : sort : "password" inconnu, valeurs possibles [created_at title]
+sort=id;drop → 400 : invalid semicolon separator in query
+```
 
 ### Versionner
 
@@ -99,6 +478,54 @@ statut) exigent une **nouvelle version** :
 
 On garde l'ancienne version le temps que les clients migrent, en l'annonçant dépréciée (en-têtes
 `Deprecation` et `Sunset`). Le niveau 13 (leçon 6) traite la compatibilité dans la durée.
+
+Le même vieux client, face à trois évolutions du serveur.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+)
+
+// Ce que connaît un client écrit au début de la v1.
+type oldTask struct {
+	ID   int    `json:"id"`
+	Name string `json:"name"`
+}
+
+func main() {
+	for _, c := range []struct{ change, body string }{
+		{"origine", `{"id":1,"name":"lire"}`},
+		{"champ ajouté", `{"id":1,"name":"lire","due":"2026-05-01"}`},
+		{"champ renommé", `{"id":1,"title":"lire"}`},
+		{"type changé", `{"id":"1","name":"lire"}`},
+	} {
+		var t oldTask
+		err := json.Unmarshal([]byte(c.body), &t)
+		verdict := "compatible"
+		switch {
+		case err != nil:
+			verdict = "incompatible : " + err.Error()
+		case t.Name == "":
+			verdict = "incompatible, et SANS erreur : le nom est vide"
+		}
+		fmt.Printf("%-13s %s\n", c.change, verdict)
+	}
+}
+```
+
+Sortie :
+
+```
+origine       compatible
+champ ajouté  compatible
+champ renommé incompatible, et SANS erreur : le nom est vide
+type changé   incompatible : json: cannot unmarshal string into Go struct field oldTask.id of type int
+```
 
 ## Exemple
 
@@ -276,19 +703,21 @@ func (a *API) patch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	t, found := a.tasks[id]
+	if found {
+		if in.Title != nil {
+			t.Title = *in.Title
+		}
+		if in.Done != nil {
+			t.Done = *in.Done
+		}
+		a.tasks[id] = t
+	}
+	a.mu.Unlock() // avant d'écrire la réponse : pas d'E/S réseau sous verrou (N6 L6)
 	if !found {
 		http.Error(w, "tâche introuvable", http.StatusNotFound)
 		return
 	}
-	if in.Title != nil {
-		t.Title = *in.Title
-	}
-	if in.Done != nil {
-		t.Done = *in.Done
-	}
-	a.tasks[id] = t
 	writeJSON(w, http.StatusOK, t)
 }
 
@@ -386,6 +815,41 @@ aussi de documentation de son comportement.
 8. **Renommer un champ** dans une version publiée.
 9. **Pas de version** dans l'URL de départ.
 
+Erreur 7 : le jour où il faut ajouter `next_cursor`, le tableau nu ne laisse aucune place.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+)
+
+func main() {
+	// Le client de la première API lit un tableau nu…
+	var ids []int
+	fmt.Println(json.Unmarshal([]byte(`[1,2]`), &ids), ids)
+	// … et casse quand le serveur doit l'envelopper.
+	fmt.Println(json.Unmarshal([]byte(`{"items":[1,2],"next_cursor":"2"}`), &ids))
+
+	// Enveloppée dès le départ, la liste accepte l'ajout : le vieux client l'ignore.
+	var page struct {
+		Items []int `json:"items"`
+	}
+	fmt.Println(json.Unmarshal([]byte(`{"items":[1,2],"next_cursor":"2"}`), &page), page.Items)
+}
+```
+
+Sortie :
+
+```
+<nil> [1 2]
+json: cannot unmarshal object into Go value of type []int
+<nil> [1 2]
+```
+
 ## Bonnes pratiques Go
 
 - Une route par couple méthode + ressource, avec les motifs 1.22+.
@@ -393,6 +857,61 @@ aussi de documentation de son comportement.
 - Des fonctions communes (`writeJSON`, `decode`, `pathID`) pour un comportement uniforme.
 - Un test « conversation » par ressource, qui documente le contrat.
 - Écrire la spécification (OpenAPI) ou au minimum un tableau des routes, statuts et formats.
+
+Pourquoi une struct d'entrée distincte : si l'on décode directement dans la struct stockée, le client peut écrire des champs qui ne le regardent pas.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+)
+
+type User struct { // la ressource, telle que stockée
+	ID    int    `json:"id"`
+	Name  string `json:"name"`
+	Admin bool   `json:"admin"`
+}
+
+type createUser struct { // ce que le client a le droit de fournir
+	Name string `json:"name"`
+}
+
+// decode est commune à toutes les routes : même rigueur partout.
+func decode[T any](r io.Reader) (T, error) {
+	var v T
+	dec := json.NewDecoder(r)
+	dec.DisallowUnknownFields()
+	err := dec.Decode(&v)
+	return v, err
+}
+
+func main() {
+	const body = `{"name":"mallory","admin":true}`
+
+	bad, err := decode[User](strings.NewReader(body))
+	fmt.Printf("struct unique    : %+v %v\n", bad, err)
+
+	in, err := decode[createUser](strings.NewReader(body))
+	fmt.Printf("struct d'entrée  : %+v %v\n", in, err)
+
+	in, err = decode[createUser](strings.NewReader(`{"name":"awa"}`))
+	fmt.Printf("créé             : %+v %v\n", User{ID: 1, Name: in.Name}, err)
+}
+```
+
+Sortie :
+
+```
+struct unique    : {ID:0 Name:mallory Admin:true} <nil>
+struct d'entrée  : {Name:mallory} json: unknown field "admin"
+créé             : {ID:1 Name:awa Admin:false} <nil>
+```
 
 ## Ce que je dois retenir
 
