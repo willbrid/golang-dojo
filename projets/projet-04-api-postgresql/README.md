@@ -25,12 +25,12 @@ du projet 3 ne doit voir aucune différence. Exigences nouvelles :
 | S1 | Implémentation PostgreSQL de **toutes** les interfaces de stockage du projet 3 ; l'implémentation mémoire est conservée. Le choix se fait dans `main` par configuration (`STORE=memory` ou `STORE=postgres`). |
 | S2 | La **suite de contrat** du projet 3 (`storetest`) passe, **inchangée**, contre les deux implémentations. Si elle doit changer, c'est qu'elle était incomplète : documenter pourquoi. |
 | S3 | Schéma créé par des **migrations** SQL numérotées, embarquées (`embed`), appliquées au démarrage par un migrateur (le tien, leçon 6, ou un outil établi), avec verrou consultatif et `lock_timeout`. |
-| S4 | Contraintes **en base** pour les règles d'intégrité : unicité (ISBN par utilisateur, un avis par utilisateur et par livre, email), clés étrangères, `CHECK` (note de 1 à 5, année). Une violation remonte en erreur **du domaine** (409, 422), jamais en 500. |
+| S4 | Contraintes **en base** pour les règles d'intégrité : unicité (ISBN par utilisateur, un avis par utilisateur et par livre, email), clés étrangères, `CHECK` (note de 1 à 5, année ≥ 1450 ; la borne « année courante » reste dans le domaine, car PostgreSQL suppose la condition d'un `CHECK` immuable). Une violation remonte en erreur **du domaine** (409, 422), jamais en 500. |
 | S5 | Pagination par curseur `(created_at, id)` servie par un index ; `EXPLAIN (ANALYZE, BUFFERS)` de la liste paginée joint au rendu (première page et page 500 sur 1 million de livres). |
-| S6 | Recherche `q` dans les titres insensible à la casse **et aux accents** (« Etranger » trouve « L'Étranger ») ; justifier l'index choisi (`unaccent`, `pg_trgm`, colonne normalisée…), mesurer avec `EXPLAIN`. |
-| S7 | Liste des avis d'une page de livres **sans N+1** ; un test vérifie le nombre de requêtes. |
+| S6 | Recherche `q` dans les titres insensible à la casse **et aux accents** (« Etranger » trouve « L'Étranger ») ; justifier l'index choisi (`unaccent`, `pg_trgm`, colonne normalisée…), mesurer avec `EXPLAIN`. `unaccent` (retire les accents) et `pg_trgm` (index sur des fragments de trois caractères) sont deux extensions livrées avec PostgreSQL. L'implémentation mémoire doit chercher de la même façon : si ta décision D6 du projet 3 était autre, c'est ici que l'API change, et le contrat le vérifie. |
+| S7 | Nombre d'avis et note moyenne de chaque livre de la liste (S6 du projet 3) **sans N+1** ; un test vérifie le nombre de requêtes. |
 | S8 | Suppression d'un livre et de ses avis : atomique, et cohérente avec la décision D3 du projet 3. |
-| S9 | Pool configuré (`DB_MAX_CONNS`, `DB_MAX_IDLE_TIME`…) ; `db.Stats()` exposé sur `GET /debug/db` (protégé). `/readyz` vérifie la base avec un délai court. |
+| S9 | Pool configuré (`DB_MAX_CONNS`, `DB_MAX_IDLE_TIME`…) ; `db.Stats()` (ou `pool.Stat()` avec `pgxpool`) exposé sur `GET /debug/db` (protégé). `/readyz` vérifie la base avec un délai court. |
 | S10 | Démarrage robuste : la base peut démarrer **après** le service (Docker Compose) ; le service réessaie avec attente croissante, sans jamais journaliser le mot de passe. |
 | S11 | Toute requête SQL reçoit le contexte de la requête HTTP ; une requête annulée par le client libère sa connexion (vérifié par un test). |
 | S12 | Un `docker-compose.yml` (service + PostgreSQL 17) et un `Makefile` (ou script) : `up`, `migrate`, `test`, `test-integration`. |
@@ -41,11 +41,14 @@ du projet 3 ne doit voir aucune différence. Exigences nouvelles :
 
 1. Pilote pgx (`database/sql` + `pgx/stdlib`, ou `pgxpool` : choisir et justifier). Pas d'ORM.
 2. Aucune modification des paquets `domain` et `httpapi` du projet 3, sauf correction de bug documentée.
+   `main` branche de l'extérieur la vérification de `/readyz` (injectée depuis le projet 3) et la route
+   `/debug/db` (S9).
 3. Les tests d'intégration lisent `DATABASE_URL` et se **sautent** sans elle ; isolation par schéma (ou
    base modèle) ; parallèles ; aucun déchet après exécution (vérifié).
 4. Toutes les erreurs PostgreSQL sont traduites dans `store` ; aucun autre paquet n'importe `pgconn`.
 5. `go test -race ./...` passe, avec et sans base. `go vet`, `go fix -diff`, `golangci-lint` silencieux.
-6. Un test vérifie qu'aucune connexion ne fuit (`InUse == 0` en fin de test, leçon 5).
+6. Un test vérifie qu'aucune connexion ne fuit (`InUse == 0` en fin de test, leçon 5 ; `AcquiredConns()`
+   avec `pgxpool`).
 
 ---
 
@@ -68,7 +71,9 @@ du projet 3 ne doit voir aucune différence. Exigences nouvelles :
   livres. `ON DELETE CASCADE` partout, ou une décision par relation ? Et la suppression de 10 000 livres
   d'un coup tient-elle des verrous trop longtemps ?
 - **D7.** Une migration ajoute la recherche sans accents (S6) sur une table d'un million de livres déjà
-  en production : quelles instructions, dans quel ordre, avec quels verrous ? (Leçon 6.)
+  en production : quelles instructions, dans quel ordre, avec quels verrous ? (Leçon 6.) Attention : PostgreSQL
+  refuse `unaccent(title)` dans un index ou une colonne générée (`must be marked IMMUTABLE`). Pourquoi, et
+  que faire ?
 - **D8.** L'implémentation mémoire et la vraie divergent sur un détail (tri des chaînes accentuées,
   précision des dates, `NULL` contre chaîne vide). Le contrat l'attrape-t-il ? Sinon, l'enrichir.
 
@@ -112,7 +117,7 @@ L'idée directrice : `main` est le **seul** endroit qui sait qu'il existe deux i
 - Pagination : 1 000 livres de même `created_at`, parcours complet par curseur, aucun doublon ni oubli (D2,
   D3).
 - Migrations : base vide → dernière version ; relance sans effet ; migration modifiée refusée.
-- Nombre de requêtes de la liste paginée avec avis (S7).
+- Nombre de requêtes de la liste paginée, résumé des avis compris (S7).
 - Annulation : une requête HTTP annulée pendant un `pg_sleep` libère sa connexion (S11).
 - Fuites : `InUse == 0` à la fin de chaque test d'intégration.
 - Bout en bout : les tests `httptest` du projet 3, exécutés une fois avec `STORE=postgres`.

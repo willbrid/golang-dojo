@@ -27,7 +27,7 @@ résilience) et 11 (mesure).
 Une API JSON et une route de redirection :
 
 ```
-POST   /api/links            {"url": "https://exemple.org/un/long/chemin"}  → 201 {"code": "k3Xq9", "short": "https://lnk.exemple/k3Xq9"}
+POST   /api/links            {"url": "https://exemple.org/un/long/chemin"}  → 201 {"code": "k3Xq9aB", "short": "https://lnk.exemple/k3Xq9aB"}
 GET    /api/links/{code}     → 200 {"url": …, "created_at": …, "visits": 1234}
 DELETE /api/links/{code}     → 204 (réservé au propriétaire du lien)
 GET    /{code}               → 302 Location: <url>     (le chemin chaud)
@@ -39,7 +39,7 @@ GET    /{code}               → 302 Location: <url>     (le chemin chaud)
 |---|---|
 | S1 | **Création** : codes de 7 caractères tirés de `crypto/rand`, uniques (contrainte en base, nouvel essai en cas de collision). Chaque client authentifié par un jeton d'API (en-tête `Authorization: Bearer …`), vérifié en temps constant (leçon 8). |
 | S2 | **Validation des URL** : schéma `http` ou `https` seulement, longueur bornée, hôte obligatoire. Refus des adresses privées, de bouclage et de métadonnées de nuage (`169.254.169.254`…), et du domaine du service lui-même (boucle). Voir D2. |
-| S3 | **Redirection** : `GET /{code}` répond 302 en moins de 5 ms au p99 sous 2 000 requêtes/s sur un poste ordinaire, grâce à un cache en mémoire borné (N11 L6) devant PostgreSQL. Un code inconnu donne 404, un lien supprimé 410. |
+| S3 | **Redirection** : `GET /{code}` répond 302 en moins de 5 ms au p99 sous 2 000 requêtes/s sur un poste ordinaire, grâce à un cache en mémoire borné (un LRU, défi de N2 L3) devant PostgreSQL. Un code inconnu donne 404, un lien supprimé 410. |
 | S4 | **Statistiques de visites** : comptées **sans** écriture en base sur le chemin chaud. Elles sont agrégées en mémoire et écrites par lots toutes les N secondes, et lors de l'arrêt. Perte maximale acceptée en cas de `SIGKILL` : N secondes de visites, documentée. |
 | S5 | **Limitation de débit** par jeton d'API pour la création (N6 L4), et une limite globale de requêtes en cours (N6 L11) : 429 ou 503 avec `Retry-After`, jamais une file qui grossit. |
 | S6 | **Configuration** (leçon 5) : préfixe `LINKR_`, précédence défauts < fichier < environnement < options, validation complète au démarrage (code de sortie 2), secrets par `*_FILE` (URL de la base, jetons d'API). |
@@ -93,7 +93,7 @@ GET    /{code}               → 302 Location: <url>     (le chemin chaud)
   répartis).
 - **D6. Le démarrage à froid.** Une nouvelle instance a un cache vide : son p99 est mauvais pendant les
   premières secondes. `/readyz` doit-il attendre un préchargement ? Lequel, et combien de temps ?
-- **D7. La cardinalité.** Les métriques par code de lien seraient tentantes (« visites de `k3Xq9` »). Pourquoi
+- **D7. La cardinalité.** Les métriques par code de lien seraient tentantes (« visites de `k3Xq9aB` »). Pourquoi
   non, et où cette information doit-elle vivre ?
 - **D8. La rotation des jetons d'API.** Un client change son jeton sans interruption (leçon 8). Comment le
   service accepte-t-il les deux pendant la transition, avec des jetons lus dans un fichier qui change sous

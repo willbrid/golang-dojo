@@ -11,8 +11,8 @@ Construire le composant que presque tout backend finit par écrire ou adopter : 
 arrière-plan** (envoyer des courriels, générer des rapports, appeler des services externes), persistante,
 partagée par plusieurs processus, qui ne perd aucun travail et n'en exécute aucun deux fois **en effet**.
 Le projet réunit la concurrence (niveau 6 : pool de workers, backpressure, arrêt gracieux, paniques), les
-bases de données (niveau 8 : transactions, `FOR UPDATE SKIP LOCKED`, migrations) et l'architecture
-(niveau 10 : *outbox*, idempotence, réessais avec *jitter*, disjoncteur, observabilité).
+bases de données (niveau 8 : transactions, `FOR UPDATE`, migrations) et l'architecture
+(niveau 10 : *outbox*, `SKIP LOCKED`, idempotence, réessais avec *jitter*, disjoncteur, observabilité).
 
 ---
 
@@ -24,14 +24,14 @@ Une bibliothèque `jobq` et un binaire de démonstration :
 q := jobq.New(db, jobq.Options{…})
 q.Register("send_email", sendEmail)            // func(ctx context.Context, job jobq.Job) error
 id, err := q.Enqueue(ctx, tx, "send_email", payload, jobq.RunAt(t), jobq.Key("bienvenue:42"))
-err := q.Run(ctx)                               // workers, jusqu'à l'annulation de ctx
+err = q.Run(ctx)                                // workers, jusqu'à l'annulation de ctx
 ```
 
 ### Comportements exigés
 
 | # | Exigence |
 |---|---|
-| S1 | **Enfilage transactionnel** : `Enqueue` accepte un `*sql.Tx` ; le travail n'existe que si la transaction de l'appelant est validée (patron *outbox*, N10 L8). Une variante sans transaction est fournie. |
+| S1 | **Enfilage transactionnel** : `Enqueue` accepte un `*sql.Tx` (ou un `pgx.Tx` si tu choisis `pgxpool`) ; le travail n'existe que si la transaction de l'appelant est validée (patron *outbox*, N10 L8). Une variante sans transaction est fournie. |
 | S2 | **Plusieurs processus**, chacun avec N workers (configurable), se partagent la file sans qu'un travail soit pris deux fois en même temps (`FOR UPDATE SKIP LOCKED`, ou bail — voir D1). |
 | S3 | **Réessais** : un handler qui rend une erreur est réessayé avec attente exponentielle et *full jitter* (N10 L9), au plus `MaxAttempts` fois (par type de travail). Une erreur marquée permanente (`jobq.Permanent(err)`) n'est pas réessayée. |
 | S4 | **Rebut** : après le dernier échec, le travail passe à l'état `dead`, avec la dernière erreur et l'historique des tentatives ; une commande permet de le relancer. |
@@ -70,7 +70,7 @@ err := q.Run(ctx)                               // workers, jusqu'à l'annulatio
 - **D2.** Un travail pris, exécuté avec succès, mais le worker tombe avant d'enregistrer le succès. Il sera
   réexécuté. Que doit garantir le **handler** ? Comment `jobq` aide-t-il à écrire des handlers idempotents
   (identifiant de travail stable, numéro de tentative transmis) ?
-- **D3.** Le *livelock* de N10 L8 : un lot de travaux pris ensemble, dont un échoue toujours. Votre
+- **D3.** Le *livelock* de N10 L8 : un lot de travaux pris ensemble, dont un échoue toujours. Ta
   conception l'évite-t-elle ? Le test qui le prouve.
 - **D4.** L'horloge : plusieurs processus sur plusieurs machines dont les horloges diffèrent de quelques
   secondes. Qui décide qu'un travail est « dû » ou qu'un bail a expiré : l'horloge de Go ou `now()` de
@@ -95,13 +95,14 @@ err := q.Run(ctx)                               // workers, jusqu'à l'annulatio
 projet-07/
 ├── cmd/jobqdemo/main.go        configuration, migrations, Run, serveur d'administration
 ├── migrations/                 jobs, attempts (historique), index partiels
+├── jobq/                       la bibliothèque, importable par d'autres modules
+│   ├── queue.go                New, Enqueue, Register, Run (pool de workers) ; type Job = job.Job
+│   ├── worker.go               une boucle de worker : prendre, exécuter, enregistrer
+│   └── metrics.go
 └── internal/
-    ├── jobq/
+    ├── job/
     │   ├── job.go              Job, états, transitions (sans base)
-    │   ├── retry.go            calcul des attentes (sans base)
-    │   ├── queue.go            Enqueue, Register, Run (pool de workers)
-    │   ├── worker.go           une boucle de worker : prendre, exécuter, enregistrer
-    │   └── metrics.go
+    │   └── retry.go            calcul des attentes (sans base)
     ├── store/
     │   ├── store.go            interface : Enqueue, Claim, Complete, Fail, Requeue, Stats
     │   ├── memory/             pour tester le cœur et les workers
@@ -111,7 +112,8 @@ projet-07/
 ```
 
 L'idée directrice : le cœur décide (états, réessais), le stockage garantit (exclusivité, durabilité), les
-workers orchestrent (concurrence, délais, arrêt). Chaque couche se teste seule.
+workers orchestrent (concurrence, délais, arrêt). Chaque couche se teste seule. `job` est un paquet à part
+pour éviter un cycle d'import : `jobq` importe `store`, et tous deux ont besoin de `Job`.
 
 ---
 

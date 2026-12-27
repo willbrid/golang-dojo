@@ -60,10 +60,10 @@ BYE
 |---|---|
 | S1 | Commandes : `SET k v`, `GET k`, `DEL k`, `INCR k`, `SETEX k secondes v`, `KEYS motif`, `STATS`, `QUIT`. La valeur de `SET` est **tout le reste de la ligne** (elle peut contenir des espaces). |
 | S2 | Une commande inconnue ou mal formée rend `ERR <message>` et la connexion **reste ouverte**. |
-| S3 | Chaque client est servi dans sa propre goroutine ; des centaines de clients simultanés sont servis sans qu'un client lent ralentisse les autres. |
+| S3 | Chaque client est servi dans sa propre goroutine ; des centaines de clients simultanés sont servis sans qu'un client lent ralentisse les autres (la limite de S8 étant relevée en conséquence). |
 | S4 | `INCR` sur une valeur non entière rend `ERR` ; `INCR` est **atomique** : 100 clients qui font 1 000 `INCR` chacun donnent exactement 100 000. |
 | S5 | `SETEX` : la clé expire après le délai ; une clé expirée n'est jamais rendue. Une goroutine de nettoyage purge périodiquement les clés expirées, et s'arrête avec le serveur. |
-| S6 | `KEYS motif` accepte `*` et `?` (indice : `path.Match`) ; résultat **trié**. |
+| S6 | `KEYS motif` accepte `*` et `?` ; résultat **trié**. Un motif invalide rend `ERR`. (Indice : `path.Match`, dont il faut lire la documentation : son `*` ne franchit pas un `/`. Que rend `KEYS *` si une clé s'appelle `a/b` ?) |
 | S7 | **Délai d'inactivité** : une connexion sans commande pendant 30 s (configurable) est fermée. |
 | S8 | **Limite de clients** : au-delà de N connexions simultanées (configurable, défaut 100), une nouvelle connexion reçoit `ERR serveur plein` et est fermée immédiatement. |
 | S9 | **Ligne trop longue** (> 64 Kio) : `ERR ligne trop longue`, puis fermeture de la connexion. |
@@ -144,7 +144,9 @@ le test.
   avec horloge fausse ; purge avec `synctest`.
 - `protocol` : table de commandes valides et invalides ; fuzzing « ne panique jamais ».
 - `server` : un client fait `SET`/`GET` ; 200 clients simultanés ; dépassement de la limite de clients
-  (S8) ; délai d'inactivité (S7, avec un délai court en test) ; ligne trop longue (S9) ; arrêt gracieux
+  (S8) ; délai d'inactivité (S7, avec un délai court en test) ; ligne trop longue (S9 ; le test lit **une ligne** : si le
+  serveur ferme sans avoir tout lu, la suite de la lecture peut finir en `connection reset by peer`, pas en
+  `io.EOF`) ; arrêt gracieux
   pendant qu'une commande lente est en cours (S10) ; aucune goroutine restante après `Serve`.
 - Un test de charge rapide : 50 clients × 10 000 commandes, mesure du débit (commandes/s).
 

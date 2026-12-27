@@ -46,9 +46,9 @@ GET    /v1/kv/{key}?consistency=one      lecture sur un seul nœud, éventuellem
 
 | # | Exigence |
 |---|---|
-| S1 | **Réplication** : chaque clé est stockée sur les N nœuds. Une écriture réussit quand W nœuds l'ont rendue durable ; une lecture interroge R nœuds. N, W et R sont configurables. La configuration par défaut doit garantir W + R > N (module 3). |
-| S2 | **Versions** : chaque valeur porte une version, et deux écritures concurrentes de la même clé ne se perdent pas en silence. Choisir entre *last-writer-wins* avec une horloge hybride, des vecteurs de versions avec conflits exposés au client, ou une écriture conditionnelle (`If-Match`). Justifier par ADR (D1). |
-| S3 | **Écriture conditionnelle** : `PUT` avec `If-Match: <version>` n'écrit que si la version courante est celle-là, sinon 412. C'est la brique d'un compteur ou d'un verrou côté client. |
+| S1 | **Réplication** : chaque clé est stockée sur les N nœuds. Une écriture réussit quand W nœuds l'ont rendue durable ; une lecture interroge R nœuds. N, W et R sont configurables. La configuration par défaut doit garantir W + R > N (module 3), et 2W > N pour que deux écritures concurrentes se rencontrent sur au moins un nœud. |
+| S2 | **Versions** : chaque valeur porte une version, et le sort de deux écritures concurrentes de la même clé est **décidé et annoncé**, jamais découvert. Choisir entre *last-writer-wins* avec une horloge hybride (l'une des deux est perdue : le documenter), des vecteurs de versions avec conflits exposés au client, ou une écriture conditionnelle obligatoire (`If-Match`). Justifier par ADR (D1). |
+| S3 | **Écriture conditionnelle** : `PUT` avec `If-Match: "<version>"` n'écrit que si la version courante est celle-là, sinon 412. C'est la brique d'un compteur ou d'un verrou côté client, et l'exigence la plus difficile du projet : W + R > N ne suffit pas à la tenir (D1). |
 | S4 | **Durabilité** : une écriture confirmée survit à un `kill -9` du nœud. Journal sur disque (*write-ahead log*) avec `fsync`, relu au démarrage, compacté périodiquement. Le coût du `fsync` est mesuré, et les écritures concurrentes partagent une validation (validation groupée, module 8). |
 | S5 | **Réparation** : un nœud qui revient après une panne rattrape les écritures manquées, sans intervention. Par exemple : réparation à la lecture, et une comparaison périodique des répliques (arbres de hachage, ou résumé par plage de clés). |
 | S6 | **Partitions** : une grappe coupée en deux continue de servir, du côté majoritaire, les opérations qui ont un quorum. Le côté minoritaire refuse les écritures (503), et sert les lectures `consistency=one` en le signalant. |
@@ -68,7 +68,10 @@ GET    /v1/kv/{key}?consistency=one      lecture sur un seul nœud, éventuellem
    réplication sont ton code.
 2. `go test -race -shuffle=on ./...` passe. `govulncheck` et `staticcheck` sont propres.
 3. **Une simulation déterministe** (module 3) : les nœuds tournent dans un seul processus, sur un réseau simulé
-   qui retarde, perd, duplique et partitionne, en temps virtuel (`synctest`) et avec une graine. Le même code
+   qui retarde, perd, duplique et partitionne, en temps virtuel (`synctest`) et avec une graine. Attention : `synctest` rend le **temps** virtuel, pas
+   l'**ordonnancement** déterministe. L'ordre de goroutines réveillées au même instant, le choix d'un `select`
+   et le parcours d'une map changent d'une exécution à l'autre. Pour qu'une graine se rejoue à l'identique,
+   chaque décision (ordre de livraison compris) doit venir du générateur à graine. Le même code
    de nœud tourne en simulation et en vrai : le réseau et l'horloge sont des interfaces.
 4. **Un vérificateur** (module 1) : l'historique des opérations d'un test (début, fin, résultat) est vérifié
    contre la garantie annoncée. C'est la linéarisabilité pour les opérations à quorum, si c'est ce que tu
@@ -91,8 +94,14 @@ GET    /v1/kv/{key}?consistency=one      lecture sur un seul nœud, éventuellem
 - **D1. Deux écritures concurrentes.** Deux clients écrivent la même clé au même instant, sur deux nœuds
   différents. Laquelle gagne, et qui le sait ?
   - Avec *last-writer-wins*, une horloge en avance fait gagner une écriture plus ancienne (module 3). Une
-    horloge hybride réduit-elle le problème, ou le supprime-t-elle ?
+    horloge hybride (l'heure physique, plus un compteur qui avance quand cette heure ne suffit pas à dépasser
+    la plus grande version déjà vue) réduit-elle le problème, ou le supprime-t-elle ?
   - Avec des vecteurs de versions, le client reçoit deux valeurs. Que fait-il ?
+  - Avec `If-Match` (S3), deux clients présentent la même version. Chaque nœud la compare et écrit de façon
+    atomique, et W = 2 sur 3. Dérouler sur papier : A est accepté par les nœuds 1 et 2, B par le nœud 3.
+    B reçoit 412, mais que contient le nœud 3, et que verra une lecture de quorum ensuite ? Et si le nœud 3
+    est en panne, et que A et B obtiennent un nœud chacun ? Décider qui arbitre (un coordinateur par clé, un
+    accord en deux phases…), ce que cela coûte en disponibilité (S6), et l'écrire.
   - Écrire l'ADR, avec la garantie exacte qui en résulte.
 - **D2. Ce que « durable » veut dire.** Le système d'exploitation peut garder les données en cache après un
   `write`. Que garantit `fsync` sur ta machine ? Que se passe-t-il si le disque est plein au milieu d'un
