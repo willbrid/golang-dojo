@@ -32,6 +32,65 @@ Depuis Go 1.19, on utilise les **types** atomiques plutôt que les anciennes fon
 Leur zéro-valeur vaut 0 / false / nil, et ils ne se copient pas (`go vet` le signale). Le
 modernisateur `atomictypes` de `go fix` convertit l'ancienne forme (`atomic.AddInt64(&n, 1)`).
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+)
+
+func main() {
+	var hits atomic.Int64 // zéro-valeur : 0
+	var stopped atomic.Bool
+	var flags atomic.Uint32
+	var name atomic.Pointer[string] // zéro-valeur : nil
+
+	var wg sync.WaitGroup
+	for i := range 32 {
+		wg.Go(func() {
+			hits.Add(2)
+			flags.Or(1 << i) // allume le bit i ; rend l'ancienne valeur
+		})
+	}
+	wg.Wait()
+	fmt.Println(hits.Load(), stopped.Load(), name.Load() == nil)
+	fmt.Printf("%#x\n", flags.Load())
+
+	flags.And(0xff) // ne garde que les 8 bits de poids faible
+	fmt.Printf("%#x\n", flags.Load())
+
+	fmt.Println(hits.Add(-4))               // Add rend la NOUVELLE valeur
+	fmt.Println(hits.Swap(0), hits.Load())  // Swap rend l'ANCIENNE
+	fmt.Println(hits.CompareAndSwap(0, 10)) // vaut 0 : remplacé
+	fmt.Println(hits.CompareAndSwap(0, 99)) // vaut 10 : refusé
+	fmt.Println(stopped.Swap(true))         // false : cet appel est le premier à arrêter
+	fmt.Println(stopped.Swap(true))         // true : déjà arrêté
+
+	s := "worker-1"
+	name.Store(&s)
+	fmt.Println(*name.Load())
+}
+```
+
+Sortie :
+
+```
+64 false true
+0xffffffff
+0xff
+60
+60 0
+true
+false
+false
+true
+worker-1
+```
+
 ### Ce qu'un atomique ne fait pas
 
 Chaque opération atomique est sûre **isolément**. Deux opérations successives ne forment **pas** une
@@ -63,6 +122,61 @@ Dès qu'un invariant porte sur **plusieurs** variables, ou que la logique dépas
 `Mutex` est plus clair et plus sûr. Les atomiques sont l'outil des **compteurs**, des **drapeaux** et
 de la **publication de pointeurs** — pas des structures de données.
 
+Pour ne pas donner la réponse de l'exercice E2, l'exemple porte sur une autre mise à jour : doubler une valeur.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// doubleBad : deux opérations atomiques, une séquence qui ne l'est pas.
+func doubleBad(n *atomic.Int64) {
+	v := n.Load()
+	time.Sleep(time.Millisecond) // rend l'entrelacement presque certain
+	n.Store(v * 2)
+}
+
+// doubleCAS recommence tant qu'une autre goroutine a changé n entre-temps.
+func doubleCAS(n *atomic.Int64) (retries int) {
+	for {
+		v := n.Load()
+		time.Sleep(time.Millisecond)
+		if n.CompareAndSwap(v, v*2) {
+			return retries
+		}
+		retries++
+	}
+}
+
+func main() {
+	var bad, good, retries atomic.Int64
+	bad.Store(1)
+	good.Store(1)
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() { doubleBad(&bad) })
+		wg.Go(func() { retries.Add(int64(doubleCAS(&good))) })
+	}
+	wg.Wait()
+	fmt.Println("attendu 1024 ; Load puis Store juste :", bad.Load() == 1024)
+	fmt.Println("CAS :", good.Load(), "| des essais ont été refaits :", retries.Load() > 0)
+}
+```
+
+Sortie :
+
+```
+attendu 1024 ; Load puis Store juste : false
+CAS : 1024 | des essais ont été refaits : true
+```
+
 ### Publier une valeur immuable : `atomic.Pointer`
 
 Un cas d'usage remarquable : une configuration lue à chaque requête et rechargée rarement.
@@ -77,6 +191,59 @@ La règle qui rend cela correct : **la valeur pointée n'est jamais modifiée** 
 changer la configuration, on en construit une **nouvelle** et on publie le nouveau pointeur. Un
 lecteur voit l'ancienne ou la nouvelle, jamais un mélange — et il doit faire **un seul** `Load` par
 traitement, pour ne pas voir deux versions dans la même requête.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+)
+
+type Limits struct { // immuable une fois publiée
+	Min, Max int // invariant : Max == Min + 10
+}
+
+var current atomic.Pointer[Limits]
+
+func update(f func(Limits) Limits) {
+	for {
+		old := current.Load()
+		next := f(*old) // travaille sur une copie
+		if current.CompareAndSwap(old, &next) {
+			return
+		}
+	}
+}
+
+func main() {
+	current.Store(&Limits{0, 10})
+	var torn atomic.Int64
+	var wg sync.WaitGroup
+	for range 100 {
+		wg.Go(func() {
+			update(func(l Limits) Limits { l.Min++; l.Max++; return l })
+		})
+		wg.Go(func() {
+			l := current.Load() // UN seul Load : les deux champs viennent de la même version
+			if l.Max-l.Min != 10 {
+				torn.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	fmt.Println(*current.Load(), "| versions mélangées :", torn.Load())
+}
+```
+
+Sortie :
+
+```
+{100 110} | versions mélangées : 0
+```
 
 ### `sync.Once` et ses descendants
 
@@ -109,6 +276,69 @@ lui, considère `f` comme exécutée et ne la relance pas).
 `OnceValue` remplace avantageusement `init()` (N2 L8) pour une ressource coûteuse : elle n'est payée
 que si elle sert.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+)
+
+func main() {
+	calls := 0 // écrit seulement dans la fonction passée à OnceValue
+	answer := sync.OnceValue(func() int {
+		calls++
+		return 42
+	})
+	fmt.Println("avant le premier appel :", calls) // paresseux
+	var wg sync.WaitGroup
+	for range 50 {
+		wg.Go(func() { answer() })
+	}
+	wg.Wait()
+	fmt.Println(answer(), "| calculs :", calls)
+
+	tries := 0
+	load := sync.OnceValues(func() (string, error) {
+		tries++
+		return "", errors.New("fichier absent")
+	})
+	_, err1 := load()
+	_, err2 := load() // pas de nouvel essai : l'erreur est mémorisée
+	fmt.Println(err1, "|", err2, "| essais :", tries)
+
+	hello := sync.OnceFunc(func() { fmt.Println("affiché une seule fois") })
+	hello()
+	hello()
+
+	// Panique : OnceFunc repanique à chaque appel ; Once considère la fonction comme exécutée.
+	try := func(f func()) (r any) {
+		defer func() { r = recover() }()
+		f()
+		return nil
+	}
+	boom := func() { panic("échec") }
+	of := sync.OnceFunc(boom)
+	fmt.Println("OnceFunc :", try(of), try(of))
+	var once sync.Once
+	fmt.Println("Once     :", try(func() { once.Do(boom) }), try(func() { once.Do(boom) }))
+}
+```
+
+Sortie :
+
+```
+avant le premier appel : 0
+42 | calculs : 1
+fichier absent | fichier absent | essais : 1
+affiché une seule fois
+OnceFunc : échec échec
+Once     : échec <nil>
+```
+
 ### `sync.Pool` : réutiliser des objets temporaires
 
 Un serveur qui alloue un buffer de 4 Kio par requête produit beaucoup de travail pour le
@@ -135,6 +365,70 @@ Règles :
 - `Get` rend un `any` : une assertion de type est nécessaire.
 
 Et surtout : **mesurer**. Le gain n'existe que si l'allocation évitée est significative et fréquente.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"runtime"
+	"sync"
+	"testing"
+)
+
+const maxKept = 1 << 16 // au-delà, le buffer est laissé au ramasse-miettes
+
+var created int // modifié par New ; ici une seule goroutine
+
+var pool = sync.Pool{New: func() any { created++; return new(bytes.Buffer) }}
+
+func get() *bytes.Buffer {
+	b := pool.Get().(*bytes.Buffer) // Get rend un any
+	b.Reset()                       // toujours : il contient l'ancien contenu
+	return b
+}
+
+func put(b *bytes.Buffer) {
+	if b.Cap() <= maxKept {
+		pool.Put(b)
+	}
+}
+
+func main() {
+	// b.Bytes() partage la mémoire du buffer ; b.String() la copie.
+	b := get()
+	b.WriteString("secret d'Awa")
+	shared, copied := b.Bytes(), b.String()
+	b.Reset()
+	b.WriteString("SECRET DE BOB")
+	fmt.Printf("Bytes : %q | String : %q\n", shared, copied)
+	put(b)
+
+	// Le ramasse-miettes peut vider le pool (deux cycles suffisent en pratique).
+	before := created
+	runtime.GC()
+	runtime.GC()
+	put(get())
+	fmt.Println("objets recréés après deux GC :", created-before)
+
+	// Mesurer : allocations par opération, avec et sans pool.
+	chunk := make([]byte, 4096)
+	with := testing.AllocsPerRun(1000, func() { b := get(); b.Write(chunk); put(b) })
+	without := testing.AllocsPerRun(1000, func() { b := new(bytes.Buffer); b.Write(chunk) })
+	fmt.Println("allocations avec pool :", with, "| sans :", without)
+}
+```
+
+Sortie :
+
+```
+Bytes : "SECRET DE BO" | String : "secret d'Awa"
+objets recréés après deux GC : 1
+allocations avec pool : 0 | sans : 1
+```
 
 ## Exemple
 
@@ -351,12 +645,127 @@ BenchmarkCounterMutex-8    	20988498	        52.85 ns/op	       0 B/op	       0 
 8. **`sync.Pool` comme pool de connexions** : il peut être vidé à tout moment.
 9. **Un pool sans mesure** : complexité sans gain.
 
+Erreurs 2 et 3, signalées par `-race` ; l'erreur 4 est une incohérence logique, que `-race` ne voit pas.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"os"
+	"sync"
+	"sync/atomic"
+)
+
+type cfg struct{ user, host string }
+
+func main() {
+	var wg sync.WaitGroup
+	switch os.Args[1] {
+	case "mixte":
+		var n int64
+		wg.Go(func() { atomic.AddInt64(&n, 1) })
+		wg.Go(func() { n++ }) // ✗ accès non atomique ; impossible avec atomic.Int64
+		wg.Wait()
+	case "modifie":
+		var p atomic.Pointer[cfg]
+		p.Store(&cfg{"awa", "a"})
+		wg.Go(func() { p.Load().user = "bob" }) // ✗ modifie la valeur publiée
+		wg.Go(func() { _ = p.Load().user })
+		wg.Wait()
+	case "deuxload":
+		var p atomic.Pointer[cfg]
+		p.Store(&cfg{"awa", "a"})
+		user := p.Load().user
+		p.Store(&cfg{"bob", "b"}) // une autre goroutine publierait ici
+		host := p.Load().host     // ✗ second Load : une autre version
+		fmt.Println("configuration qui n'a jamais existé :", user, host)
+	}
+}
+```
+
+Sortie :
+
+```
+$ go build -race -o prog .
+$ ./prog mixte 2>&1 | grep 'DATA RACE' | sort -u
+WARNING: DATA RACE
+$ ./prog modifie 2>&1 | grep 'DATA RACE' | sort -u
+WARNING: DATA RACE
+$ ./prog deuxload
+configuration qui n'a jamais existé : awa b
+```
+
 ## Bonnes pratiques Go
 
 - Types atomiques (`atomic.Int64`…) plutôt que fonctions ; jamais copiés.
 - Atomiques pour compteurs, drapeaux et pointeurs vers des valeurs immuables ; `Mutex` pour le reste.
 - `sync.OnceValue(s)` pour l'initialisation paresseuse d'une ressource coûteuse.
 - `sync.Pool` seulement sur un chemin chaud, mesuré, avec `Reset` systématique.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+// Service réunit les trois outils, chacun dans son rôle.
+type Service struct {
+	requests atomic.Int64               // compteur
+	draining atomic.Bool                // drapeau
+	routes   atomic.Pointer[[]string]   // valeur immuable, remplacée en entier
+	stops    func() map[string]struct{} // initialisation paresseuse et unique
+}
+
+func NewService() *Service {
+	s := &Service{}
+	s.routes.Store(&[]string{"/"})
+	s.stops = sync.OnceValue(func() map[string]struct{} {
+		m := map[string]struct{}{}
+		for w := range strings.FieldsSeq("le la les un une") {
+			m[w] = struct{}{}
+		}
+		return m
+	})
+	return s
+}
+
+func (s *Service) Handle(word string) string {
+	if s.draining.Load() {
+		return "arrêt en cours"
+	}
+	s.requests.Add(1)
+	if _, stop := s.stops()[word]; stop {
+		return "ignoré"
+	}
+	return fmt.Sprintf("traité (%d routes)", len(*s.routes.Load()))
+}
+
+func main() {
+	s := NewService()
+	fmt.Println(s.Handle("chat"), "|", s.Handle("le"))
+	s.routes.Store(&[]string{"/", "/admin"})
+	fmt.Println(s.Handle("chat"))
+	s.draining.Store(true)
+	fmt.Println(s.Handle("chat"), "| requêtes :", s.requests.Load())
+}
+```
+
+Sortie :
+
+```
+traité (1 routes) | ignoré
+traité (2 routes)
+arrêt en cours | requêtes : 3
+```
 
 ## Ce que je dois retenir
 

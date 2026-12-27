@@ -37,6 +37,45 @@ comme avant. Un buffer absorbe des **à-coups**, il ne résout pas une lenteur. 
 Ce que le buffer **perd** : la garantie du rendez-vous. Quand un envoi sur un channel bufferisé se
 termine, l'émetteur ne sait **pas** si quelqu'un a reçu la valeur.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+func main() {
+	ch := make(chan string, 2)
+	ch <- "a" // aucun récepteur, aucun blocage
+	ch <- "b"
+	fmt.Println("len", len(ch), "cap", cap(ch))
+
+	// Le troisième envoi bloque : buffer plein. Il repart dès qu'une place se libère.
+	sent := make(chan time.Duration)
+	go func() {
+		start := time.Now()
+		ch <- "c"
+		sent <- time.Since(start)
+	}()
+	time.Sleep(30 * time.Millisecond)
+	fmt.Println("reçu", <-ch) // premier entré, premier sorti
+	fmt.Println("le 3e envoi a attendu :", <-sent >= 20*time.Millisecond)
+	fmt.Println("reçus", <-ch, <-ch, "— len", len(ch))
+}
+```
+
+Sortie :
+
+```
+len 2 cap 2
+reçu a
+le 3e envoi a attendu : true
+reçus b c — len 0
+```
+
 ### Fermer
 
 ```go
@@ -61,6 +100,68 @@ quand le producteur a fini. Plus besoin de compter les valeurs ni de sentinelle 
 Fermer n'est **pas** obligatoire : un channel non fermé est récupéré par le ramasse-miettes quand
 plus personne ne le référence. On ferme pour **informer les récepteurs** que c'est fini — donc
 seulement quand quelqu'un l'attend (`range`, `ok`).
+
+Les trois paniques sont provoquées et récupérées pour être affichées ; dans un vrai programme, on corrige leur
+cause.
+
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+func try(name string, f func()) {
+	defer func() { fmt.Printf("%-22s %v\n", name, recover()) }()
+	f()
+}
+
+func main() {
+	ch := make(chan int, 3)
+	ch <- 1
+	ch <- 0 // une vraie valeur 0
+	close(ch)
+
+	v, ok := <-ch
+	fmt.Println(v, ok) // le buffer se vide normalement
+	v, ok = <-ch
+	fmt.Println(v, ok) // 0 reçu : ok vaut true
+	v, ok = <-ch
+	fmt.Println(v, ok) // fermé et vide : ok vaut false
+	for range ch {
+		fmt.Println("jamais")
+	}
+
+	try("envoyer sur fermé", func() { ch <- 1 })
+	try("fermer deux fois", func() { close(ch) })
+	try("fermer nil", func() { var none chan int; close(none) })
+
+	// Pour range, la fin de la boucle est la fermeture.
+	words := make(chan string)
+	go func() {
+		defer close(words)
+		for _, w := range []string{"un", "deux"} {
+			words <- w
+		}
+	}()
+	for w := range words {
+		fmt.Print(w, " ")
+	}
+	fmt.Println("fin")
+}
+```
+
+Sortie :
+
+```
+1 true
+0 true
+0 false
+envoyer sur fermé      send on closed channel
+fermer deux fois       close of closed channel
+fermer nil             close of nil channel
+un deux fin
+```
 
 ### Qui ferme ?
 
@@ -87,6 +188,73 @@ go func() {
 Et dans une fonction productrice, `defer close(out)` en première ligne : le channel est fermé quelle
 que soit la sortie de la fonction (y compris un retour anticipé sur erreur).
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+)
+
+// numbers est seule à envoyer : elle ferme.
+func numbers(n int) <-chan int {
+	out := make(chan int)
+	go func() {
+		defer close(out)
+		for i := range n {
+			if i == 5 {
+				return // retour anticipé : fermé quand même
+			}
+			out <- i
+		}
+	}()
+	return out
+}
+
+// lengths a un émetteur par texte : aucun ne ferme, le coordinateur s'en charge.
+func lengths(texts ...string) <-chan int {
+	out := make(chan int)
+	var wg sync.WaitGroup
+	for _, t := range texts {
+		wg.Go(func() {
+			for w := range strings.FieldsSeq(t) {
+				out <- len(w)
+			}
+		})
+	}
+	go func() {
+		wg.Wait()
+		close(out)
+	}()
+	return out
+}
+
+func main() {
+	for n := range numbers(100) {
+		fmt.Print(n, " ")
+	}
+	fmt.Println()
+
+	total := 0
+	for n := range lengths("un deux", "", "trois") {
+		total += n
+	}
+	fmt.Println("lettres :", total)
+
+	// close(numbers(1)) // ERREUR : cannot close receive-only channel numbers(1)
+}
+```
+
+Sortie :
+
+```
+0 1 2 3 4 
+lettres : 11
+```
+
 ### Choisir la capacité
 
 | Capacité | Quand |
@@ -105,6 +273,65 @@ go func() { result <- calcul() }()
 
 Avec un channel non bufferisé, si l'appelant abandonne l'attente (délai, leçon 4), la goroutine
 reste bloquée **pour toujours** sur son envoi.
+
+Capacité 1 : un signal « il y a du nouveau » qui ne bloque jamais l'émetteur (le `select` avec `default` est
+expliqué à la leçon 4). Capacité N : un résultat par goroutine, aucune ne reste bloquée même si l'on s'arrête au
+premier.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"runtime"
+	"time"
+)
+
+// notify dépose un signal ; s'il y en a déjà un en attente, c'est suffisant.
+func notify(ch chan<- struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+// first lance n recherches et rend le premier résultat arrivé.
+func first(n, capacity int) string {
+	results := make(chan string, capacity)
+	for i := range n {
+		go func() {
+			time.Sleep(time.Duration(i+1) * 10 * time.Millisecond)
+			results <- fmt.Sprint("source ", i)
+		}()
+	}
+	return <-results
+}
+
+func main() {
+	wake := make(chan struct{}, 1)
+	for range 100 {
+		notify(wake) // ne bloque jamais
+	}
+	fmt.Println("signaux en attente :", len(wake))
+
+	for _, capacity := range []int{3, 0} {
+		before := runtime.NumGoroutine()
+		got := first(3, capacity)
+		time.Sleep(100 * time.Millisecond)
+		fmt.Printf("capacité %d : %s, %d goroutine(s) bloquée(s)\n", capacity, got, runtime.NumGoroutine()-before)
+	}
+}
+```
+
+Sortie :
+
+```
+signaux en attente : 1
+capacité 3 : source 0, 0 goroutine(s) bloquée(s)
+capacité 0 : source 0, 2 goroutine(s) bloquée(s)
+```
 
 ## Exemple
 
@@ -220,6 +447,49 @@ map[aboie:1 chat:2 chats:1 chien:1 deux:1 dort:1 le:2 un:1]
 7. **Résultat unique sur un channel non bufferisé** alors que l'appelant peut abandonner : fuite.
 8. **Croire qu'un envoi bufferisé signifie « reçu »**.
 
+Les erreurs 2 et 8 : deux émetteurs dont l'un ferme, et un programme qui prend un envoi réussi pour une
+réception.
+
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+func main() {
+	// 2. Le premier émetteur ferme ; le second, plus lent, panique.
+	out := make(chan string, 2)
+	closed, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		out <- "A"
+		close(out) // ✗ il n'est pas le seul émetteur
+		closed <- struct{}{}
+	}()
+	go func() {
+		defer func() { fmt.Println("second émetteur :", recover()); done <- struct{}{} }()
+		<-closed
+		out <- "B"
+	}()
+	<-done
+
+	// 8. L'envoi a réussi, et personne n'a rien reçu.
+	mail := make(chan string, 1)
+	mail <- "commande n° 42"
+	fmt.Println("envoyé ; non lus :", len(mail))
+
+	// 4. Sans close, range attendrait pour toujours. Ici : fatal error: … deadlock!
+	// for m := range mail { fmt.Println(m) }
+}
+```
+
+Sortie :
+
+```
+second émetteur : send on closed channel
+envoyé ; non lus : 1
+```
+
 ## Bonnes pratiques Go
 
 - `defer close(out)` en tête de toute fonction productrice.
@@ -227,6 +497,55 @@ map[aboie:1 chat:2 chats:1 chien:1 deux:1 dort:1 le:2 un:1]
 - Les fonctions qui créent un channel rendent `<-chan T`.
 - Capacité 0 par défaut, 1 pour un résultat ou un signal, N quand le nombre d'envois est connu.
 - `for v := range ch` pour consommer ; `v, ok` quand il faut distinguer la fin dans un `select`.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"io"
+	"strings"
+)
+
+// scan émet les lignes de r. Le channel d'erreur, de capacité 1, est lu après la fin des lignes.
+func scan(r io.Reader) (<-chan string, <-chan error) {
+	lines, errc := make(chan string), make(chan error, 1)
+	go func() {
+		defer close(lines) // en tête : fermé quelle que soit la sortie
+		sc := bufio.NewScanner(r)
+		sc.Buffer(nil, 32) // lignes de 32 octets au plus, pour provoquer une erreur
+		for sc.Scan() {
+			lines <- sc.Text()
+		}
+		errc <- sc.Err() // ne bloque pas, même si personne ne lit
+	}()
+	return lines, errc
+}
+
+func count(text string) (int, error) {
+	lines, errc := scan(strings.NewReader(text))
+	n := 0
+	for range lines {
+		n++
+	}
+	return n, <-errc
+}
+
+func main() {
+	fmt.Println(count("a\nb\nc"))
+	fmt.Println(count("a\n" + strings.Repeat("x", 100)))
+}
+```
+
+Sortie :
+
+```
+3 <nil>
+1 bufio.Scanner: token too long
+```
 
 ## Ce que je dois retenir
 

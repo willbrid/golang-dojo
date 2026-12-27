@@ -30,6 +30,48 @@ pas : `x := go f()` n'existe pas). Communiquer un résultat demande un mécanism
 Les arguments sont **évalués au moment du `go`**, dans la goroutine appelante, comme pour `defer`
 (N2 L7) ; le corps s'exécute plus tard.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"sync"
+)
+
+func greet(name string) { fmt.Println("bonjour", name) }
+
+func arg(s string) string { fmt.Println("argument évalué :", s); return s }
+
+func main() {
+	var wg sync.WaitGroup // attend les goroutines : expliqué plus bas
+
+	// Une fonction ordinaire. L'argument est évalué ICI, avant de continuer.
+	wg.Add(1)
+	go func(name string) { defer wg.Done(); greet(name) }(arg("Ada"))
+	fmt.Println("main continue sans attendre")
+	wg.Wait()
+
+	// Pas de résultat direct : la goroutine écrit dans une variable, lue après Wait.
+	var length int
+	wg.Go(func() { length = len("concurrence") })
+	wg.Wait()
+	fmt.Println("résultat :", length)
+
+	// x := go len("a") // ERREUR : syntax error: unexpected keyword go, expected expression
+}
+```
+
+Sortie :
+
+```
+argument évalué : Ada
+main continue sans attendre
+bonjour Ada
+résultat : 11
+```
+
 ### Ce qu'une goroutine coûte
 
 Une goroutine n'est **pas** un thread du système. Elle démarre avec une pile de quelques
@@ -39,6 +81,49 @@ processus — un serveur Go lance typiquement une goroutine par connexion.
 
 Un thread du système, lui, réserve une pile de l'ordre du mégaoctet et son changement de contexte
 passe par le noyau. C'est cette différence qui rend le style « une goroutine par tâche » viable.
+
+Les durées dépendent de la machine ; l'ordre de grandeur, moins.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"runtime"
+	"sync"
+	"time"
+)
+
+func main() {
+	const n = 100_000
+	var wg sync.WaitGroup
+
+	start := time.Now()
+	for range n {
+		wg.Go(func() { time.Sleep(300 * time.Millisecond) })
+	}
+	created := time.Since(start)
+	fmt.Println("goroutines vivantes :", runtime.NumGoroutine() > n/2)
+	wg.Wait()
+	total := time.Since(start)
+
+	fmt.Printf("création : %d ns par goroutine\n", created.Nanoseconds()/n)
+	// 100 000 attentes de 300 ms l'une après l'autre dureraient plus de 8 heures.
+	fmt.Println("tout est fini en moins de 2 s :", total < 2*time.Second)
+	fmt.Println("restantes :", runtime.NumGoroutine()) // main
+}
+```
+
+Sortie :
+
+```
+goroutines vivantes : true
+création : 2495 ns par goroutine
+tout est fini en moins de 2 s : true
+restantes : 1
+```
 
 ### L'ordonnanceur M:N
 
@@ -61,6 +146,52 @@ Le développeur ne voit rien de tout cela : il écrit du code **bloquant**, simp
 (`n, err := conn.Read(buf)`), et le runtime en fait un programme non bloquant. C'est l'un des
 choix de conception les plus importants de Go.
 
+Avec un seul P, une boucle infinie de calcul n'empêche pas `main` de reprendre la main : elle est préemptée. Et
+des goroutines qui dorment n'occupent pas de thread.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"runtime"
+	"runtime/pprof"
+	"sync"
+	"time"
+)
+
+func main() {
+	fmt.Println("P :", runtime.GOMAXPROCS(0))
+
+	go func() { // calcul sans fin, aucun appel bloquant
+		for x := 0; ; x++ {
+			_ = x
+		}
+	}()
+	time.Sleep(20 * time.Millisecond)
+	fmt.Println("main s'exécute malgré la boucle infinie")
+
+	var wg sync.WaitGroup
+	for range 1000 {
+		wg.Go(func() { time.Sleep(50 * time.Millisecond) })
+	}
+	time.Sleep(20 * time.Millisecond)
+	threads := pprof.Lookup("threadcreate").Count() // threads (M) créés depuis le début
+	fmt.Println("goroutines :", runtime.NumGoroutine(), "— moins de 20 threads :", threads < 20)
+	wg.Wait()
+}
+```
+
+Sortie :
+
+```
+P : 1
+main s'exécute malgré la boucle infinie
+goroutines : 1002 — moins de 20 threads : true
+```
+
 ### `GOMAXPROCS`
 
 `GOMAXPROCS` est le nombre de P, donc le nombre de goroutines qui exécutent du code Go **au même
@@ -70,6 +201,38 @@ machine qui a au moins 2 cœurs ; un conteneur limité à 2 CPU sur une machine 
 obtient `GOMAXPROCS=2`, ce qui évite des pauses dues au bridage). On le lit avec
 `runtime.GOMAXPROCS(0)` et on le change avec la variable d'environnement `GOMAXPROCS`. Le
 modifier dans le code est presque toujours une erreur.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"os"
+	"runtime"
+)
+
+func main() {
+	fmt.Println("cœurs logiques :", runtime.NumCPU())
+	fmt.Println("GOMAXPROCS     :", runtime.GOMAXPROCS(0)) // 0 : lire sans modifier
+	fmt.Printf("variable       : %q\n", os.Getenv("GOMAXPROCS"))
+}
+```
+
+Sortie :
+
+```
+$ go build -o prog .
+$ ./prog
+cœurs logiques : 8
+GOMAXPROCS     : 8
+variable       : ""
+$ GOMAXPROCS=2 ./prog
+cœurs logiques : 8
+GOMAXPROCS     : 2
+variable       : "2"
+```
 
 ### Concurrence ≠ parallélisme
 
@@ -82,6 +245,63 @@ Un programme concurrent avec `GOMAXPROCS=1` n'a aucun parallélisme, mais reste 
 serveur qui attend surtout le réseau gère parfaitement 10 000 connexions sur un seul cœur. À
 l'inverse, un calcul pur ne gagne du temps que s'il y a du **parallélisme** — l'exemple de cette
 leçon le mesure.
+
+Huit tâches, avec un puis plusieurs P. Des attentes se superposent même sur un seul P (concurrence) ; du calcul
+ne va plus vite qu'avec plusieurs P (parallélisme).
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"runtime"
+	"sync"
+	"time"
+)
+
+func wait() { time.Sleep(50 * time.Millisecond) }
+
+func compute() {
+	n := 0
+	for i := range 100_000_000 {
+		n += i % 7
+	}
+	_ = n
+}
+
+// eight lance f huit fois en même temps et compare à huit fois de suite.
+func eight(f func()) float64 {
+	start := time.Now()
+	for range 8 {
+		f()
+	}
+	seq := time.Since(start)
+
+	start = time.Now()
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(f)
+	}
+	wg.Wait()
+	return float64(seq) / float64(time.Since(start))
+}
+
+func main() {
+	fmt.Printf("P = %d : attentes ×%.1f, calcul ×%.1f\n", runtime.GOMAXPROCS(0), eight(wait), eight(compute))
+}
+```
+
+Sortie :
+
+```
+$ go build -o prog .
+$ GOMAXPROCS=1 ./prog
+P = 1 : attentes ×8.0, calcul ×1.1
+$ GOMAXPROCS=4 ./prog
+P = 4 : attentes ×7.9, calcul ×3.4
+```
 
 ### Piège 1 : `main` n'attend personne
 
@@ -102,6 +322,46 @@ leçon 5. On l'utilise dès maintenant sous sa forme la plus simple (Go 1.25) :
 var wg sync.WaitGroup
 wg.Go(func() { fmt.Println("bonjour") })   // lance la fonction dans une goroutine et la compte
 wg.Wait()                                    // attend que toutes celles lancées par wg.Go soient finies
+```
+
+La goroutine a un `defer` : il n'est exécuté que si on l'attend.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"os"
+	"sync"
+	"time"
+)
+
+func main() {
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		defer fmt.Println("defer de la goroutine")
+		time.Sleep(20 * time.Millisecond)
+		fmt.Println("travail terminé")
+	})
+	if len(os.Args) > 1 {
+		wg.Wait()
+	}
+	fmt.Println("fin de main") // le programme s'arrête ici, avec toutes ses goroutines
+}
+```
+
+Sortie :
+
+```
+$ go build -o prog .
+$ ./prog
+fin de main
+$ ./prog attendre
+travail terminé
+defer de la goroutine
+fin de main
 ```
 
 ### Piège 2 : ce que la closure capture
@@ -127,12 +387,98 @@ for i := range 3 {
 Le résultat est imprévisible, et `go run -race` le signale. La solution de l'exemple ci-dessous :
 donner à chaque goroutine **sa propre case** pour écrire, et ne lire qu'après le `Wait`.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"sync"
+)
+
+func main() {
+	var wg sync.WaitGroup
+
+	// Chaque tour a sa variable i, et chaque goroutine écrit SA case.
+	seen := make([]int, 3)
+	for i := range 3 {
+		wg.Go(func() { seen[i] = i * 10 })
+	}
+	wg.Wait()
+	fmt.Println(seen)
+
+	// Une même variable capturée par toutes : data race. Le résultat est imprévisible.
+	total := 0
+	for range 1000 {
+		wg.Go(func() { total++ }) // lire, ajouter, écrire : des additions se perdent
+	}
+	wg.Wait()
+	fmt.Println("au plus 1000 :", total <= 1000)
+}
+```
+
+Sortie :
+
+```
+$ go run .
+[0 10 20]
+au plus 1000 : true
+$ go run -race . 2>&1 | grep -E 'RACE|Found'
+WARNING: DATA RACE
+WARNING: DATA RACE
+Found 2 data race(s)
+```
+
 ### L'ordre n'existe pas
 
 Entre deux goroutines, il n'y a **aucun ordre** garanti sans synchronisation explicite. Un
 programme qui affiche « toujours » le même ordre sur votre machine peut en afficher un autre en
 production, sous charge, ou avec une autre version de Go. Tout raisonnement du type « celle-ci
 démarre avant, donc… » est faux.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"sync"
+)
+
+// arrivals lance n goroutines et note leur ordre de passage.
+func arrivals(n int) string {
+	var wg sync.WaitGroup
+	var mu sync.Mutex // protège order (leçon 6)
+	order := ""
+	for i := range n {
+		wg.Go(func() {
+			mu.Lock()
+			defer mu.Unlock()
+			order += fmt.Sprint(i)
+		})
+	}
+	wg.Wait()
+	return order
+}
+
+func main() {
+	count := map[string]int{}
+	for range 1000 {
+		count[arrivals(4)]++
+	}
+	fmt.Println("ordres différents observés :", len(count) > 1)
+	fmt.Println("« 0123 » majoritaire       :", count["0123"] > 500)
+}
+```
+
+Sortie :
+
+```
+ordres différents observés : true
+« 0123 » majoritaire       : false
+```
 
 ## Exemple
 
@@ -248,6 +594,49 @@ séquentiel        : 216816 premiers en 2.74s
    cœurs, on ne gagne qu'en équilibrage de charge.
 8. **Modifier `GOMAXPROCS` dans le code** pour « optimiser ».
 
+L'erreur 6 en chiffres : une goroutine par addition, contre une simple boucle.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"sync"
+	"time"
+)
+
+func main() {
+	const n = 200_000
+	xs := make([]int, n)
+
+	start := time.Now()
+	for i := range xs {
+		xs[i]++
+	}
+	loop := time.Since(start)
+
+	start = time.Now()
+	var wg sync.WaitGroup
+	for i := range xs {
+		wg.Go(func() { xs[i]++ }) // correct, mais le travail est minuscule
+	}
+	wg.Wait()
+	many := time.Since(start)
+
+	fmt.Println("tout vaut 2 :", xs[0] == 2 && xs[n-1] == 2)
+	fmt.Printf("une goroutine par élément : %d fois plus lent\n", many/loop)
+}
+```
+
+Sortie :
+
+```
+tout vaut 2 : true
+une goroutine par élément : 114 fois plus lent
+```
+
 ## Bonnes pratiques Go
 
 - Chaque `go` doit avoir une réponse claire à : **quand et comment cette goroutine se termine-t-elle ?**
@@ -256,6 +645,47 @@ séquentiel        : 216816 premiers en 2.74s
 - Donner à chaque goroutine ses propres données, ou synchroniser explicitement l'accès partagé.
 - Lancer **tout** programme concurrent avec `-race` pendant le développement.
 - Mesurer le gain d'une parallélisation avant de la garder.
+
+La fonction utile est synchrone, donc simple à tester ; c'est l'appelant qui décide de la lancer en parallèle, et
+qui attend la fin.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+)
+
+// CountWords est synchrone : elle rend son résultat, sans goroutine cachée.
+func CountWords(text string) int { return len(strings.Fields(text)) }
+
+func main() {
+	texts := []string{"un deux", "trois", "quatre cinq six"}
+
+	counts := make([]int, len(texts)) // une case par goroutine
+	var wg sync.WaitGroup
+	for i, text := range texts {
+		wg.Go(func() { counts[i] = CountWords(text) }) // se termine quand CountWords rend
+	}
+	wg.Wait() // aucune goroutine ne survit à cette ligne
+
+	for i, n := range counts {
+		fmt.Println(texts[i], "→", n)
+	}
+}
+```
+
+Sortie :
+
+```
+un deux → 2
+trois → 1
+quatre cinq six → 3
+```
 
 ## Ce que je dois retenir
 
