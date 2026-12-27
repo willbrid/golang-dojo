@@ -85,7 +85,7 @@ Un arbitrage n'est pas un vote de préférences. Ses étapes :
    être intéressante.
 3. **Mesurer ce qui peut l'être.** Une après-midi de prototype vaut mieux qu'une semaine de débat. L'exemple le
    montre : la limite de l'option A, qu'on aurait attribuée aux lignes chaudes, vient en fait de l'écriture
-   sur disque de chaque transaction. Une ligne de configuration la quadruple.
+   sur disque de chaque transaction. Une ligne de configuration la fait passer de 1 000 à 5 000 visites/s.
 4. **Écrire les conséquences négatives** de l'option retenue : ce qu'on perd, qui paie, ce qui pourrait mal
    tourner.
 5. **Fixer les conditions de réexamen** : un seuil de trafic, un changement métier.
@@ -226,7 +226,8 @@ import (
 )
 
 // BatchCounter agrège les visites en mémoire et les écrit toutes les Interval.
-// En cas d'arrêt brutal, on perd au plus une période de visites : c'est la décision de l'ADR 0001.
+// En cas d'arrêt brutal, on perd les visites pas encore écrites, soit environ une période si la base
+// répond : c'est la décision de l'ADR 0001.
 type BatchCounter struct {
 	store    Store
 	interval time.Duration
@@ -497,8 +498,9 @@ Statut : accepté, 2026-11-04.
 
 ## Conséquences
 
-- **Accepté** : un arrêt brutal d'une instance (OOM, `kill -9`, panne de machine) perd au plus une seconde de
-  ses visites. Un arrêt normal (déploiement) n'en perd aucune : le compteur écrit son dernier lot (arrêt
+- **Accepté** : un arrêt brutal d'une instance (OOM, `kill -9`, panne de machine) perd environ une seconde de
+  ses visites, davantage si la base était indisponible à ce moment-là, puisque les lots en échec restent en
+  mémoire. Un arrêt normal (déploiement) n'en perd aucune : le compteur écrit son dernier lot (arrêt
   gracieux, N7 L7).
 - Les comptes en base ont jusqu'à une seconde de retard.
 - La mémoire en attente est bornée : au-delà de 100 000 pages distinctes par seconde, les nouvelles pages ne

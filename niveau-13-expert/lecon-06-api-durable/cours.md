@@ -579,7 +579,7 @@ valeur d'énumération ajoutée   strict=true  → {ID:1 Status:refunded Total:1
 | `v1/geo`, `candidate/geo`, `release/geo` | Trois versions du même paquet, dans un seul module, pour que `apidiff` et le compilateur les comparent. En vrai, on compare deux étiquettes Git. |
 | `type Deleter interface{ Delete(string) error }` | Une capacité optionnelle : un `Store` existant reste un `Store`, et ceux qui savent supprimer le disent en implémentant `Deleter`. |
 | `geo.Delete(s, name)` et `s.(Deleter)` | L'assertion de type découvre la capacité à l'exécution ; sans elle, `ErrNotSupported`. |
-| `Deprecated:` | Un paragraphe du commentaire de documentation, au format reconnu par `go doc`, `gopls` et `staticcheck` (SA1019). |
+| `Deprecated:` | Un paragraphe du commentaire de documentation, au format reconnu par `gopls`, pkg.go.dev et `staticcheck` (SA1019) ; `go doc` l'affiche tel quel. |
 | `//go:fix inline` | Le corps de `Nearest` est une délégation : `go fix` peut le recopier à la place de chaque appel. |
 | `var metric … = geo.Distance` dans le client | La façon la plus discrète de dépendre de la **signature exacte** d'une fonction. |
 | `DisallowUnknownFields` | Le client strict du test : refuse tout champ qu'il ne connaît pas. |

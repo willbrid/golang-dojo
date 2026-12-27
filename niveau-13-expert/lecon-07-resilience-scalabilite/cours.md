@@ -29,7 +29,8 @@ Un service est **surchargé** quand on lui demande plus de travail qu'il ne peut
 panne au sens habituel : rien n'est cassé, chaque composant fonctionne, et le service traite autant de
 requêtes qu'il le peut. Pourtant il peut ne **rendre presque aucun service**, parce que :
 - les requêtes attendent dans une file de plus en plus longue (N11 L7) ;
-- les clients abandonnent après leur délai (une seconde, par exemple), mais le serveur, lui, ne le sait pas ;
+- les clients abandonnent après leur délai (une seconde, par exemple), mais un serveur qui ne consulte pas le
+  contexte de la requête n'en tient pas compte ;
 - il traite donc des requêtes dont plus personne n'attend la réponse : du **travail gaspillé**.
 
 Ce qui compte n'est pas le **débit** (requêtes traitées par seconde) mais le **débit utile** : les requêtes
@@ -125,7 +126,7 @@ par exemple « p99 < 50 ms »). Elle ne se calcule pas, elle se **mesure** :
   p99 et les erreurs à chaque palier. La capacité est le dernier palier qui tient l'objectif ;
 - dans l'exemple, la théorie donne 800 req/s (4 connexions, 5 ms par requête). Un `time.Sleep(5 ms)` dure en
   réalité 5,3 ms sur la machine de mesure, ce qui donne 757 req/s. Le test mesure environ 700 req/s. **Le
-  calcul surestime toujours** ;
+  calcul surestime**, parce qu'il ignore les coûts qu'on n'y a pas mis ;
 - la loi de Little dimensionne la limite d'admission : 700 req/s × 5,7 ms = 4 requêtes en cours, la taille
   du pool. Une limite de 8 laisse 4 requêtes attendre au plus quelques millisecondes.
 
