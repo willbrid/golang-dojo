@@ -6,8 +6,8 @@ Le dépôt est **autonome et réutilisable** : il ne contient que du matériel d
 Aucune donnée personnelle, aucun suivi de progression, aucun résultat d'évaluation n'y est
 publié — quiconque clone ce dépôt peut suivre le parcours du début à la fin.
 
-**Version de Go ciblée : 1.27** (dernière stable, sortie le 19 août 2026).
-Vérifiée auprès des sources officielles : [go.dev/VERSION](https://go.dev/VERSION?m=text) et
+**Version de Go ciblée : 1.27** (sortie le 19 août 2026). N'importe quelle version corrective 1.27.x
+convient ; prendre la plus récente. Sources officielles : [go.dev/VERSION](https://go.dev/VERSION?m=text) et
 [l'historique des versions](https://go.dev/doc/devel/release).
 
 ---
@@ -16,7 +16,7 @@ Vérifiée auprès des sources officielles : [go.dev/VERSION](https://go.dev/VER
 
 ```
 .
-├── SYLLABUS.md                  Le plan détaillé des 13 niveaux (~124 leçons)
+├── SYLLABUS.md                  Le plan détaillé des 13 niveaux (114 leçons)
 ├── ressources/                  Aide-mémoire, fil rouge « copié ou partagé ? », liens
 ├── niveau-01-fondamentaux/
 │   ├── README.md                Sommaire et objectifs du niveau
@@ -40,8 +40,8 @@ git checkout corrections     # pour consulter
 git checkout main            # pour revenir au cours
 ```
 
-Sur cette branche, chaque leçon a un fichier `correction.md` et un répertoire `solution/`
-avec le code Go commenté. **La règle reste : ne les ouvrir qu'après avoir vraiment
+Sur cette branche, chaque leçon a un fichier `correction.md`, qui contient le code Go commenté et
+les réponses du quiz. Les projets, eux, n'ont pas de corrigé. **La règle reste : ne les ouvrir qu'après avoir vraiment
 essayé**, ou après être resté bloqué un moment.
 
 ### Où écrire son code
@@ -66,7 +66,7 @@ n'ont pas leur place dans un dépôt destiné à être réutilisé.
 ## Démarrage
 
 ```bash
-# 1. Vérifier la version de Go (attendu : go1.27.0)
+# 1. Vérifier la version de Go (attendu : go1.27.x)
 go version
 
 # 2. Lire le plan
@@ -79,10 +79,15 @@ less niveau-01-fondamentaux/lecon-01-environnement/cours.md
 ### Installer / mettre à jour Go 1.27 sur Linux
 
 ```bash
-sudo rm -rf /usr/local/go
-curl -LO https://go.dev/dl/go1.27.0.linux-amd64.tar.gz
-sudo tar -C /usr/local -xzf go1.27.0.linux-amd64.tar.gz
-export PATH=$PATH:/usr/local/go/bin:$(go env GOPATH)/bin   # à ajouter dans ~/.bashrc
+# 1.27.5 : la dernière version corrective au 27 décembre 2026 ; voir https://go.dev/dl/
+# (sur une machine ARM 64 bits : linux-arm64)
+curl -fLO https://go.dev/dl/go1.27.5.linux-amd64.tar.gz
+sudo rm -rf /usr/local/go        # supprime l'ancienne installation, une fois l'archive téléchargée
+sudo tar -C /usr/local -xzf go1.27.5.linux-amd64.tar.gz
+
+# à ajouter dans ~/.bashrc, dans cet ordre : la seconde ligne a besoin de la commande go
+export PATH=$PATH:/usr/local/go/bin
+export PATH=$PATH:$(go env GOPATH)/bin
 go version
 ```
 
@@ -118,7 +123,7 @@ partagé ?* Elle a sa page dédiée, [ressources/copie-ou-partage.md](ressources
 ### L'ordre est une contrainte, pas une suggestion
 
 Le parcours respecte une règle stricte : **aucune leçon n'utilise un concept qui n'a pas
-encore été vu**. C'est ce qui explique quelques choix inhabituels — pointeurs avant structs,
+encore été vu** ; les rares exceptions sont signalées et expliquées sur place. C'est ce qui explique quelques choix inhabituels — pointeurs avant structs,
 méthodes avant interfaces, erreurs en deux temps (usage au niveau 1, mécanique au niveau 2,
 parce qu'`error` *est* une interface). Le tableau des décisions d'ordonnancement et leurs
 raisons est en tête du [SYLLABUS](SYLLABUS.md#principe-dordonnancement).
@@ -138,12 +143,12 @@ Chaque exercice est évalué selon cette échelle, utilisée d'un bout à l'autr
 
 1. Aucune solution avant une tentative réelle.
 2. Face à un code faux : *quoi*, *pourquoi*, un **indice** — la correction se fait soi-même.
-3. Un quiz clôt chaque leçon ; une évaluation cumulative clôt chaque niveau.
+3. Un quiz clôt chaque leçon ; un projet clôt huit des treize niveaux (tableau ci-dessus).
 4. L'ordre des leçons se respecte : chacune suppose acquis tout ce qui précède.
 
 ## Sources officielles
 
 - [Documentation Go](https://go.dev/doc/) · [Spécification](https://go.dev/ref/spec) · [Blog](https://go.dev/blog/)
-- [pkg.go.dev](https://pkg.go.dev/) — documentation de tous les paquets
-- [Effective Go](https://go.dev/doc/effective_go) · [Go Code Review Comments](https://go.dev/wiki/CodeReviewComments)
+- [pkg.go.dev](https://pkg.go.dev/) — documentation des paquets publics, bibliothèque standard comprise
+- [Effective Go](https://go.dev/doc/effective_go) (écrit en 2009 et peu mis à jour depuis : ni modules, ni génériques) · [Go Code Review Comments](https://go.dev/wiki/CodeReviewComments)
 - [Notes de version Go 1.27](https://go.dev/doc/go1.27)

@@ -26,7 +26,7 @@ export DATABASE_URL='postgres://dojo:dojo@127.0.0.1:5432/dojo?sslmode=disable'
 
 Pour ouvrir une console SQL : `docker exec -it dojo-pg psql -U dojo`.
 
-Le pilote utilisé est **pgx** (`github.com/jackc/pgx/v5`), le pilote PostgreSQL le plus utilisé en Go :
+Le pilote utilisé est **pgx** (`github.com/jackc/pgx/v5`), un pilote PostgreSQL écrit en Go :
 
 ```sh
 go mod init exemple

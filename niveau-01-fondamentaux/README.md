@@ -29,8 +29,9 @@ valeur/référence, UTF-8) est réexpliquée au passage.
 
 ## Évaluation de fin de niveau
 
-Un exercice de synthèse noté sur les quatre axes (*fonctionne / correct / idiomatique /
-production*), suivi du niveau 2. Le **projet 1** vient après le niveau 2, car il exige un
+Pas d'épreuve dédiée. Pour se vérifier : refaire **sans relire le cours** les exercices
+intermédiaires des leçons 6 à 11, puis juger son code sur les quatre axes (*fonctionne / correct /
+idiomatique / production*). Le **projet 1** vient après le niveau 2, car il exige un
 découpage en plusieurs fichiers et une gestion d'erreurs structurée.
 
 ## Comment travailler une leçon
@@ -38,6 +39,6 @@ découpage en plusieurs fichiers et une gestion d'erreurs structurée.
 1. Lire `cours.md` en entier, sans écrire de code.
 2. Retaper l'exemple **à la main** et le faire tourner.
 3. Faire les exercices dans `mes-solutions/niveau-01/lecon-XX/`.
-4. Envoyer le code, même s'il ne compile pas.
+4. Garder le code même s'il ne compile pas : lire l'erreur, et chercher **pourquoi** avant de corriger.
 5. Répondre au quiz **sans relire le cours**.
 6. Ne consulter la branche `corrections` qu'après tout cela.

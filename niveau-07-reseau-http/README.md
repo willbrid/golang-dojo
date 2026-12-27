@@ -9,8 +9,8 @@ descendre aux couches inférieures (TCP, TLS) et monter vers gRPC.
 - **Readers/Writers** (N4 L5) et **JSON** (N4 L6) : le corps d'une requête est un `io.Reader`,
   la réponse un `io.Writer` ;
 - les **tests** (niveau 5) : chaque leçon s'appuie sur `net/http/httptest` ;
-- la **concurrence** (niveau 6) : chaque requête est servie dans sa propre goroutine, et `context`
-  traverse tout le niveau.
+- la **concurrence** (niveau 6) : les requêtes de clients différents sont servies en même temps, chacune dans une
+  goroutine, et `context` traverse tout le niveau.
 
 > **Ordre des leçons.** Le serveur d'abord (leçons 1 à 5), parce qu'on y écrit le plus de code ; le
 > client ensuite (6), puis le contexte de bout en bout (7) qui relie les deux. L'authentification (8)
