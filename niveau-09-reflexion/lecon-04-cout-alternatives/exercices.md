@@ -7,8 +7,9 @@ Code dans `mes-solutions/niveau-09/lecon-04/`, en partant du module de l'exemple
 **E1 — Reproduire les mesures.**
 Écrire les quatre versions de la somme du champ `Price` (directe dans une fonction, générique,
 réflexion par nom, réflexion par index) et les mesurer avec `-benchmem -count 6`. Écrire ensuite la
-boucle directe dans le corps du benchmark, sur une variable globale : retrouves-tu l'écart du cours ?
-Que montre `go build -gcflags=-m` pour les deux versions ? (Le niveau 11 approfondit ; ici, constater.)
+boucle directe dans le corps du benchmark, une fois sous `for b.Loop()` et une fois sous
+`for range b.N` : retrouves-tu l'écart du cours ? Dans quel cas ? Lire `go doc testing.B.Loop` pour
+l'expliquer. Que montre `go test -gcflags=-m` à propos de `SumBy` ?
 
 **E2 — Oublier de régénérer.**
 Ajouter un champ `ISBN string \`db:"isbn"\`` à `Book` **sans** relancer `go generate`. Le code
@@ -78,4 +79,4 @@ comme valeur ; (f) des *mocks* pour 15 interfaces.
 7. Comment s'assurer en CI que le code généré est à jour ?
 8. Citer trois générateurs de code de l'écosystème Go.
 9. Dans quels cas la réflexion reste-t-elle le bon choix ?
-10. Pourquoi mesurer le code dans une fonction plutôt que dans le corps du benchmark ?
+10. Pourquoi mesurer le code dans une fonction plutôt que dans le corps d'une boucle `b.Loop()` ?
