@@ -111,7 +111,10 @@ func Receive(m *Member, c *Copy, now time.Time) (int, error) {
 		late = int((d + 24*time.Hour - 1) / (24 * time.Hour))
 	}
 	if late > SuspensionThreshold {
-		m.SuspendedUntil = now.Add(time.Duration(late) * 24 * time.Hour)
+		// Ne jamais RACCOURCIR une suspension plus longue, due à un autre livre.
+		if until := now.Add(time.Duration(late) * 24 * time.Hour); until.After(m.SuspendedUntil) {
+			m.SuspendedUntil = until
+		}
 	}
 	m.Loans--
 	c.BorrowedBy, c.Due = "", time.Time{}
@@ -209,7 +212,9 @@ func (s *Service) Return(ctx context.Context, who Actor, copyID string) (ReturnR
 		if res.LateDays, err = Receive(&m, &c, s.now()); err != nil {
 			return err
 		}
-		res.SuspendedUntil = m.SuspendedUntil
+		if s.now().Before(m.SuspendedUntil) { // une suspension déjà purgée n'est pas annoncée
+			res.SuspendedUntil = m.SuspendedUntil
+		}
 		if err := r.SaveMember(ctx, m); err != nil {
 			return err
 		}
@@ -334,6 +339,16 @@ func TestReceiveTable(t *testing.T) {
 		if err != nil || late != c.late || (!m.SuspendedUntil.IsZero()) != c.suspended || m.Loans != 0 || cp.BorrowedBy != "" {
 			t.Errorf("à %v : late=%d susp=%v err=%v", c.at.Sub(due), late, m.SuspendedUntil, err)
 		}
+	}
+}
+
+func TestSuspensionNeverShortened(t *testing.T) {
+	m := Member{ID: "ada", Loans: 2}
+	old, recent := Copy{ID: "c1", BorrowedBy: "ada", Due: now.AddDate(0, 0, -30)}, Copy{ID: "c2", BorrowedBy: "ada", Due: now.AddDate(0, 0, -8)}
+	Receive(&m, &old, now)
+	Receive(&m, &recent, now)
+	if want := now.AddDate(0, 0, 30); !m.SuspendedUntil.Equal(want) {
+		t.Fatalf("suspendu jusqu'au %v, attendu %v", m.SuspendedUntil, want)
 	}
 }
 

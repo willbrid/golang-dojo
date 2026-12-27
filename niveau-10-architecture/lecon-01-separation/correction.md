@@ -41,7 +41,10 @@ Pour simuler un retard, il faut **écrire dans la map globale** une date passée
 connaît la représentation interne du handler. Il fait autant de lignes que `TestBorrowRules`, mais n'en
 teste qu'un cas, et chaque cas supplémentaire demande la même mise en scène. Surtout, deux tests de ce
 paquet ne peuvent pas s'exécuter en **parallèle** : ils partagent `loans`, et l'un verrait les emprunts de
-l'autre. Et la règle « à l'heure exactement » est impossible à tester : `time.Now()` est lu à l'intérieur.
+l'autre. Et la règle « à l'heure exactement » est hors de portée d'un test ordinaire : `time.Now()` est lu
+à l'intérieur. Une seule échappatoire, `testing/synctest` (N6 L4) : dans une bulle, l'horloge est simulée
+et `time.Sleep(21*24*time.Hour)` rend la main tout de suite. Elle sauve les tests d'un code hérité ; elle
+ne rend pas la règle réutilisable, et la map globale reste partagée.
 
 ## E2 — Lire les imports
 
@@ -395,7 +398,8 @@ var steps = []step{
 	{"ada", `{`, 400, nil},
 }
 
-// Run exécute la suite ; newHandler rend un handler NEUF (état vierge) avec l'adhérent "ada".
+// Run exécute la suite ; newHandler doit rendre un handler à l'état vierge, avec l'adhérent "ada".
+// (Impossible pour avant, dont l'état est global : la suite n'y passe qu'une fois par processus.)
 func Run(t *testing.T, newHandler func(t *testing.T) http.Handler) {
 	h := newHandler(t)
 	for i, s := range steps {
@@ -449,9 +453,17 @@ func TestApres(t *testing.T) {
 }
 ```
 
-La même suite passe contre `avant` et contre la nouvelle version : le comportement **observable** est
-conservé. Points à noter :
+La même suite passe contre `avant` et contre la nouvelle version : le comportement **observable** par
+cette suite est conservé. Points à noter :
 
+- **Un défaut hérité** : pour `avant`, le handler est neuf mais la map globale ne l'est pas.
+  `go test -count=2` échoue donc sur `TestAvant` (`étape 0 : statut 409`) : `ada` a gardé ses trois
+  emprunts. `TestApres`, avec un stockage neuf à chaque appel, passe autant de fois qu'on veut.
+- **Ce que la suite ne voit pas** : `avant` gardait son mutex pendant toute l'opération. Dans la nouvelle
+  version, `Service.Borrow` fait `Get`, puis `Save`, avec un verrou **par appel** : deux requêtes simultanées
+  du même adhérent peuvent lire le même état, et l'une efface l'emprunt de l'autre (N6 L6). Une suite
+  séquentielle reste verte. Il faut un test concurrent, et une opération atomique du stockage (voir la
+  section « Le service » du cours, puis la transaction de la leçon 2).
 - **Ce qui est figé** : les statuts, et les **clés** du JSON de succès. Pas le texte des erreurs
   (`trop d'emprunts` contre `nombre maximal d'emprunts atteint`) : ce changement a été **décidé** — les
   clients ne devraient pas dépendre d'un texte d'erreur (N7 L5) — et doit figurer dans les notes de

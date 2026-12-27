@@ -23,11 +23,11 @@ import de `exemple/catalog/httpapi` dans `lending` le fait échouer avec
 
 ## E3 — Le prix du réseau, en vrai
 
-Avec 1 ms de délai simulé, un appel mesuré coûte ≈ 2,5 ms (le délai, plus le surcoût de `time.Sleep`, de
-HTTP et de l'ordonnancement). Une goroutine produit donc ≈ 400 reçus par seconde, contre plusieurs
-millions en mémoire. Avec 20 titres demandés un par un : 20 × 2,5 ms = **50 ms** par page (mesuré), soit
-20 pages par seconde et par goroutine. Sur un vrai réseau entre deux machines (0,5 à 2 ms d'aller-retour,
-plus en cas de chiffrement et de répartiteur de charge), c'est le même ordre de grandeur : les appels en
+Avec 1 ms de délai simulé, un appel mesuré coûte ≈ 1,5 à 2,5 ms selon l'exécution (le délai, plus le surcoût
+de `time.Sleep`, de HTTP et de l'ordonnancement). Une goroutine produit donc quelques centaines de reçus
+par seconde (400 à 700), contre plusieurs millions en mémoire. Avec 20 titres demandés un par un : **30 à
+50 ms** par page (mesuré), soit 20 à 35 pages par seconde et par goroutine. Sur un vrai réseau, où un
+aller-retour prend une fraction de milliseconde à plusieurs millisecondes, le raisonnement est le même : les appels en
 série par élément sont le N+1 des services (N8 L8).
 
 ## E4 — Les pannes
@@ -131,6 +131,10 @@ func Handler(m *catalog.Module) http.Handler {
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return
 		}
+		if err != nil {
+			http.Error(w, "erreur interne", http.StatusInternalServerError)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{"title": t})
 	})
@@ -201,8 +205,8 @@ func (c Client) Titles(ctx context.Context, isbns []string) (map[string]string, 
 }
 ```
 
-Mesuré, 1 ms de latence simulée : **20 appels : 50 ms ; 1 appel par lot : 3,1 ms**. En mémoire, la
-différence est négligeable ; à travers le réseau, elle est de ×16. Une API **destinée** au réseau doit donc
+Mesuré, 1 ms de latence simulée : **20 appels : 28 à 50 ms ; 1 appel par lot : 2 à 3 ms**. En mémoire, la
+différence est négligeable ; à travers le réseau, elle est d'environ ×15. Une API **destinée** au réseau doit donc
 proposer des opérations par lot dès sa conception (avec une borne : 100 ISBN au plus ici) — ce qui n'était
 pas nécessaire tant que le catalogue était un module en mémoire, et c'est l'une des raisons pour
 lesquelles une extraction n'est jamais un simple déplacement de code.
@@ -408,13 +412,19 @@ func TestResilientClient(t *testing.T) {
 package arch
 
 import (
+	"io/fs"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
 
 func deps(t *testing.T, pattern string) map[string][]string {
 	t.Helper()
+	// Lire l'arborescence, pour que go test ne serve pas un ancien résultat en cache (leçon 6, défi).
+	if err := filepath.WalkDir(".", func(_ string, _ fs.DirEntry, err error) error { return err }); err != nil {
+		t.Fatal(err)
+	}
 	out, err := exec.Command("go", "list", "-f", `{{.ImportPath}} {{join .Imports " "}}`, pattern).Output()
 	if err != nil {
 		t.Fatal(err)

@@ -71,9 +71,10 @@ const (
 	MaxRenewals = 1
 )
 
+// Non exportées : une VARIABLE exportée serait modifiable par n'importe quel paquet.
 var (
-	FinePerDay = Cents(20)  // 0,20 € par jour entamé
-	FineLimit  = Cents(500) // au-delà de 5 €, plus d'emprunt
+	finePerDay = Cents(20)  // 0,20 € par jour entamé
+	fineLimit  = Cents(500) // au-delà de 5 €, plus d'emprunt
 )
 
 // loan : ENTITÉ interne à l'agrégat (identité : la cote de l'exemplaire). Invisible de l'extérieur.
@@ -124,7 +125,7 @@ func (m *Member) Borrow(c CopyID, now time.Time) error {
 	if len(m.loans) >= MaxLoans {
 		return ErrTooManyLoans
 	}
-	if m.fines.GreaterThan(FineLimit) {
+	if m.fines.GreaterThan(fineLimit) {
 		return fmt.Errorf("%w (%s)", ErrUnpaidFines, m.fines)
 	}
 	m.loans = append(m.loans, loan{copy: c, due: now.Add(LoanPeriod)})
@@ -142,7 +143,7 @@ func (m *Member) Return(c CopyID, now time.Time) (Money, error) {
 		fine := Cents(0)
 		if late := now.Sub(l.due); late > 0 {
 			days := int64((late + 24*time.Hour - 1) / (24 * time.Hour))
-			fine = Money{days * FinePerDay.cents}
+			fine = Money{days * finePerDay.cents}
 			m.fines = m.fines.Add(fine)
 		}
 		m.record("ExemplaireRendu", now, fmt.Sprintf("%s pénalité=%s", c, fine))
@@ -478,8 +479,8 @@ func TestServiceConcurrentBorrowsWithRetry(t *testing.T) {
 3. **Le dépôt stocke des états**, pas des `*Member` : partager le pointeur entre deux chargements
    ferait que deux requêtes modifient le **même** objet en mémoire, sans transaction ni conflit détecté —
    un comportement qu'aucune base n'a, donc des tests qui mentent.
-4. **Verrou optimiste** : `Save` échoue si la version a changé depuis le chargement. Mesuré : cinq emprunts
-   concurrents du même adhérent produisent de 0 à 3 conflits selon les exécutions ; chaque conflit est
+4. **Verrou optimiste** : `Save` échoue si la version a changé depuis le chargement. Cinq emprunts
+   concurrents du même adhérent produisent zéro, un ou plusieurs conflits selon l'exécution ; chacun est
    résolu en rechargeant et en réappliquant la règle ; à la fin, toujours 3 emprunts réussis, 2 refusés
    (`ErrTooManyLoans`) et 3 événements. Sans version, les cinq auraient pu réussir à partir du même état
    initial (la mise à jour perdue de N8 L4). En PostgreSQL : `UPDATE … SET version = version + 1 WHERE id = $1
@@ -535,7 +536,8 @@ func (c *Catalog) Withdraw(isbn string) (WorkWithdrawn, error) {
 
 ```go
 // Fichier : display/display.go
-// Lecture : assemble les deux contextes pour l'affichage. Seul paquet qui importe les deux.
+// Lecture : assemble les deux contextes pour l'affichage. Il importe le catalogue ; le prêt ne lui
+// fournit que des valeurs simples.
 package display
 
 import (
@@ -560,13 +562,20 @@ func LoanLine(cat *catalog.Catalog, member, isbn string) string {
 package arch
 
 import (
+	"io/fs"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
 
 func imports(t *testing.T, pkg string) []string {
 	t.Helper()
+	// go test garde en cache le résultat d'un test dont les fichiers LUS n'ont pas changé ; il ne sait pas ce
+	// que lit la commande go list. Parcourir l'arborescence ici rend le test sensible à toute modification.
+	if err := filepath.WalkDir(".", func(_ string, _ fs.DirEntry, err error) error { return err }); err != nil {
+		t.Fatal(err)
+	}
 	out, err := exec.Command("go", "list", "-deps", "-f", "{{.ImportPath}}", pkg).Output()
 	if err != nil {
 		t.Fatal(err)
@@ -589,7 +598,9 @@ func TestBoundedContextsIndependent(t *testing.T) {
 ```
 
 - Ni `lending` ni `catalog` n'importent l'autre ; le test d'architecture le **vérifie** à chaque
-  `go test` (il échoue si quelqu'un ajoute l'import).
+  `go test` (il échoue si quelqu'un ajoute l'import). Sans le `WalkDir`, mesuré : après l'ajout de l'import
+  interdit, `go test .` affichait encore `ok … (cached)`, car le cache ne surveille que les fichiers lus par
+  le test lui-même, pas par les commandes qu'il lance. L'autre parade est `go test -count=1`.
 - L'affichage « Ada a emprunté *La Peste* » est assemblé par `display`, côté lecture, qui importe le
   catalogue et reçoit du prêt seulement un adhérent et un ISBN.
 - **Retrait d'une œuvre** : le catalogue publie `WorkWithdrawn{ISBN}`. Le contexte prêt y réagit **à

@@ -276,7 +276,8 @@ const Schema = `
 	CREATE TABLE consumer_pos (consumer text, member text, last_seq int NOT NULL,
 		PRIMARY KEY (consumer, member));
 	CREATE TABLE applied (consumer text, member text, seq int);
-	CREATE TABLE dead_letters (event_id bigint PRIMARY KEY, payload text, error text NOT NULL);`
+	CREATE TABLE dead_letters (event_id bigint PRIMARY KEY, member text NOT NULL, seq int NOT NULL,
+		payload text, error text NOT NULL, UNIQUE (member, seq));`
 
 type Event struct {
 	ID      int64
@@ -337,6 +338,19 @@ func Apply(ctx context.Context, db *sql.DB, consumer string, e Event) (applied b
 		WHERE consumer = $1 AND member = $2 FOR UPDATE`, consumer, e.Member).Scan(&last); err != nil {
 		return false, err
 	}
+	// Franchir les numéros mis au rebut : sinon, un message illisible bloquerait À JAMAIS la suite de
+	// cet adhérent, qui attendrait un numéro qui n'arrivera plus.
+	for {
+		var dead bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM dead_letters WHERE member = $1 AND seq = $2)`,
+			e.Member, last+1).Scan(&dead); err != nil {
+			return false, err
+		}
+		if !dead {
+			break
+		}
+		last++
+	}
 	switch {
 	case e.Seq <= last:
 		return false, nil // doublon
@@ -354,8 +368,8 @@ func Apply(ctx context.Context, db *sql.DB, consumer string, e Event) (applied b
 }
 
 func DeadLetter(ctx context.Context, db *sql.DB, e Event, cause error) error {
-	_, err := db.ExecContext(ctx, `INSERT INTO dead_letters VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
-		e.ID, string(e.Payload), cause.Error())
+	_, err := db.ExecContext(ctx, `INSERT INTO dead_letters VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
+		e.ID, e.Member, e.Seq, string(e.Payload), cause.Error())
 	return err
 }
 ```
@@ -413,15 +427,13 @@ func TestOrderedWithShuffleDuplicatesAndPoison(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	// Un message empoisonné, ajouté directement (JSON valide pour jsonb, mais tronqué à la livraison).
-	db.ExecContext(ctx, `INSERT INTO events (member, seq, payload) VALUES ('poison', 1, '{}')`)
 
 	rows, _ := db.QueryContext(ctx, `SELECT id, member, seq, payload FROM events`)
 	var queue []Event
 	for rows.Next() {
 		var e Event
 		rows.Scan(&e.ID, &e.Member, &e.Seq, &e.Payload)
-		if e.Member == "poison" {
+		if e.Member == "m0" && e.Seq == 10 { // un message empoisonné, au MILIEU de la suite de m0
 			e.Payload = []byte(`{"n":`) // la corruption arrive « en transit »
 		}
 		queue = append(queue, e)
@@ -464,17 +476,22 @@ func TestOrderedWithShuffleDuplicatesAndPoison(t *testing.T) {
 		}
 	}
 	t.Logf("%v", stats)
-	if stats["appliqués"] != 200 || stats["rebut"] != 1 {
+	if stats["appliqués"] != 199 || stats["rebut"] != 1 {
 		t.Fatalf("%v", stats)
 	}
-	// L'ordre : pour chaque adhérent, les seq appliquées sont 1, 2, 3… dans l'ordre d'application.
+	// L'ordre : pour chaque adhérent, les seq appliquées sont 1, 2, 3… dans l'ordre d'application
+	// (sauf la 10 de m0, au rebut).
 	rows, _ = db.QueryContext(ctx, `SELECT member, seq FROM applied ORDER BY ctid`)
 	next := map[string]int{}
 	for rows.Next() {
 		var m string
 		var s int
 		rows.Scan(&m, &s)
-		if next[m]++; s != next[m] {
+		next[m]++
+		if m == "m0" && next[m] == 10 {
+			next[m]++
+		}
+		if s != next[m] {
 			t.Fatalf("%s : seq %d appliquée au rang %d", m, s, next[m])
 		}
 	}
@@ -485,8 +502,10 @@ func TestOrderedWithShuffleDuplicatesAndPoison(t *testing.T) {
 `go test -race ./...` passe. Mesuré :
 
 ```
-map[appliqués:200 doublons:53 rebut:1 relivrés:2812]
+map[appliqués:199 doublons:50 rebut:1 relivrés:2855]
 ```
+
+(Tout sauf `appliqués` et `rebut` varie d'une exécution à l'autre : le mélange est aléatoire.)
 
 - **La séquence** est attribuée par un `INSERT … ON CONFLICT DO UPDATE … RETURNING` sur la ligne de
   l'adhérent : l'*upsert* verrouille la ligne, deux émissions simultanées obtiennent `n` et `n+1`, sans
@@ -494,10 +513,14 @@ map[appliqués:200 doublons:53 rebut:1 relivrés:2812]
 - **L'ordre** est vérifié : pour chaque adhérent, les séquences appliquées sont 1, 2, 3… dans l'ordre
   d'application.
 - **Le prix de l'ordre** : avec un ordre de livraison **complètement** mélangé, 200 événements ont demandé
-  2 812 relivraisons (14 par événement en moyenne). Un vrai courtier livre presque dans l'ordre par
-  partition, et les relivraisons sont rares ; mais la mesure montre pourquoi on ne demande l'ordre que là
-  où il est nécessaire, et seulement **par entité**.
-- **Le message empoisonné** est mis au rebut après 3 tentatives, avec son erreur, et ne bloque rien.
+  environ 3 000 relivraisons (une quinzaine par événement en moyenne). Un vrai courtier livre presque dans
+  l'ordre par partition, et les relivraisons sont rares ; mais la mesure montre pourquoi on ne demande
+  l'ordre que là où il est nécessaire, et seulement **par entité**.
+- **Le message empoisonné** est mis au rebut après 3 tentatives, avec son erreur. Attention à
+  l'interaction avec l'ordre : si le consommateur attendait toujours le numéro 10 de `m0`, les numéros 11,
+  12… de cet adhérent seraient relivrés **sans fin**. `Apply` franchit donc les numéros présents dans
+  `dead_letters`. C'est une décision métier : pour certains domaines, il vaut mieux au contraire arrêter la
+  suite de cette entité, et alerter.
   Piège trouvé par le test : la première version comptait parfois **deux** messages au rebut, quand le
   message empoisonné avait été dupliqué en transit — la seconde copie refaisait ses trois tentatives puis
   repartait au rebut. Un message déjà mis au rebut doit être reconnu comme un doublon (ici une `map` ; en
@@ -589,7 +612,12 @@ type NotifyWaker struct{ Conn *pgx.Conn }
 func (n NotifyWaker) Wait(ctx context.Context, max time.Duration) {
 	wctx, cancel := context.WithTimeout(ctx, max)
 	defer cancel()
-	_, _ = n.Conn.WaitForNotification(wctx) // une notification, ou le délai
+	_, err := n.Conn.WaitForNotification(wctx) // une notification, ou le délai
+	if err != nil && wctx.Err() == nil {
+		// Connexion coupée : l'appel échoue IMMÉDIATEMENT. Attendre quand même, sinon le relais
+		// interrogerait la base en boucle serrée. (En production : se reconnecter et refaire LISTEN.)
+		PollWaker{}.Wait(wctx, max)
+	}
 }
 ```
 
@@ -722,8 +750,9 @@ latence moyenne Borrow → publication : interrogation 200 ms = 102ms ; NOTIFY =
 - **L'arrêt propre** : chaque lot s'exécute avec `context.WithoutCancel(ctx)`, donc un lot commencé se
   termine ; l'annulation n'interrompt que l'attente. Le test vérifie qu'aucun événement ne reste non
   publié après l'arrêt.
-- **La purge** supprime par lots de 1 000 : chaque `DELETE` est court et ne verrouille qu'une petite partie
-  de la table (2 400 événements purgés, 100 conservés dans le test).
+- **La purge** supprime par lots de 1 000 : chaque `DELETE` est court et ne verrouille que les lignes
+  supprimées (2 400 événements purgés, 100 conservés dans le test). Sur une grande table, ajouter un index
+  sur `published_at`, sans quoi chaque lot relit la table.
 - **L'attente croissante** sur erreur (10 ms, 20, 40… jusqu'à 2 s) évite de marteler un courtier en panne ;
   la leçon 9 y ajoute l'aléa.
 

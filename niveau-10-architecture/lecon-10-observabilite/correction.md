@@ -33,6 +33,9 @@ type statusWriter struct {
 
 func (s *statusWriter) WriteHeader(code int) { s.status = code; s.ResponseWriter.WriteHeader(code) }
 
+// Unwrap laisse http.ResponseController atteindre le vrai ResponseWriter (Flush, délais… : N7 L3).
+func (s *statusWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
 // Middleware : à la FRONTIÈRE du service, une seule fois pour toutes les routes :
 //   - identifiant de requête (repris de l'appelant, ou créé), propagé par le contexte ;
 //   - les métriques RED : taux (compteur), erreurs (étiquette status), durée (histogramme) ;
@@ -107,6 +110,8 @@ type Outgoing struct {
 	Now        func() time.Time
 }
 
+// La durée va jusqu'à la réception des en-têtes : la lecture du corps, faite ensuite par l'appelant,
+// n'est pas comptée.
 func (o Outgoing) RoundTrip(r *http.Request) (*http.Response, error) {
 	start := o.Now()
 	resp, err := o.Base.RoundTrip(r)
@@ -290,8 +295,9 @@ d n=100 moyenne=59.9ms [≤5ms:0 ≤25ms:99 ≤100ms:0 ≤500ms:0 ≤+Inf:1]
 
 La moyenne (60 ms) ne correspond à **aucune** requête réelle : 99 ont pris 10 ms, une a pris 5 s. La
 médiane dit « la plupart vont bien » ; seul l'histogramme montre la requête à 5 s, celle de l'utilisateur
-qui va se plaindre. Le p99 (ici, la durée de la 99ᵉ requête la plus rapide sur 100) et le maximum sont les
-valeurs qui reflètent l'expérience des malchanceux.
+qui va se plaindre. Attention, le p99 ne suffit pas toujours : c'est ici la durée de la 99ᵉ requête la plus
+rapide sur 100, donc encore **10 ms**. Avec une seule requête lente sur cent, il faut le p99,9 (sur assez de
+requêtes) ou le maximum pour voir le malchanceux.
 
 ## E2 — Exposer `/metrics`
 
@@ -308,6 +314,12 @@ Sans contrôle, l'identifiant de 10 000 caractères part tel quel dans chaque li
 réponse ; celui qui contient `\n` **injecte une fausse ligne** (`requête id=faux route="/admin"
 status=200`), qui tromperait une enquête. `validID` n'accepte que 1 à 64 lettres, chiffres ou `-`, et
 remplace tout le reste par un identifiant neuf ; le test vérifie qu'il n'y a qu'une ligne par requête.
+
+Une précision : ce test construit la requête en mémoire. Par le réseau, un retour à la ligne ne peut pas
+arriver **dans** la valeur d'un en-tête, puisqu'il le termine ; le client Go refuse d'ailleurs de l'envoyer
+(`invalid header field value`). Mais les espaces, les guillemets et `=` passent très bien :
+`X-Request-ID: x route="/admin" status=200` suffit à fausser une ligne écrite avec `id=%s`. Le contrôle
+reste donc nécessaire, et il protège aussi des autres origines (messages, fichiers).
 
 ## E4 — La cardinalité cachée
 
@@ -406,7 +418,16 @@ func parse(h string) (traceID, parent string, sampled, ok bool) {
 	if len(p) != 4 || p[0] != "00" || len(p[1]) != 32 || len(p[2]) != 16 || len(p[3]) != 2 {
 		return "", "", false, false
 	}
-	return p[1], p[2], p[3] == "01", true
+	for _, s := range p { // hexadécimal seulement : ces valeurs finissent dans des journaux
+		if _, err := hex.DecodeString(s); err != nil {
+			return "", "", false, false
+		}
+	}
+	if strings.Trim(p[1], "0") == "" || strings.Trim(p[2], "0") == "" { // tout à zéro : invalide
+		return "", "", false, false
+	}
+	flags, _ := hex.DecodeString(p[3])
+	return p[1], p[2], flags[0]&1 == 1, true // « échantillonné » est le bit de poids faible
 }
 
 // Start ouvre un span enfant de celui du contexte (ou une nouvelle trace).
@@ -414,6 +435,8 @@ func Start(ctx context.Context, name string) (context.Context, *Span) {
 	s := &Span{ID: hexID(8), Name: name, Start: time.Now()}
 	if parent, ok := ctx.Value(ctxKey{}).(*Span); ok {
 		s.TraceID, s.Parent, s.sampled = parent.TraceID, parent.ID, parent.sampled
+	} else {
+		s.TraceID = hexID(16) // hors de toute requête : nouvelle trace, non échantillonnée
 	}
 	return context.WithValue(ctx, ctxKey{}, s), s
 }
@@ -562,6 +585,22 @@ func TestTraceAcrossServices(t *testing.T) {
 	lines := strings.Split(strings.TrimSpace(tree), "\n")
 	if len(lines) != 4 || !strings.HasPrefix(lines[0], "prêt") || !strings.HasPrefix(lines[3], "      requête SQL") {
 		t.Fatalf("arbre inattendu :\n%s", tree)
+	}
+}
+
+func TestParse(t *testing.T) {
+	const tid, sid = "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7"
+	for h, want := range map[string]struct{ sampled, ok bool }{
+		"00-" + tid + "-" + sid + "-01":                     {true, true},
+		"00-" + tid + "-" + sid + "-00":                     {false, true},
+		"00-" + tid + "-" + sid + "-03":                     {true, true}, // un autre drapeau en plus
+		"00-" + strings.Repeat("0", 32) + "-" + sid + "-01": {},
+		"00-" + strings.Repeat("z", 32) + "-" + sid + "-01": {},
+		"00-" + tid + "-" + sid:                             {},
+	} {
+		if _, _, sampled, ok := parse(h); sampled != want.sampled || ok != want.ok {
+			t.Errorf("%q : échantillonné=%t valide=%t", h, sampled, ok)
+		}
 	}
 }
 

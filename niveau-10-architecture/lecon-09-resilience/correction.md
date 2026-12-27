@@ -21,7 +21,7 @@ import (
 // exponentielle bornée, puis « full jitter » : un tirage uniforme dans [0, plafond].
 type Backoff struct {
 	Base, Max time.Duration
-	Rand      *rand.Rand // injecté : déterministe en test
+	Rand      *rand.Rand // nil en production ; un générateur à graine fixe rend un test déterministe
 }
 
 func (b Backoff) Delay(n int) time.Duration {
@@ -29,7 +29,11 @@ func (b Backoff) Delay(n int) time.Duration {
 	if ceil > b.Max || ceil <= 0 {
 		ceil = b.Max
 	}
-	return time.Duration(b.Rand.Int64N(int64(ceil) + 1))
+	draw := rand.Int64N // le générateur global est sûr en concurrence ; un *rand.Rand partagé ne l'est pas
+	if b.Rand != nil {
+		draw = b.Rand.Int64N
+	}
+	return time.Duration(draw(int64(ceil) + 1))
 }
 
 // Permanent marque une erreur qu'il est inutile de réessayer (400, 404, validation…).
@@ -400,9 +404,10 @@ func (c *CatalogClient) Title(ctx context.Context, isbn string) (string, error) 
 	var title string
 	// Le disjoncteur ENTOURE les réessais : il compte un échec par opération (après ses
 	// réessais), et un circuit ouvert évite même la première tentative.
+	var answered error // une erreur permanente : le catalogue RÉPOND (404, 400…), il n'est pas en panne
 	err := c.Breaker.Do(func() error {
 		tries := 0
-		return Retry(ctx, c.Attempts, c.Backoff, c.Sleep, func(ctx context.Context) error {
+		err := Retry(ctx, c.Attempts, c.Backoff, c.Sleep, func(ctx context.Context) error {
 			if tries++; tries > 1 {
 				c.Stats.Retries.Add(1)
 			}
@@ -410,7 +415,16 @@ func (c *CatalogClient) Title(ctx context.Context, isbn string) (string, error) 
 			title, err = c.once(ctx, isbn)
 			return err
 		})
+		var p Permanent
+		if errors.As(err, &p) {
+			answered = err
+			return nil // ne compte pas comme un échec : sinon, cinq ISBN inconnus couperaient le service
+		}
+		return err
 	})
+	if err == nil {
+		err = answered
+	}
 	if errors.Is(err, ErrOpen) {
 		c.Stats.BreakerRefused.Add(1)
 	}
@@ -442,6 +456,7 @@ func (c *CatalogClient) once(ctx context.Context, isbn string) (string, error) {
 		return body.Title, nil
 	case s == http.StatusTooManyRequests || s == http.StatusServiceUnavailable:
 		err := fmt.Errorf("catalogue : %d", s)
+		// Retry-After est un nombre de secondes, ou une date HTTP (http.ParseTime), non gérée ici.
 		if secs, perr := strconv.Atoi(resp.Header.Get("Retry-After")); perr == nil {
 			return "", RetryAfter{Wait: time.Duration(secs) * time.Second, Err: err}
 		}
@@ -461,7 +476,6 @@ package resil_test
 import (
 	"context"
 	"errors"
-	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -476,7 +490,7 @@ func newClient(url string, hc *http.Client, now *time.Time) *resil.CatalogClient
 	br := &resil.Breaker{Threshold: 5, Cooldown: 10 * time.Second, Now: func() time.Time { return *now }}
 	noWait := func(context.Context, time.Duration) error { return nil }
 	return resil.NewCatalogClient(url, hc, br,
-		resil.Backoff{Base: time.Millisecond, Max: time.Millisecond, Rand: rand.New(rand.NewPCG(1, 1))}, noWait)
+		resil.Backoff{Base: time.Millisecond, Max: time.Millisecond}, noWait) // Rand nil : client partagé
 }
 
 func TestClientCases(t *testing.T) {
@@ -530,6 +544,22 @@ func TestClientCases(t *testing.T) {
 	t.Logf("appels=%d réessais=%d refus-disjoncteur=%d", c.Stats.Calls.Load(), c.Stats.Retries.Load(), c.Stats.BreakerRefused.Load())
 }
 
+// Des 404 en série, et en parallèle : le circuit reste fermé.
+func TestNotFoundDoesNotOpenBreaker(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	now := time.Now()
+	c := newClient(srv.URL, srv.Client(), &now)
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() { c.Title(t.Context(), "inconnu") })
+	}
+	wg.Wait()
+	if _, err := c.Title(t.Context(), "inconnu"); err == nil || errors.Is(err, resil.ErrOpen) {
+		t.Fatalf("404 attendu, obtenu %v", err)
+	}
+}
+
 func TestBulkhead(t *testing.T) {
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -565,8 +595,10 @@ conception :
   immédiat protège mieux l'appelant quand la dépendance est lente. Dans les deux cas, c'est le
   sémaphore de N6 L11.
 - **Classement des erreurs** : réseau et délai → passagères ; 502/503/504/429 → passagères ; tout autre
-  statut → `Permanent`. Un 404 n'est appelé qu'**une** fois.
-- **Compteurs** : exposés pour la leçon 10 (`appels=9 réessais=8 refus-disjoncteur=3` dans le test).
+  statut → `Permanent`. Un 404 n'est appelé qu'**une** fois, et ne compte **pas** comme un échec pour le
+  disjoncteur : le catalogue a répondu. Sans cette distinction, cinq utilisateurs qui cherchent un ISBN
+  inconnu couperaient le service pour tous les autres.
+- **Compteurs** : exposés pour la leçon 10 (`appels=9 réessais=10 refus-disjoncteur=2` dans le test).
 
 ## Défi — Des clés d'idempotence pour plusieurs instances
 
@@ -621,7 +653,9 @@ func Middleware(db *sql.DB, next http.Handler) http.Handler {
 		}
 		if n, _ := res.RowsAffected(); n == 1 { // réservée (ou reprise après abandon) : on exécute
 			rec := httptest.NewRecorder()
-			next.ServeHTTP(rec, r)
+			// Contexte détaché : si le client raccroche, l'opération va au bout, et son vrai résultat
+			// (pas une annulation) est mémorisé pour le rejeu.
+			next.ServeHTTP(rec, r.WithContext(context.WithoutCancel(ctx)))
 			if _, err := db.ExecContext(context.WithoutCancel(ctx), `
 				UPDATE idempotency SET status = $3, body = $4, completed = true
 				WHERE client = $1 AND key = $2`, client, key, rec.Code, rec.Body.Bytes()); err != nil {
@@ -633,6 +667,7 @@ func Middleware(db *sql.DB, next http.Handler) http.Handler {
 			return
 		}
 		// 2. Déjà réservée : attendre la réponse de l'autre exécution (interrogation courte, bornée).
+		giveUp := time.After(Stale)
 		for {
 			var status sql.Null[int]
 			var body []byte
@@ -650,6 +685,9 @@ func Middleware(db *sql.DB, next http.Handler) http.Handler {
 			}
 			select {
 			case <-ctx.Done():
+				return
+			case <-giveUp: // l'autre instance est sans doute tombée : le client réessaiera, et reprendra la clé
+				http.Error(w, ErrInProgress.Error(), http.StatusConflict)
 				return
 			case <-time.After(20 * time.Millisecond):
 			}
@@ -781,7 +819,9 @@ est une opération distincte (`201 emprunt 2`) ; une clé réservée depuis 40 s
    (très lente, pas tombée), elle sera exécutée deux fois. On choisit `Stale` nettement plus long que le
    délai maximal d'une requête, et on accepte un risque résiduel — ou on exécute l'opération et
    l'enregistrement dans la même transaction (point 5).
-3. **Lien au client** : la clé primaire est `(client, key)`.
+3. **Lien au client** : la clé primaire est `(client, key)`. Une même clé renvoyée avec un **autre corps**
+   est une erreur du client : enregistrer aussi une empreinte de la requête, et refuser (422) si elle
+   diffère. Ce contrôle n'est pas fait ici.
 4. **Expiration** : purge par lots des clés de plus de 24 h (même technique que la purge de l'*outbox*,
    leçon 8).
 5. **Opération et réponse dans la même transaction** : si l'opération est une écriture en base, on peut

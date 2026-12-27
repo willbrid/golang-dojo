@@ -74,7 +74,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 )
@@ -151,7 +150,7 @@ func run(ctx context.Context, d Deps) error {
 			return err
 		}
 	}
-	fmt.Fprintln(d.Stdout, "écoute sur", strings.Split(ln.Addr().String(), ":")[0])
+	fmt.Fprintln(d.Stdout, "écoute sur", ln.Addr())
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
 
@@ -250,7 +249,7 @@ func TestGracefulShutdownOrder(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if want := "écoute sur 127.0.0.1\nserveur arrêté\nstockage fermé\n"; out.String() != want {
+	if want := "écoute sur " + ln.Addr().String() + "\nserveur arrêté\nstockage fermé\n"; out.String() != want {
 		t.Fatalf("ordre :\n%s", out.String())
 	}
 }

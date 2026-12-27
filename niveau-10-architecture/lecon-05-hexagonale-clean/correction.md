@@ -165,6 +165,7 @@ func (s *Service) Handler() http.Handler {
 		case err != nil:
 			http.Error(w, "erreur interne", http.StatusInternalServerError)
 		default:
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
 			json.NewEncoder(w).Encode(map[string]any{"due": due})
 		}
@@ -189,9 +190,9 @@ func (s *Service) RunCLI(ctx context.Context, args []string, out io.Writer) int 
 
 | | Exemple hexagonal | Un seul paquet |
 |---|---|---|
-| Paquets (hors `cmd`) | 6 | 1 |
-| Fichiers (hors tests) | 6 | 1 |
-| Lignes (hors tests) | 156 | 76 |
+| Paquets (hors `cmd`) | 5 | 1 |
+| Fichiers (hors tests) | 6 | 1 (ou 4, si l'on sépare domaine, service, HTTP et CLI) |
+| Lignes (hors tests) | 157 | 77, sans les adaptateurs de sortie (43 lignes, réutilisables tels quels) |
 | Interfaces | 3 (`Lending`, `Members`, `Notifier`) | 2 (`Members`, `Notifier`) |
 
 Ce qui devient plus difficile : tester le handler HTTP sans le service (E3), et remplacer un adaptateur
@@ -325,6 +326,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"io"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -340,7 +342,7 @@ import (
 
 func TestThreeEntries(t *testing.T) {
 	var out bytes.Buffer
-	l := core.New(memory.NewMembers(), console.Notifier{Out: new(bytes.Buffer)}, time.Now)
+	l := core.New(memory.NewMembers(), console.Notifier{Out: io.Discard}, time.Now)
 	cliin.Run(context.Background(), l, []string{"ada", "a"}, &out)
 	httpin.Handler(l).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/members/ada/loans/b", nil))
 	msgs := make(chan []byte, 2)
