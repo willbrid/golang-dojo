@@ -32,6 +32,57 @@ pas la fin de la boucle. Il s'exécute :
 L'intérêt est de placer la libération **juste après** l'acquisition : on ne peut plus oublier
 un chemin de sortie.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"os"
+)
+
+func check(n int) string {
+	defer fmt.Println("  sortie de check", n) // une seule ligne pour tous les return
+	if n < 0 {
+		return "négatif"
+	}
+	{
+		defer fmt.Println("  planifié dans un bloc, exécuté à la fin de la FONCTION")
+	}
+	fmt.Println("  corps terminé")
+	return "ok"
+}
+
+func crash() {
+	defer func() { fmt.Println("  rattrapé :", recover()) }()
+	defer fmt.Println("  exécuté malgré la panique")
+	panic("bug")
+}
+
+func main() {
+	fmt.Println(check(-1))
+	fmt.Println(check(1))
+	crash()
+
+	defer fmt.Println("jamais affiché : os.Exit n'attend pas les defer")
+	os.Exit(3)
+}
+```
+
+Sortie :
+
+```
+  sortie de check -1
+négatif
+  corps terminé
+  planifié dans un bloc, exécuté à la fin de la FONCTION
+  sortie de check 1
+ok
+  exécuté malgré la panique
+  rattrapé : bug
+```
+
 ### Trois règles à connaître par cœur
 
 **1. Ordre LIFO — dernier planifié, premier exécuté.**
@@ -59,6 +110,60 @@ La différence est subtile et compte réellement — c'est le piège n°1 de `de
 **3. Le récepteur d'une méthode est évalué immédiatement lui aussi.**
 ```go
 defer mu.Unlock()   // mu évalué maintenant : correct
+```
+
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+type Door struct{ name string }
+
+func (d Door) Close()     { fmt.Println("fermeture :", d.name) }
+func (d *Door) ClosePtr() { fmt.Println("fermeture (pointeur) :", d.name) }
+
+func trace(name string) string { fmt.Println("entrée :", name); return name }
+func done(name string)         { fmt.Println("sortie :", name) }
+
+func main() {
+	// 1. LIFO
+	for i := range 3 {
+		defer fmt.Println("defer", i)
+	}
+
+	// 2. Arguments évalués tout de suite ; closure lue à la sortie
+	x := 1
+	defer fmt.Println("argument :", x)
+	defer func() { fmt.Println("closure  :", x) }()
+	x = 2
+
+	// 3. Le récepteur aussi : copie de la valeur, ou copie du pointeur
+	d := Door{"entrée"}
+	defer d.Close()
+	defer d.ClosePtr()
+	d.name = "garage"
+
+	// Conséquence utile : trace s'exécute maintenant, done à la sortie.
+	defer done(trace("main"))
+	fmt.Println("fin du corps")
+}
+```
+
+Sortie :
+
+```
+entrée : main
+fin du corps
+sortie : main
+fermeture (pointeur) : garage
+fermeture : entrée
+closure  : 2
+argument : 1
+defer 2
+defer 1
+defer 0
 ```
 
 ### `defer` en boucle : le piège
@@ -93,6 +198,67 @@ for _, path := range paths {
 ```
 
 La version A est préférable : la fonction est nommée, testable, et la boucle reste lisible.
+
+Pour compter les ressources ouvertes en même temps sans épuiser celles du système, le programme
+utilise un faux fichier.
+
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+var open, peak int
+
+type file struct{}
+
+func openFile() *file  { open++; peak = max(peak, open); return &file{} }
+func (f *file) Close() { open-- }
+
+func leaky(n int) {
+	for range n {
+		f := openFile()
+		defer f.Close() // tous à la fin de leaky
+	}
+}
+
+func one() {
+	f := openFile()
+	defer f.Close() // à la fin de one, donc à chaque tour
+}
+
+func extracted(n int) {
+	for range n {
+		one()
+	}
+}
+
+func inline(n int) {
+	for range n {
+		func() {
+			f := openFile()
+			defer f.Close()
+		}()
+	}
+}
+
+func main() {
+	for _, run := range []func(int){leaky, extracted, inline} {
+		open, peak = 0, 0
+		run(10_000)
+		fmt.Println("ouverts en même temps au maximum :", peak, "| restants :", open)
+	}
+}
+```
+
+Sortie :
+
+```
+ouverts en même temps au maximum : 10000 | restants : 0
+ouverts en même temps au maximum : 1 | restants : 0
+ouverts en même temps au maximum : 1 | restants : 0
+```
 
 ### `defer` + résultats nommés : deux usages majeurs
 
@@ -136,6 +302,80 @@ func doWork(id int) (err error) {
 À utiliser avec parcimonie : ce qu'on gagne en concision, on le perd en traçabilité, car
 l'enrichissement n'est plus visible au point de retour.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+)
+
+// disk simule un fichier : l'écriture passe, la fermeture révèle le problème.
+type disk struct{ full bool }
+
+func (d disk) Write(p []byte) (int, error) { return len(p), nil }
+func (d disk) Close() error {
+	if d.full {
+		return errors.New("quota dépassé")
+	}
+	return nil
+}
+
+func naive(d disk) error {
+	defer d.Close() // erreur perdue
+	_, err := d.Write([]byte("données"))
+	return err
+}
+
+func unnamed(d disk) error {
+	var err error // variable ordinaire : return en copie déjà la valeur
+	defer func() { err = d.Close() }()
+	_, err = d.Write([]byte("données"))
+	return err
+}
+
+func safe(d disk) (err error) { // résultat NOMMÉ : le defer peut encore le changer
+	defer func() {
+		if cerr := d.Close(); cerr != nil && err == nil {
+			err = fmt.Errorf("fermeture : %w", cerr)
+		}
+	}()
+	_, err = d.Write([]byte("données"))
+	return err
+}
+
+// Usage 2 : le même contexte ajouté à chaque sortie en erreur
+func work(id int) (err error) {
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("travail %d : %w", id, err)
+		}
+	}()
+	switch id {
+	case 1:
+		return errors.New("source absente")
+	case 2:
+		return errors.New("format inconnu")
+	}
+	return nil
+}
+
+func main() {
+	full := disk{full: true}
+	fmt.Println(naive(full), unnamed(full), safe(full))
+	fmt.Println(work(1), "|", work(2), "|", work(3))
+}
+```
+
+Sortie :
+
+```
+<nil> <nil> fermeture : quota dépassé
+travail 1 : source absente | travail 2 : format inconnu | <nil>
+```
+
 ### `panic` : l'arrêt brutal
 
 ```go
@@ -161,6 +401,74 @@ Les rares usages légitimes :
 - Un invariant interne violé qui indique un bug : `panic("unreachable")`.
 
 **Jamais dans du code de bibliothèque, sur une entrée externe.**
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"regexp"
+)
+
+// MustXxx : une erreur ici signifie que le programme est mal écrit.
+var digits = regexp.MustCompile(`^[0-9]+$`)
+
+func try(name string, f func()) {
+	defer func() { fmt.Printf("%-10s %v\n", name, recover()) }()
+	f()
+}
+
+func level(n int) {
+	defer fmt.Println("defer de level", n)
+	if n == 0 {
+		panic("état impossible")
+	}
+	level(n - 1)
+}
+
+func main() {
+	fmt.Println(digits.MatchString("2026"))
+
+	// Les paniques déclenchées par le runtime
+	var m map[string]int
+	var p *int
+	s, zero, x := []int{1}, 0, any("texte")
+	try("map nil", func() { m["a"] = 1 })
+	try("pointeur", func() { fmt.Println(*p) })
+	try("indice", func() { fmt.Println(s[zero+5]) })
+	try("division", func() { fmt.Println(1 / zero) })
+	try("assertion", func() { fmt.Println(x.(int)) })
+
+	level(2) // la pile se déroule : defer 0, 1, 2, puis la trace et le code 2
+}
+```
+
+Sortie :
+
+```
+true
+map nil    assignment to entry in nil map
+pointeur   runtime error: invalid memory address or nil pointer dereference
+indice     runtime error: index out of range [5] with length 1
+division   runtime error: integer divide by zero
+assertion  interface conversion: interface {} is string, not int
+defer de level 0
+defer de level 1
+defer de level 2
+panic: état impossible
+
+goroutine 1 [running]:
+main.level(0x0)
+	…/main.go:19 +0xa5
+main.level(0x1)
+	…/main.go:21 +0x7e
+main.level(0x2)
+	…/main.go:21 +0x7e
+main.main()
+	…/main.go:37 +0x1e5
+```
 
 ### `recover` : rattraper, uniquement dans un `defer`
 
@@ -201,6 +509,70 @@ Et les erreurs annoncées par `fatal error:` ne sont **pas** rattrapables :
 `concurrent map writes`, `all goroutines are asleep - deadlock!`, `stack overflow`,
 `out of memory`… Le runtime refuse volontairement de
 laisser continuer.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"runtime"
+)
+
+func risky(n int) int { return 10 / n }
+
+// Frontière : une panique devient une erreur.
+func safe(n int) (result int, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panique rattrapée : %v", r)
+		}
+	}()
+	return risky(n), nil
+}
+
+func helper() any { return recover() }
+
+func tooFar() (err error) {
+	defer func() { // la fonction différée
+		if r := recover(); r != nil {
+			err = errors.New("rattrapé au second essai")
+		}
+	}()
+	defer func() {
+		fmt.Println("via helper :", helper()) // recover n'est pas appelé DIRECTEMENT par la fonction différée
+	}()
+	panic("bug")
+}
+
+func main() {
+	fmt.Println(safe(5))
+	fmt.Println(safe(0))
+	fmt.Println(tooFar())
+	fmt.Println("sans panique :", recover()) // nil
+
+	// Les paniques du runtime ont un type ; panic accepte sinon n'importe quelle valeur.
+	defer func() {
+		r := recover()
+		_, isRuntime := r.(runtime.Error)
+		fmt.Printf("%T, du runtime : %t\n", r, isRuntime)
+	}()
+	risky(0)
+}
+```
+
+Sortie :
+
+```
+2 <nil>
+0 panique rattrapée : runtime error: integer divide by zero
+via helper : <nil>
+rattrapé au second essai
+sans panique : <nil>
+runtime.errorString, du runtime : true
+```
 
 ## Exemple
 
@@ -333,6 +705,74 @@ func main() {
 9. **`defer` après `os.Exit`** : jamais exécuté.
 10. **`defer` avant de vérifier l'erreur d'ouverture** : la valeur est alors `nil`. `(*os.File).Close` le tolère (elle rend `os.ErrInvalid`), mais la plupart des types paniquent — le classique étant `defer resp.Body.Close()` avant d'avoir testé l'erreur d'une requête HTTP.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+)
+
+type conn struct{ name string }
+
+func (c *conn) Close() { fmt.Println("fermeture de", c.name) }
+
+func dial(name string) (*conn, error) {
+	if name == "" {
+		return nil, errors.New("adresse vide")
+	}
+	return &conn{name}, nil
+}
+
+// 10. defer AVANT le test d'erreur : c vaut nil, et Close lit c.name.
+func bad(name string) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("la vraie erreur est masquée par : %v", r)
+		}
+	}()
+	c, err := dial(name)
+	defer c.Close()
+	return err
+}
+
+func good(name string) error {
+	c, err := dial(name)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	return nil
+}
+
+func main() {
+	fmt.Println(bad(""))
+	fmt.Println(good(""))
+	fmt.Println(good("db"))
+
+	// 2. Mesurer une durée ou une valeur finale : la closure est nécessaire.
+	total := 0
+	defer fmt.Println("total (argument) :", total)
+	defer func() { fmt.Println("total (closure)  :", total) }()
+	for i := range 5 {
+		total += i
+	}
+}
+```
+
+Sortie :
+
+```
+la vraie erreur est masquée par : runtime error: invalid memory address or nil pointer dereference
+adresse vide
+fermeture de db
+<nil>
+total (closure)  : 10
+total (argument) : 0
+```
+
 ## Bonnes pratiques Go
 
 - `defer` **immédiatement après** l'acquisition réussie de la ressource — jamais avant le test d'erreur.
@@ -343,6 +783,55 @@ func main() {
 - `recover` seulement aux **frontières** : requête, tâche, goroutine de worker.
 - Protéger explicitement chaque goroutine lancée si une panique y est concevable.
 - Ne pas abuser du `defer` d'enrichissement d'erreur : la traçabilité en souffre.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+)
+
+// WithTempFile crée un fichier temporaire, le passe à fn, puis le ferme et le supprime toujours.
+func WithTempFile(fn func(*os.File) error) (err error) {
+	f, err := os.CreateTemp("", "demo-*")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		// Join écarte les nil et garde tout le reste.
+		err = errors.Join(err, f.Close(), os.Remove(f.Name()))
+	}()
+	return fn(f)
+}
+
+func main() {
+	var name string
+	err := WithTempFile(func(f *os.File) error {
+		name = f.Name()
+		_, err := f.WriteString("provisoire")
+		return err
+	})
+	_, statErr := os.Stat(name)
+	fmt.Println(err, "| supprimé :", errors.Is(statErr, os.ErrNotExist))
+
+	err = WithTempFile(func(f *os.File) error {
+		_ = f.Close() // l'erreur de la seconde fermeture sera signalée
+		return errors.New("échec du traitement")
+	})
+	fmt.Println("traitement et fermeture :", errors.Is(err, os.ErrClosed))
+}
+```
+
+Sortie :
+
+```
+<nil> | supprimé : true
+traitement et fermeture : true
+```
 
 ## Ce que je dois retenir
 

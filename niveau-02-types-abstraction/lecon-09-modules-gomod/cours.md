@@ -28,6 +28,56 @@ go 1.27
 Un dépôt peut contenir plusieurs modules (un `go.mod` par sous-répertoire), mais c'est
 inhabituel et compliqué à versionner : **un dépôt, un module** est la règle par défaut.
 
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module github.com/exemple/biblio
+
+go 1.27
+```
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"fmt"
+	"runtime/debug"
+
+	"github.com/exemple/biblio/shelf" // chemin du module + répertoire
+)
+
+func main() {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		fmt.Println("binaire construit sans module")
+		return
+	}
+	fmt.Println("module :", info.Main.Path)
+	fmt.Println("package principal :", info.Path)
+	fmt.Println(shelf.Label("Go", 3))
+}
+```
+
+```go
+// Fichier : shelf/shelf.go
+// Package shelf étiquette les rayons.
+package shelf
+
+import "fmt"
+
+func Label(theme string, n int) string { return fmt.Sprintf("%s-%03d", theme, n) }
+```
+
+Sortie :
+
+```
+module : github.com/exemple/biblio
+package principal : github.com/exemple/biblio
+Go-003
+```
+
 ### Anatomie de `go.mod`
 
 ```
@@ -69,6 +119,83 @@ Points à connaître :
   être utilisée. Comme une version publiée est réputée immuable et reste en cache dans le proxy,
   c'est le moyen prévu pour « rappeler » une version.
 
+Deux modules sur le disque : `greet` n'est publié nulle part, un `replace` indique donc où le trouver.
+Rappel : à réserver au travail local.
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple.com/app
+
+go 1.27
+
+require exemple.com/greet v0.1.0
+
+replace exemple.com/greet => ./greet
+```
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"fmt"
+
+	"exemple.com/greet"
+)
+
+func main() { fmt.Println(greet.Hello("Ada")) }
+```
+
+```go.mod
+// Fichier : greet/go.mod
+module exemple.com/greet
+
+go 1.27
+```
+
+```go
+// Fichier : greet/greet.go
+// Package greet salue.
+package greet
+
+func Hello(name string) string { return "bonjour " + name }
+```
+
+Sortie :
+
+```
+$ go run .
+bonjour Ada
+$ go list -m all
+exemple.com/app
+exemple.com/greet v0.1.0 => ./greet
+$ go mod edit -json
+{
+	"Module": {
+		"Path": "exemple.com/app"
+	},
+	"Go": "1.27",
+	"Require": [
+		{
+			"Path": "exemple.com/greet",
+			"Version": "v0.1.0"
+		}
+	],
+	"Replace": [
+		{
+			"Old": {
+				"Path": "exemple.com/greet"
+			},
+			"New": {
+				"Path": "./greet"
+			}
+		}
+	]
+}
+```
+
 ### `go.sum` : l'intégrité, pas les versions
 
 `go.sum` contient les **empreintes cryptographiques** de chaque module utilisé. Ce n'est pas
@@ -84,6 +211,48 @@ Deux services publics interviennent : le **proxy** (`proxy.golang.org`), qui gar
 en cache même si le dépôt d'origine disparaît (autant que possible, sans garantie absolue), et la **base de sommes de contrôle** (`sum.golang.org`), qui les
 authentifie. Ils se configurent par `GOPROXY`, `GOSUMDB` et `GOPRIVATE` — cette dernière étant
 indispensable pour les dépôts d'entreprise privés.
+
+Ce programme utilise un vrai module public : il faut un accès au réseau la première fois.
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple.com/ids
+
+go 1.27
+
+require github.com/google/uuid v1.6.0
+```
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"fmt"
+
+	"github.com/google/uuid"
+)
+
+func main() {
+	// Un identifiant calculé à partir d'un texte : toujours le même.
+	fmt.Println(uuid.NewSHA1(uuid.NameSpaceURL, []byte("https://go.dev")))
+}
+```
+
+Sortie :
+
+```
+$ go mod tidy
+$ cat go.sum
+github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
+github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
+$ go mod verify
+all modules verified
+$ go run .
+76d71d1b-203b-51c3-b17d-c090cb0e4e32
+```
 
 ### Le versionnement sémantique, et la règle du `/v2`
 
@@ -113,6 +282,86 @@ déroute au début.
 Les versions `v0.x.y` sont explicitement **hors garantie** : tout peut casser à chaque
 version mineure. Publier en `v0` est une façon de dire « API pas encore stable ».
 
+Les deux versions majeures de `lib` vivent dans le même programme, parce que leurs chemins diffèrent.
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple.com/app
+
+go 1.27
+
+require (
+	exemple.com/lib v1.4.0
+	exemple.com/lib/v2 v2.0.0
+)
+
+replace (
+	exemple.com/lib => ./lib
+	exemple.com/lib/v2 => ./lib/v2
+)
+```
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"fmt"
+
+	"exemple.com/lib"
+	libv2 "exemple.com/lib/v2"
+)
+
+func main() {
+	fmt.Println(lib.Area(3, 4)) // ancienne API, encore utilisée ici
+	fmt.Println(libv2.Area(libv2.Rect{W: 3, H: 4}))
+}
+```
+
+```go.mod
+// Fichier : lib/go.mod
+module exemple.com/lib
+
+go 1.27
+```
+
+```go
+// Fichier : lib/lib.go
+package lib
+
+func Area(w, h int) int { return w * h }
+```
+
+```go.mod
+// Fichier : lib/v2/go.mod
+module exemple.com/lib/v2
+
+go 1.27
+```
+
+```go
+// Fichier : lib/v2/lib.go
+package lib // le nom du package reste lib : /v2 n'est que dans le chemin
+
+type Rect struct{ W, H int }
+
+func Area(r Rect) int { return r.W * r.H } // signature différente : rupture, donc v2
+```
+
+Sortie :
+
+```
+$ go run .
+12
+12
+$ go list -m all
+exemple.com/app
+exemple.com/lib v1.4.0 => ./lib
+exemple.com/lib/v2 v2.0.0 => ./lib/v2
+```
+
 ### MVS : la sélection de version minimale
 
 C'est **la** particularité de Go face à npm, Cargo ou Maven.
@@ -137,6 +386,78 @@ Conséquences pratiques :
   que quelqu'un ne demande pas explicitement la mise à jour. C'est le contraire de la
   résolution « toujours le plus récent compatible » de npm.
 - **Les mises à jour sont un acte délibéré**, et donc traçable dans un commit.
+
+Le programme reproduit l'algorithme sur un graphe écrit à la main : suivre toutes les exigences à
+partir du module principal, et garder pour chaque module la plus haute version **demandée**.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+)
+
+type version struct {
+	path         string
+	minor, patch int // majeur 1 partout, pour simplifier
+}
+
+func (v version) String() string { return fmt.Sprintf("%s v1.%d.%d", v.path, v.minor, v.patch) }
+
+func (v version) newer(o version) bool {
+	if v.minor != o.minor {
+		return v.minor > o.minor
+	}
+	return v.patch > o.patch
+}
+
+func selectVersions(root version, requires map[version][]version) map[string]version {
+	chosen := map[string]version{}
+	seen := map[version]bool{}
+	todo := []version{root}
+	for len(todo) > 0 {
+		v := todo[0]
+		todo = todo[1:]
+		if seen[v] {
+			continue
+		}
+		seen[v] = true
+		if cur, ok := chosen[v.path]; !ok || v.newer(cur) {
+			chosen[v.path] = v
+		}
+		todo = append(todo, requires[v]...)
+	}
+	return chosen
+}
+
+func main() {
+	app := version{"app", 0, 0}
+	a, b := version{"a", 1, 0}, version{"b", 1, 0}
+	requires := map[version][]version{
+		app: {{"lib", 2, 0}, a, b},
+		a:   {{"lib", 4, 0}},
+		b:   {{"lib", 3, 0}},
+		// lib v1.9.0 existe peut-être, mais personne ne la demande : elle n'est jamais choisie.
+	}
+	chosen := selectVersions(app, requires)
+	for _, path := range slices.Sorted(maps.Keys(chosen)) {
+		fmt.Println(chosen[path])
+	}
+}
+```
+
+Sortie :
+
+```
+a v1.1.0
+app v1.0.0
+b v1.1.0
+lib v1.4.0
+```
 
 ### Les commandes du quotidien
 
@@ -164,6 +485,106 @@ Depuis **Go 1.27**, `go mod tidy` fusionne automatiquement les blocs `require` e
 les modules déclarant `go 1.27` ou plus — un détail cosmétique qui évite des conflits de
 fusion inutiles.
 
+Le `go.mod` de départ est volontairement faux : il exige un module qui ne sert plus.
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple.com/app
+
+go 1.27
+
+require (
+	exemple.com/clock v0.1.0
+	exemple.com/unused v0.1.0
+)
+
+replace (
+	exemple.com/clock => ./clock
+	exemple.com/unused => ./unused
+)
+```
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"fmt"
+
+	"exemple.com/clock"
+)
+
+func main() { fmt.Println(clock.Format(90)) }
+```
+
+```go.mod
+// Fichier : clock/go.mod
+module exemple.com/clock
+
+go 1.27
+```
+
+```go
+// Fichier : clock/clock.go
+package clock
+
+import "fmt"
+
+func Format(minutes int) string { return fmt.Sprintf("%dh%02d", minutes/60, minutes%60) }
+```
+
+```go.mod
+// Fichier : unused/go.mod
+module exemple.com/unused
+
+go 1.27
+```
+
+```go
+// Fichier : unused/unused.go
+package unused
+```
+
+Sortie :
+
+```
+$ cat go.mod
+module exemple.com/app
+
+go 1.27
+
+require (
+	exemple.com/clock v0.1.0
+	exemple.com/unused v0.1.0
+)
+
+replace (
+	exemple.com/clock => ./clock
+	exemple.com/unused => ./unused
+)
+$ go mod tidy
+$ cat go.mod
+module exemple.com/app
+
+go 1.27
+
+require exemple.com/clock v0.1.0
+
+replace (
+	exemple.com/clock => ./clock
+	exemple.com/unused => ./unused
+)
+$ go mod why exemple.com/clock
+# exemple.com/clock
+exemple.com/app
+exemple.com/clock
+$ go mod why exemple.com/unused
+# exemple.com/unused
+(main module does not need package exemple.com/unused)
+```
+
 ### Installer un outil ≠ ajouter une dépendance
 
 ```bash
@@ -186,6 +607,72 @@ go tool goimports -w .
 Cela remplace l'ancien bricolage du fichier `tools.go` avec des imports anonymes, qu'on croise
 encore dans beaucoup de projets.
 
+L'outil est ici un package du module lui-même, ce qui évite tout téléchargement. Pour un outil
+externe, `go get -tool exemple.com/outil@v1.2.3` écrit la directive `tool` et le `require`.
+(`go tool` seul liste aussi les outils livrés avec Go ; ils sont omis ci-dessous.)
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple.com/app
+
+go 1.27
+
+tool exemple.com/app/tools/wc-go
+```
+
+```go
+// Fichier : main.go
+package main
+
+import "fmt"
+
+func main() { fmt.Println("application") }
+```
+
+```go
+// Fichier : tools/wc-go/main.go
+// Commande wc-go : compte les lignes non vides d'un fichier.
+package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+)
+
+func main() {
+	if len(os.Args) != 2 {
+		fmt.Fprintln(os.Stderr, "usage : wc-go <fichier>")
+		os.Exit(1)
+	}
+	data, err := os.ReadFile(os.Args[1])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	n := 0
+	for l := range strings.Lines(string(data)) {
+		if strings.TrimSpace(l) != "" {
+			n++
+		}
+	}
+	fmt.Println(os.Args[1], ":", n, "lignes")
+}
+```
+
+Sortie :
+
+```
+$ go tool
+wc-go (exemple.com/app/tools/wc-go)
+$ go tool wc-go main.go
+main.go : 3 lignes
+$ go run .
+application
+```
+
 ### `go.work` : plusieurs modules en développement
 
 Quand on travaille simultanément sur deux modules qui se référencent :
@@ -196,6 +683,61 @@ go work init ./api ./lib
 
 `go.work` redirige localement sans toucher aux `go.mod`. **Ne pas le committer**
 (il est dans notre `.gitignore`). C'est le remplaçant propre du `replace` local.
+
+#### Programme complet
+
+```go.mod
+// Fichier : api/go.mod
+module exemple.com/api
+
+go 1.27
+```
+
+```go
+// Fichier : api/main.go
+package main
+
+import (
+	"fmt"
+
+	"exemple.com/lib" // trouvé grâce à go.work, sans require ni replace
+)
+
+func main() { fmt.Println(lib.Version()) }
+```
+
+```go.mod
+// Fichier : lib/go.mod
+module exemple.com/lib
+
+go 1.27
+```
+
+```go
+// Fichier : lib/lib.go
+package lib
+
+func Version() string { return "la copie locale, en cours de modification" }
+```
+
+Sortie :
+
+```
+$ go work init ./api ./lib
+$ cat go.work
+go 1.27.5
+
+use (
+	./api
+	./lib
+)
+$ go run ./api
+la copie locale, en cours de modification
+$ cat api/go.mod
+module exemple.com/api
+
+go 1.27
+```
 
 ### Publier un module
 
@@ -209,6 +751,56 @@ Point crucial : **une version publiée doit être considérée comme définitive
 l'étiquette ne la fait pas disparaître du proxy, et la réécrire provoque chez les autres une
 erreur de somme de contrôle. D'où l'existence de
 `retract`, et d'où l'importance de ne pas publier `v1.0.0` à la légère.
+
+On ne publie rien ici : le programme montre seulement que l'étiquette git **est** la version. Depuis
+Go 1.24, `go build` l'inscrit dans le binaire.
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple.com/hello
+
+go 1.27
+```
+
+```
+# Fichier : .gitignore
+prog
+```
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"fmt"
+	"runtime/debug"
+	"strings"
+)
+
+func main() {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return
+	}
+	v := info.Main.Version
+	if strings.Count(v, "-") >= 2 { // v0.0.0-<date>-<commit>
+		v = "pseudo-version (aucune étiquette)"
+	}
+	fmt.Println(info.Main.Path, v)
+}
+```
+
+Sortie :
+
+```
+$ git init -q . && git add . && git -c user.name=demo -c user.email=demo@exemple.com commit -qm initial
+$ go build -o prog . && ./prog
+exemple.com/hello pseudo-version (aucune étiquette)
+$ git tag v0.1.0 && go build -o prog . && ./prog
+exemple.com/hello v0.1.0
+```
 
 ## Exemple
 

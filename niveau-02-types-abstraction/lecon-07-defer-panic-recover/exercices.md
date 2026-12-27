@@ -23,8 +23,10 @@ Expliquer chaque ligne de la sortie.
 
 **E2 — `defer` en boucle.**
 Écrire un programme qui ouvre 2000 fois le même fichier dans une boucle avec
-`defer f.Close()`. Observer ce qui se passe (message `too many open files`). Vérifier la
-limite avec `ulimit -n`. Puis corriger de **deux** façons différentes.
+`defer f.Close()`. Abaisser d'abord la limite dans le terminal avec `ulimit -n 256` (sinon elle peut
+être bien supérieure à 2000), puis observer le message `too many open files`. Compiler avec
+`go build` et lancer le binaire, pour que la limite ne gêne pas la commande `go`. Puis corriger de
+**deux** façons différentes.
 
 **E3 — Résultat nommé.**
 Écrire deux versions de la même fonction : l'une avec `defer f.Close()` nu, l'autre avec un
@@ -35,7 +37,8 @@ un type maison implémentant `io.WriteCloser`.)*
 
 **E4 — `recover` mal placé.**
 Écrire trois versions : `recover` appelé directement dans la fonction, `recover` dans une
-fonction appelée par la fonction paniquante, `recover` dans un `defer`. Une seule fonctionne.
+fonction appelée par la fonction différée, `recover` dans la fonction différée elle-même. Une seule
+fonctionne.
 Vérifier, expliquer précisément pourquoi.
 
 **E5 — `recover` et goroutines.**

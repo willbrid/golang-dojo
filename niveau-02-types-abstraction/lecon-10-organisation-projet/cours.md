@@ -25,6 +25,60 @@ fait pas une recommandation pour un projet de 2 000 lignes.
 
 La règle réelle est celle de la leçon 8 : **structurer quand la douleur apparaît**, pas avant.
 
+#### Programme complet
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"fmt"
+
+	"exemple/engine"
+	"exemple/very/deep/words"
+)
+
+func main() {
+	// La commande go se moque des noms de répertoires : seuls comptent le chemin
+	// d'import et quelques noms réservés (internal, vendor, testdata, préfixes _ et .).
+	fmt.Println(engine.Start(), words.Count("un deux trois"))
+}
+```
+
+```go
+// Fichier : engine/engine.go
+package engine
+
+func Start() string { return "démarré" }
+```
+
+```go
+// Fichier : very/deep/words/words.go
+package words
+
+import "strings"
+
+func Count(s string) int { return len(strings.Fields(s)) }
+```
+
+```go
+// Fichier : _draft/draft.go
+package draft // préfixe _ : ignoré par go build ./... et go list ./...
+
+func Broken() int { return "pas un int" }
+```
+
+Sortie :
+
+```
+$ go list ./...
+exemple
+exemple/engine
+exemple/very/deep/words
+$ go run .
+démarré 3
+```
+
 ### Quatre stades de croissance
 
 **Stade 1 — un fichier.** Jusqu'à ~300 lignes.
@@ -72,6 +126,79 @@ commandes et des packages importables. Avec un seul exécutable, `main.go` à la
 simple et tout aussi correct. (Le guide officiel conseille `cmd/` pour un projet de serveur, qui
 accumule souvent d'autres répertoires que du Go : les deux choix se défendent.)
 
+Le stade 4 en miniature : deux commandes partagent le même code interne.
+
+#### Programme complet
+
+```go
+// Fichier : cmd/greet/main.go
+// Commande greet : salue chaque nom reçu.
+package main
+
+import (
+	"fmt"
+	"os"
+
+	"exemple/internal/names"
+)
+
+func main() {
+	for _, n := range names.Unique(os.Args[1:]) {
+		fmt.Println("bonjour", n)
+	}
+}
+```
+
+```go
+// Fichier : cmd/stats/main.go
+// Commande stats : compte les noms.
+package main
+
+import (
+	"fmt"
+	"os"
+
+	"exemple/internal/names"
+)
+
+func main() {
+	args := os.Args[1:]
+	fmt.Println(len(args), "noms,", len(names.Unique(args)), "différents")
+}
+```
+
+```go
+// Fichier : internal/names/names.go
+// Package names traite des listes de noms.
+package names
+
+// Unique retourne les noms sans doublon, dans l'ordre d'apparition.
+func Unique(list []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, n := range list {
+		if !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	return out
+}
+```
+
+Sortie :
+
+```
+$ go run ./cmd/greet Ada
+bonjour Ada
+$ go run ./cmd/stats Ada Alan Ada
+3 noms, 2 différents
+$ go list ./...
+exemple/cmd/greet
+exemple/cmd/stats
+exemple/internal/names
+```
+
 ### `internal/`, `pkg/` : ce qu'ils valent
 
 **`internal/` est un mécanisme de la commande `go`** (leçon 8) : il empêche réellement l'import
@@ -88,6 +215,80 @@ exporté devient un engagement de compatibilité involontaire.
 **Recommandation :** ne pas utiliser `pkg/` par défaut. Un projet applicatif met son code sous
 `internal/`. Une bibliothèque met ses packages à la racine — comme le fait la bibliothèque
 standard.
+
+Un second module, `client`, essaie d'importer les deux.
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple.com/projet
+
+go 1.27
+```
+
+```go
+// Fichier : pkg/api/api.go
+package api
+
+import "exemple.com/projet/internal/core" // permis : même module
+
+func Answer() int { return core.Compute() }
+```
+
+```go
+// Fichier : internal/core/core.go
+package core
+
+func Compute() int { return 42 }
+```
+
+```go.mod
+// Fichier : client/go.mod
+module exemple.com/client
+
+go 1.27
+
+require exemple.com/projet v0.0.0
+
+replace exemple.com/projet => ../
+```
+
+```go
+// Fichier : client/good/main.go
+package main
+
+import (
+	"fmt"
+
+	"exemple.com/projet/pkg/api" // pkg n'a aucun sens particulier : un nom comme un autre
+)
+
+func main() { fmt.Println(api.Answer()) }
+```
+
+```go
+// Fichier : client/bad/main.go
+package main
+
+import (
+	"fmt"
+
+	"exemple.com/projet/internal/core"
+)
+
+func main() { fmt.Println(core.Compute()) }
+```
+
+Sortie :
+
+```
+$ cd client && go run ./good
+42
+$ cd client && go build ./bad
+package exemple.com/client/bad
+	bad/main.go:6:2: use of internal package exemple.com/projet/internal/core not allowed
+```
 
 ### Découper par domaine, pas par couche
 
@@ -124,6 +325,89 @@ L'honnêteté oblige à nuancer : sur un projet de quatre types et deux écrans,
 couche fonctionne très bien et se lit facilement. Le problème n'apparaît qu'à partir de
 quelques milliers de lignes — mais il apparaît **toujours**, et la migration est douloureuse.
 
+Le panier a besoin d'un prix. Il le demande par une petite interface, et `main` relie les deux domaines.
+
+#### Programme complet
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"fmt"
+
+	"exemple/internal/cart"
+	"exemple/internal/catalog"
+)
+
+func main() {
+	products := catalog.New()
+	products.SetPrice("livre", 1500)
+
+	c := cart.New(products) // *catalog.Catalog satisfait l'interface de cart
+	fmt.Println(c.Add("livre", 2), c.Add("gomme", 1))
+	fmt.Println(c.Total())
+}
+```
+
+```go
+// Fichier : internal/catalog/catalog.go
+// Package catalog connaît les produits et leurs prix.
+package catalog
+
+type Catalog struct{ prices map[string]int }
+
+func New() *Catalog { return &Catalog{prices: map[string]int{}} }
+
+func (c *Catalog) SetPrice(name string, cents int) { c.prices[name] = cents }
+
+func (c *Catalog) Price(name string) (int, bool) { p, ok := c.prices[name]; return p, ok }
+```
+
+```go
+// Fichier : internal/cart/cart.go
+// Package cart gère le panier d'un client.
+package cart
+
+import "fmt"
+
+type pricer interface {
+	Price(name string) (int, bool)
+}
+
+type line struct{ qty, unit int } // privé, et partagé par toute la logique du domaine
+
+type Cart struct {
+	prices pricer
+	lines  map[string]line
+}
+
+func New(p pricer) *Cart { return &Cart{prices: p, lines: map[string]line{}} }
+
+func (c *Cart) Add(name string, qty int) error {
+	unit, ok := c.prices.Price(name)
+	if !ok {
+		return fmt.Errorf("produit inconnu : %s", name)
+	}
+	c.lines[name] = line{qty: c.lines[name].qty + qty, unit: unit}
+	return nil
+}
+
+func (c *Cart) Total() (cents int) {
+	for _, l := range c.lines {
+		cents += l.qty * l.unit
+	}
+	return cents
+}
+```
+
+Sortie :
+
+```
+<nil> produit inconnu : gomme
+3000
+```
+
 ### `main` doit être mince
 
 ```go
@@ -155,6 +439,46 @@ Raisons :
 Le rôle de `main` est le **câblage** : lire la configuration, construire les dépendances, les
 brancher, démarrer. Aucune logique métier.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+)
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, "erreur :", err)
+		os.Exit(1) // plus rien à libérer ici
+	}
+}
+
+func run() error {
+	defer fmt.Println("connexion fermée") // s'exécute, car run RETOURNE son erreur
+	fmt.Println("connexion ouverte")
+	return serve(0)
+}
+
+func serve(port int) error {
+	if port == 0 {
+		return errors.New("port non configuré")
+	}
+	return nil
+}
+```
+
+Sortie :
+
+```
+connexion ouverte
+connexion fermée
+erreur : port non configuré
+```
+
 ### Où vont les tests, la configuration, les données
 
 - **Tests** : à côté du code, dans le même répertoire (`user_test.go` près de `user.go`).
@@ -166,6 +490,111 @@ brancher, démarrer. Aucune logique métier.
   dépend de fichiers externes perd une grande partie de son intérêt.
 - **Documentation** : `README.md` à la racine, commentaire `// Package x …` dans chaque
   package, éventuellement un `doc.go`.
+
+`//go:embed` (niveau 4) copie un fichier dans le binaire à la compilation ; `go test` est le sujet
+du niveau 5.
+
+#### Programme complet
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"fmt"
+	"os"
+
+	"exemple/internal/config"
+	"exemple/internal/greeting"
+)
+
+func main() {
+	cfg := config.Load()
+	msg, err := greeting.For(cfg.Lang)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Println(msg)
+}
+```
+
+```go
+// Fichier : internal/config/config.go
+// Package config lit la configuration dans l'environnement.
+package config
+
+import (
+	"cmp"
+	"os"
+)
+
+type Config struct{ Lang string }
+
+func Load() Config {
+	return Config{Lang: cmp.Or(os.Getenv("GREETING_LANG"), "fr")} // valeur par défaut : fr
+}
+```
+
+```go
+// Fichier : internal/greeting/greeting.go
+// Package greeting fournit des salutations par langue.
+package greeting
+
+import (
+	_ "embed"
+	"fmt"
+	"strings"
+)
+
+//go:embed greetings.txt
+var data string // le fichier de données vit à côté du code qui l'utilise
+
+func For(lang string) (string, error) {
+	for l := range strings.Lines(data) {
+		code, text, _ := strings.Cut(strings.TrimSpace(l), "=")
+		if code == lang {
+			return text, nil
+		}
+	}
+	return "", fmt.Errorf("langue inconnue : %q", lang)
+}
+```
+
+```
+# Fichier : internal/greeting/greetings.txt
+fr=bonjour
+en=hello
+```
+
+```go
+// Fichier : internal/greeting/greeting_test.go
+package greeting
+
+import "testing"
+
+func TestFor(t *testing.T) { // le test aussi est à côté
+	if got, err := For("fr"); err != nil || got != "bonjour" {
+		t.Errorf("For(fr) = %q, %v", got, err)
+	}
+	if _, err := For("xx"); err == nil {
+		t.Error("For(xx) : une erreur était attendue")
+	}
+}
+```
+
+Sortie :
+
+```
+$ go test ./...
+?   	exemple	[no test files]
+?   	exemple/internal/config	[no test files]
+ok  	exemple/internal/greeting	0.005s
+$ go run .
+bonjour
+$ GREETING_LANG=en go run .
+hello
+```
 
 ### Trois structures qui marchent
 
@@ -204,6 +633,91 @@ slugify/
     └── tables/          détails d'implémentation, non importables
 ```
 
+La troisième forme, la bibliothèque : l'API à la racine, les détails sous `internal/`.
+
+#### Programme complet
+
+```go.mod
+// Fichier : go.mod
+module exemple.com/roman
+
+go 1.27
+```
+
+```go
+// Fichier : roman.go
+// Package roman écrit des nombres en chiffres romains.
+package roman
+
+import (
+	"fmt"
+	"strings"
+
+	"exemple.com/roman/internal/tables"
+)
+
+// Format écrit n en chiffres romains. n doit être compris entre 1 et 3999.
+func Format(n int) (string, error) {
+	if n < 1 || n > 3999 {
+		return "", fmt.Errorf("roman : %d hors de [1,3999]", n)
+	}
+	var b strings.Builder
+	for _, s := range tables.Symbols {
+		for n >= s.Value {
+			b.WriteString(s.Text)
+			n -= s.Value
+		}
+	}
+	return b.String(), nil
+}
+```
+
+```go
+// Fichier : internal/tables/tables.go
+// Package tables contient les symboles, du plus grand au plus petit.
+package tables
+
+type Symbol struct {
+	Value int
+	Text  string
+}
+
+var Symbols = []Symbol{
+	{1000, "M"}, {900, "CM"}, {500, "D"}, {400, "CD"}, {100, "C"}, {90, "XC"},
+	{50, "L"}, {40, "XL"}, {10, "X"}, {9, "IX"}, {5, "V"}, {4, "IV"}, {1, "I"},
+}
+```
+
+```go
+// Fichier : example/main.go
+package main
+
+import (
+	"fmt"
+
+	"exemple.com/roman"
+)
+
+func main() {
+	fmt.Println(roman.Format(2026))
+	fmt.Println(roman.Format(4000))
+}
+```
+
+Sortie :
+
+```
+$ go doc .
+package roman // import "exemple.com/roman"
+
+Package roman écrit des nombres en chiffres romains.
+
+func Format(n int) (string, error)
+$ go run ./example
+MMXXVI <nil>
+ roman : 4000 hors de [1,3999]
+```
+
 ### Les pièges de la sur-structuration
 
 Un projet de 500 lignes réparti sur douze packages coûte plus qu'il ne rapporte :
@@ -220,6 +734,111 @@ fonction, le découpage est mauvais — trop fin, ou fondé sur le mauvais crit�
 La bonne trajectoire est **un seul package jusqu'à ce que ce soit douloureux**, puis découper
 selon la ligne de fracture qui s'est révélée d'elle-même. Un découpage tardif et juste vaut
 mieux qu'un découpage précoce et faux.
+
+Deux versions du même programme. La première a trois packages, donc trois identifiants exportés pour
+un seul appelant :
+
+#### Programme complet : version trop découpée
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"fmt"
+
+	"exemple/formatter"
+	"exemple/parser"
+	"exemple/summer"
+)
+
+func main() { fmt.Println(formatter.Format(summer.Sum(parser.Parse("3 4 5")))) }
+```
+
+```go
+// Fichier : parser/parser.go
+package parser
+
+import (
+	"strconv"
+	"strings"
+)
+
+func Parse(s string) (nums []int) {
+	for _, f := range strings.Fields(s) {
+		if n, err := strconv.Atoi(f); err == nil {
+			nums = append(nums, n)
+		}
+	}
+	return nums
+}
+```
+
+```go
+// Fichier : summer/summer.go
+package summer
+
+func Sum(nums []int) (total int) {
+	for _, n := range nums {
+		total += n
+	}
+	return total
+}
+```
+
+```go
+// Fichier : formatter/formatter.go
+package formatter
+
+import "fmt"
+
+func Format(n int) string { return fmt.Sprintf("total = %d", n) }
+```
+
+Sortie :
+
+```
+total = 12
+```
+
+La seconde tient dans un seul package : rien n'est exporté, tout se lit d'un trait. Un fichier
+`parse.go` à côté de `main.go` suffirait si elle grandissait.
+
+#### Programme complet : version à plat
+
+```go
+package main
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+func main() { fmt.Printf("total = %d\n", sum(parse("3 4 5"))) }
+
+func parse(s string) (nums []int) {
+	for _, f := range strings.Fields(s) {
+		if n, err := strconv.Atoi(f); err == nil {
+			nums = append(nums, n)
+		}
+	}
+	return nums
+}
+
+func sum(nums []int) (total int) {
+	for _, n := range nums {
+		total += n
+	}
+	return total
+}
+```
+
+Sortie :
+
+```
+total = 12
+```
 
 ## Exemple
 
@@ -311,6 +930,43 @@ package catalog
 9. **Répertoire `tests/`** : ce n'est pas la convention Go.
 10. **Structurer avant d'avoir mal.**
 
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+// 8. Configuration globale : le résultat dépend d'un état invisible dans la signature.
+var taxRate = 20
+
+func priceGlobal(net int) int { return net + net*taxRate/100 }
+
+// La même règle, avec ses dépendances visibles
+type Pricing struct{ TaxRate int }
+
+func (p Pricing) Price(net int) int { return net + net*p.TaxRate/100 }
+
+func discountCampaign() { taxRate = 0 } // du code lointain modifie la globale
+
+func main() {
+	fmt.Println(priceGlobal(1000))
+	discountCampaign()
+	fmt.Println(priceGlobal(1000)) // même appel, autre résultat
+
+	fr, ch := Pricing{TaxRate: 20}, Pricing{TaxRate: 8}
+	fmt.Println(fr.Price(1000), ch.Price(1000)) // deux configurations côte à côte
+}
+```
+
+Sortie :
+
+```
+1200
+1000
+1200 1080
+```
+
 ## Bonnes pratiques Go
 
 - Commencer **plat**, découper quand la douleur se manifeste.
@@ -321,6 +977,79 @@ package catalog
 - Le cœur métier ne dépend de rien d'extérieur.
 - Un commentaire de package d'une phrase — si elle contient « et », interroger le découpage.
 - Ressources embarquées dans le binaire plutôt que fichiers externes.
+
+#### Programme complet
+
+```go
+// Fichier : main.go
+package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+
+	"exemple/internal/duration"
+)
+
+func main() {
+	if err := run(os.Args[1:], os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, "erreur :", err)
+		os.Exit(1) // le seul os.Exit du programme
+	}
+}
+
+// run reçoit ses arguments et sa sortie : aucune globale.
+func run(args []string, stdout io.Writer) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage : total <minutes>…")
+	}
+	total, err := duration.Sum(args)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(stdout, duration.Format(total))
+	return err
+}
+```
+
+```go
+// Fichier : internal/duration/duration.go
+// Package duration additionne des durées en minutes.
+package duration
+
+import (
+	"fmt"
+	"strconv"
+)
+
+// Sum additionne des nombres de minutes écrits en texte.
+func Sum(minutes []string) (int, error) {
+	total := 0
+	for _, m := range minutes {
+		n, err := strconv.Atoi(m)
+		if err != nil {
+			return 0, fmt.Errorf("durée %q : %w", m, err)
+		}
+		total += n
+	}
+	return total, nil
+}
+
+// Format écrit une durée sous la forme 1h05.
+func Format(minutes int) string { return fmt.Sprintf("%dh%02d", minutes/60, minutes%60) }
+```
+
+Sortie :
+
+```
+$ go run . 12 30
+0h42
+$ go run . 12 x
+erreur : durée "x" : strconv.Atoi: parsing "x": invalid syntax
+$ go run .
+erreur : usage : total <minutes>…
+```
 
 ## Ce que je dois retenir
 

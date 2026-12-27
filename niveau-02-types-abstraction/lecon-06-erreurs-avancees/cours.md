@@ -46,6 +46,59 @@ exposer un détail d'implémentation).
 
 Un `fmt.Errorf` peut contenir **plusieurs** `%w` depuis Go 1.20 : la chaîne devient un arbre.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+)
+
+func read(path string) error {
+	_, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("lecture de la configuration : %w", err)
+	}
+	return nil
+}
+
+func main() {
+	err := fmt.Errorf("chargement du profil : %w", read("app.yaml"))
+	fmt.Println(err)
+
+	// Parcourir la chaîne, maillon par maillon
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		fmt.Printf("  %-16T %v\n", e, e)
+	}
+	fmt.Println(errors.Is(err, os.ErrNotExist))
+
+	// %v : même texte, chaîne coupée
+	flat := fmt.Errorf("chargement du profil : %v", read("app.yaml"))
+	fmt.Println(flat.Error() == err.Error(), errors.Unwrap(flat) == nil, errors.Is(flat, os.ErrNotExist))
+
+	// Plusieurs %w (Go 1.20+) : un arbre
+	errA, errB := errors.New("a"), errors.New("b")
+	both := fmt.Errorf("deux causes : %w ; %w", errA, errB)
+	fmt.Println(errors.Is(both, errA), errors.Is(both, errB))
+}
+```
+
+Sortie :
+
+```
+chargement du profil : lecture de la configuration : open app.yaml: no such file or directory
+  *fmt.wrapError   chargement du profil : lecture de la configuration : open app.yaml: no such file or directory
+  *fmt.wrapError   lecture de la configuration : open app.yaml: no such file or directory
+  *fs.PathError    open app.yaml: no such file or directory
+  syscall.Errno    no such file or directory
+true
+true true false
+true true
+```
+
 ### `errors.Is` — « est-ce cette erreur-là ? »
 
 ```go
@@ -65,6 +118,54 @@ des erreurs paramétrées.
 **Les sentinelles sont un contrat public.** Exporter `ErrNotFound`, c'est promettre de la
 retourner dans les mêmes circonstances pour toujours. Elles conviennent quand l'appelant n'a
 besoin que de distinguer un **cas**, sans donnée associée.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io"
+)
+
+var ErrNotFound = errors.New("introuvable")
+
+// StatusError personnalise la comparaison : deux erreurs de même code sont équivalentes.
+type StatusError struct {
+	Code int
+	URL  string
+}
+
+func (e *StatusError) Error() string { return fmt.Sprintf("%s : statut %d", e.URL, e.Code) }
+
+func (e *StatusError) Is(target error) bool {
+	t, ok := target.(*StatusError)
+	return ok && t.Code == e.Code
+}
+
+func main() {
+	err := fmt.Errorf("utilisateur 7 : %w", ErrNotFound)
+	fmt.Println(err == ErrNotFound, errors.Is(err, ErrNotFound))
+	fmt.Println(errors.Is(err, io.EOF))
+
+	// Même texte, autre sentinelle : non. C'est l'identité qui compte.
+	fmt.Println(errors.Is(err, errors.New("introuvable")))
+
+	got := fmt.Errorf("appel : %w", &StatusError{Code: 503, URL: "http://a.local"})
+	fmt.Println(errors.Is(got, &StatusError{Code: 503}), errors.Is(got, &StatusError{Code: 404}))
+}
+```
+
+Sortie :
+
+```
+false true
+false
+false
+true false
+```
 
 ### `errors.As` — « y a-t-il une erreur de ce type-là ? »
 
@@ -92,6 +193,59 @@ if pathErr, ok := errors.AsType[*fs.PathError](err); ok {
 `errors.As` reste la forme qu'on rencontre dans la quasi-totalité du code existant.
 
 **`Is` pour reconnaître un cas, `As` pour récupérer des données.** C'est tout l'arbitrage.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"strconv"
+)
+
+func main() {
+	_, err := os.Open("absent/data.txt")
+	err = fmt.Errorf("import : %w", err)
+
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		fmt.Println(pathErr.Op, "|", pathErr.Path, "|", pathErr.Err)
+	}
+
+	// Go 1.26+ : sans variable préalable, sans pointeur
+	if pe, ok := errors.AsType[*fs.PathError](err); ok {
+		fmt.Println(pe.Path)
+	}
+	_, ok := errors.AsType[*strconv.NumError](err)
+	fmt.Println(ok) // aucune erreur de ce type dans la chaîne
+
+	// La cible peut être une INTERFACE : « une erreur qui sait dire si c'est un délai dépassé ».
+	var t interface{ Timeout() bool }
+	if errors.As(err, &t) {
+		fmt.Println("délai dépassé :", t.Timeout())
+	}
+
+	_, err = strconv.Atoi("12a")
+	var ne *strconv.NumError
+	if errors.As(err, &ne) {
+		fmt.Printf("%s(%q) : %v\n", ne.Func, ne.Num, ne.Err)
+	}
+}
+```
+
+Sortie :
+
+```
+open | absent/data.txt | no such file or directory
+absent/data.txt
+false
+délai dépassé : false
+Atoi("12a") : invalid syntax
+```
 
 ### Les types d'erreur
 
@@ -125,6 +279,63 @@ Trois points de conception, tous importants :
    ```
    Toujours `return nil` littéralement dans le chemin de succès.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"strconv"
+)
+
+type ValidationError struct {
+	Field, Value string
+	Err          error
+}
+
+func (e *ValidationError) Error() string {
+	return fmt.Sprintf("champ %q (valeur %q) : %v", e.Field, e.Value, e.Err)
+}
+func (e *ValidationError) Unwrap() error { return e.Err }
+
+var errTooSmall = errors.New("doit être positif")
+
+func parseQty(s string) (int, error) { // error, et non *ValidationError
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, &ValidationError{"quantité", s, err}
+	}
+	if n <= 0 {
+		return 0, &ValidationError{"quantité", s, errTooSmall}
+	}
+	return n, nil // le nil littéral
+}
+
+func main() {
+	for _, s := range []string{"5", "x", "-1"} {
+		n, err := parseQty(s)
+		fmt.Println(n, err)
+		if ve, ok := errors.AsType[*ValidationError](err); ok {
+			fmt.Println("  à corriger :", ve.Field, // la donnée
+				"| syntaxe :", errors.Is(err, strconv.ErrSyntax), // la cause, grâce à Unwrap
+				"| trop petit :", errors.Is(err, errTooSmall))
+		}
+	}
+}
+```
+
+Sortie :
+
+```
+5 <nil>
+0 champ "quantité" (valeur "x") : strconv.Atoi: parsing "x": invalid syntax
+  à corriger : quantité | syntaxe : true | trop petit : false
+0 champ "quantité" (valeur "-1") : doit être positif
+  à corriger : quantité | syntaxe : false | trop petit : true
+```
+
 ### Sentinelle ou type ? Le vrai arbitrage
 
 | | Sentinelle (`errors.New`) | Type d'erreur |
@@ -138,6 +349,66 @@ Trois points de conception, tous importants :
 **Et une troisième option, souvent la meilleure : aucune des deux.** Si aucun appelant ne
 distingue ce cas, un `fmt.Errorf` bien rédigé suffit. Créer une sentinelle « au cas où »,
 c'est figer une API publique sans utilisateur.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+)
+
+// L'appelant veut seulement SAVOIR → sentinelle.
+var ErrClosed = errors.New("guichet fermé")
+
+// L'appelant veut AGIR sur une donnée → type.
+type QuotaError struct{ RetryAfter int } // secondes
+
+func (e *QuotaError) Error() string {
+	return fmt.Sprintf("quota atteint, réessayer dans %d s", e.RetryAfter)
+}
+
+func withdraw(amount int) error {
+	switch {
+	case amount == 1:
+		return ErrClosed
+	case amount == 2:
+		return &QuotaError{RetryAfter: 30}
+	case amount <= 0:
+		// Personne ne distingue ce cas : un message suffit.
+		return fmt.Errorf("montant invalide : %d", amount)
+	}
+	return nil
+}
+
+func main() {
+	for _, amount := range []int{1, 2, -5, 50} {
+		err := withdraw(amount)
+		var q *QuotaError
+		switch {
+		case err == nil:
+			fmt.Println("servi")
+		case errors.Is(err, ErrClosed):
+			fmt.Println("revenir demain")
+		case errors.As(err, &q):
+			fmt.Println("attendre", q.RetryAfter, "s")
+		default:
+			fmt.Println("refusé :", err)
+		}
+	}
+}
+```
+
+Sortie :
+
+```
+revenir demain
+attendre 30 s
+refusé : montant invalide : -5
+servi
+```
 
 ### `errors.Join` — plusieurs erreurs à la fois
 
@@ -160,6 +431,61 @@ Quand choisir quoi :
 - **`errors.Join`** à la frontière d'une API qui doit retourner un seul `error` ;
 - **`[]error` explicite** à l'intérieur, quand on veut compter, trier, paginer ou n'afficher
   que les dix premières.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
+var ErrEmpty = errors.New("ligne vide")
+
+func validate(line string) error {
+	if strings.TrimSpace(line) == "" {
+		return ErrEmpty
+	}
+	if !strings.Contains(line, "=") {
+		return fmt.Errorf("%q : signe = absent", line)
+	}
+	return nil
+}
+
+func check(lines []string) error {
+	var errs []error
+	for i, l := range lines {
+		if err := validate(l); err != nil {
+			errs = append(errs, fmt.Errorf("ligne %d : %w", i+1, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func main() {
+	fmt.Println(check([]string{"a=1"}) == nil)
+	fmt.Println(errors.Join(nil, nil) == nil) // les nil sont écartés
+
+	err := check([]string{"a=1", "", "b"})
+	fmt.Println(err)
+	fmt.Println("vide quelque part :", errors.Is(err, ErrEmpty))
+	fmt.Println("Unwrap au singulier :", errors.Unwrap(err))
+}
+```
+
+Sortie :
+
+```
+true
+true
+ligne 2 : ligne vide
+ligne 3 : "b" : signe = absent
+vide quelque part : true
+Unwrap au singulier : <nil>
+```
 
 ### Où enrichir, et de combien
 
@@ -184,12 +510,125 @@ Soit on la retourne (en l'enrichissant), soit on la traite (en la journalisant).
 deux produit la même erreur dix fois dans les logs, à dix niveaux différents. La journalisation
 appartient au **point de décision**, généralement le plus haut niveau.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+)
+
+// storage : connaît le chemin (déjà dans l'erreur d'os) et le rôle du fichier
+func readProfile(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("fichier de profil : %w", err)
+	}
+	return data, nil
+}
+
+// service : connaît l'identifiant
+func loadUser(id int) ([]byte, error) {
+	data, err := readProfile(fmt.Sprintf("profils/%d.json", id))
+	if err != nil {
+		return nil, fmt.Errorf("utilisateur %d : %w", id, err)
+	}
+	return data, nil
+}
+
+// Point de décision : ici, et ici seulement, on journalise.
+func handle(id int) string {
+	_, err := loadUser(id)
+	switch {
+	case err == nil:
+		return "200"
+	case errors.Is(err, os.ErrNotExist):
+		fmt.Println("[journal]", err)
+		return "404 utilisateur inconnu"
+	default:
+		fmt.Println("[journal]", err)
+		return "500"
+	}
+}
+
+func main() { fmt.Println(handle(42)) }
+```
+
+Sortie :
+
+```
+[journal] utilisateur 42 : fichier de profil : open profils/42.json: no such file or directory
+404 utilisateur inconnu
+```
+
 ### Aperçu : les erreurs à la frontière d'une API
 
 Un service HTTP ne doit pas exposer `pq: duplicate key value violates unique constraint`. La
 technique consiste à **traduire** les erreurs internes en erreurs de domaine à la frontière :
 `errors.Is(err, ErrDuplicate)` en interne, message générique et code 409 vers l'extérieur.
 Sujet traité au niveau 7.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+)
+
+// Erreurs du domaine : les seules que l'extérieur peut reconnaître
+var ErrDuplicate = errors.New("élément déjà existant")
+
+// Erreur interne d'une base de données fictive
+type dbError struct{ code, detail string }
+
+func (e *dbError) Error() string { return e.code + " : " + e.detail }
+
+func insert(email string) error {
+	return &dbError{"23505", "contrainte users_email_key, valeur " + email}
+}
+
+// save traduit à la frontière. %v garde le détail pour le journal, mais ne laisse pas passer le type interne.
+func save(email string) error {
+	err := insert(email)
+	if de, ok := errors.AsType[*dbError](err); ok && de.code == "23505" {
+		return fmt.Errorf("%w (%v)", ErrDuplicate, err)
+	}
+	return err
+}
+
+func respond(err error) (int, string) {
+	switch {
+	case err == nil:
+		return 201, "créé"
+	case errors.Is(err, ErrDuplicate):
+		return 409, "adresse déjà utilisée"
+	default:
+		return 500, "erreur interne" // rien du détail
+	}
+}
+
+func main() {
+	err := save("a@x.fr")
+	fmt.Println("journal :", err)
+	fmt.Println(respond(err))
+	_, leaked := errors.AsType[*dbError](err)
+	fmt.Println("type interne visible :", leaked)
+}
+```
+
+Sortie :
+
+```
+journal : élément déjà existant (23505 : contrainte users_email_key, valeur a@x.fr)
+409 adresse déjà utilisée
+type interne visible : false
+```
 
 ## Exemple
 
@@ -304,6 +743,50 @@ func main() {
 9. **Oublier `Unwrap()`** sur un type d'erreur qui a une cause : la chaîne s'arrête là.
 10. **Exposer les erreurs internes** à l'extérieur d'une API publique.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io"
+)
+
+// 4. Récepteur valeur : MyErr ET *MyErr sont des erreurs.
+type MyErr struct{ Code int }
+
+func (e MyErr) Error() string { return fmt.Sprintf("code %d", e.Code) }
+
+// 9. Une cause, mais pas de Unwrap.
+type opaque struct{ err error }
+
+func (o *opaque) Error() string { return "opération : " + o.err.Error() }
+
+func main() {
+	var err error = &MyErr{Code: 1} // retournée par pointeur…
+	var byValue MyErr
+	var byPtr *MyErr
+	fmt.Println(errors.As(err, &byValue), errors.As(err, &byPtr)) // … une seule cible fonctionne
+
+	fmt.Println(errors.Is(&opaque{io.EOF}, io.EOF)) // la chaîne s'arrête à opaque
+
+	// 3. Une cible qui n'est pas un pointeur : panique, que go vet annonce.
+	defer func() { fmt.Println("panique :", recover()) }() // leçon 7
+	target := any(byValue)                                 // le détour par any cache l'erreur à go vet
+	errors.As(err, target)
+}
+```
+
+Sortie :
+
+```
+false true
+false
+panique : errors: target must be a non-nil pointer
+```
+
 ## Bonnes pratiques Go
 
 - `%w` par défaut pour relayer ; `%v` seulement pour masquer volontairement.
@@ -314,6 +797,74 @@ func main() {
 - `errors.Join` à la frontière, `[]error` à l'intérieur.
 - Journaliser **une seule fois**, au point de décision.
 - Ne créer une sentinelle ou un type que lorsqu'un appelant réel en a besoin.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+)
+
+// ErrNoData est retournée quand l'entrée ne contient aucune mesure.
+var ErrNoData = errors.New("aucune mesure")
+
+// LineError situe une erreur dans l'entrée.
+type LineError struct {
+	Line int
+	Err  error
+}
+
+func (e *LineError) Error() string { return fmt.Sprintf("ligne %d : %v", e.Line, e.Err) }
+func (e *LineError) Unwrap() error { return e.Err }
+
+// Sum additionne une mesure par ligne et signale toutes les lignes invalides.
+func Sum(input string) (float64, error) {
+	if strings.TrimSpace(input) == "" {
+		return 0, ErrNoData
+	}
+	total := 0.0
+	var errs []error // []error à l'intérieur…
+	for i, l := range strings.Split(input, "\n") {
+		v, err := strconv.ParseFloat(l, 64)
+		if err != nil {
+			errs = append(errs, &LineError{Line: i + 1, Err: err})
+			continue
+		}
+		total += v
+	}
+	if len(errs) > 0 {
+		return 0, errors.Join(errs...) // … Join à la frontière
+	}
+	return total, nil
+}
+
+func main() {
+	if _, err := Sum(""); errors.Is(err, ErrNoData) {
+		fmt.Println("rien à faire")
+	}
+	fmt.Println(Sum("1.5\n2"))
+	if _, err := Sum("1\nx\n2,5"); err != nil { // point de décision : un seul affichage
+		fmt.Fprintf(os.Stderr, "mesures refusées :\n%v\n", err)
+		os.Exit(1)
+	}
+}
+```
+
+Sortie :
+
+```
+rien à faire
+3.5 <nil>
+mesures refusées :
+ligne 2 : strconv.ParseFloat: parsing "x": invalid syntax
+ligne 3 : strconv.ParseFloat: parsing "2,5": invalid syntax
+```
 
 ## Ce que je dois retenir
 
