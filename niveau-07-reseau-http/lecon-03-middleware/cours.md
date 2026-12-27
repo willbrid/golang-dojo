@@ -439,6 +439,57 @@ OpenTelemetry, niveau 12). Tous ont la même forme `func(http.Handler) http.Hand
 les vôtres. Écrire les trois de cette leçon soi-même permet de comprendre — et de déboguer — ceux qu'on
 importera.
 
+La forme commune suffit pour composer du code qui ne se connaît pas. La bibliothèque standard fournit elle-même un tel middleware : la méthode `Handler` d'`http.CrossOriginProtection` (Go 1.25) refuse les requêtes de modification envoyées par un navigateur depuis un autre site. On la range dans la chaîne à côté des siens.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+)
+
+type Middleware func(http.Handler) http.Handler
+
+func chain(h http.Handler, ms ...Middleware) http.Handler {
+	for i := len(ms) - 1; i >= 0; i-- {
+		h = ms[i](h) // le premier de la liste est le plus à l'extérieur
+	}
+	return h
+}
+
+// version : un middleware écrit ici.
+func version(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Version", "1")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func main() {
+	app := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "enregistré") })
+	h := chain(app, version, http.NewCrossOriginProtection().Handler) // l'un est à nous, l'autre non
+
+	for _, site := range []string{"same-origin", "cross-site"} {
+		r := httptest.NewRequest("POST", "/", nil)
+		r.Header.Set("Sec-Fetch-Site", site) // posé par le navigateur
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		fmt.Println(site, "→", rec.Code, "; X-Version :", rec.Header().Get("X-Version"))
+	}
+}
+```
+
+Sortie :
+
+```
+same-origin → 200 ; X-Version : 1
+cross-site → 403 ; X-Version : 1
+```
+
 ## Exemple
 
 ```go
