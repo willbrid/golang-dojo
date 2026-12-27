@@ -43,6 +43,79 @@ protocole simple, qui les accepte). Les deux premières attaques fonctionnent da
 c'est réimplémenter l'analyseur SQL du serveur, avec ses jeux de caractères, ses chaînes `E'...'` et
 ses cas limites. Les tentatives de ce genre ont une longue histoire de contournements.
 
+L'exercice E1 rejoue ces attaques contre la base. Ici, on regarde seulement le **texte** que la concaténation produit : c'est lui que le serveur analyse, et rien n'y distingue plus la saisie du code.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+func naive(input string) string {
+	return "SELECT name FROM users WHERE name = '" + input + "'"
+}
+
+// tokens est un découpage très simplifié : il sépare ce qui est entre apostrophes du reste.
+func tokens(q string) (code, text []string) {
+	for i, part := range strings.Split(q, "'") {
+		if part = strings.TrimSpace(part); part == "" {
+			continue
+		}
+		if i%2 == 0 {
+			code = append(code, part)
+		} else {
+			text = append(text, part)
+		}
+	}
+	return code, text
+}
+
+func main() {
+	for _, input := range []string{
+		"alice",
+		"O'Brien", // aucune malveillance : la requête est simplement cassée
+		"x' OR '1'='1",
+		"x' UNION SELECT secret FROM users --",
+	} {
+		q := naive(input)
+		code, text := tokens(q)
+		fmt.Println("saisie :", input)
+		fmt.Println("  SQL       :", q)
+		fmt.Printf("  lu comme code  : %q\n  lu comme texte : %q\n", code, text)
+	}
+
+	// Avec un paramètre, le texte SQL est une constante : la saisie n'y figure jamais.
+	const q = `SELECT name FROM users WHERE name = $1`
+	fmt.Println("paramètre :", q, "+ valeur séparée")
+}
+```
+
+Sortie :
+
+```
+saisie : alice
+  SQL       : SELECT name FROM users WHERE name = 'alice'
+  lu comme code  : ["SELECT name FROM users WHERE name ="]
+  lu comme texte : ["alice"]
+saisie : O'Brien
+  SQL       : SELECT name FROM users WHERE name = 'O'Brien'
+  lu comme code  : ["SELECT name FROM users WHERE name =" "Brien"]
+  lu comme texte : ["O"]
+saisie : x' OR '1'='1
+  SQL       : SELECT name FROM users WHERE name = 'x' OR '1'='1'
+  lu comme code  : ["SELECT name FROM users WHERE name =" "OR" "="]
+  lu comme texte : ["x" "1" "1"]
+saisie : x' UNION SELECT secret FROM users --
+  SQL       : SELECT name FROM users WHERE name = 'x' UNION SELECT secret FROM users --'
+  lu comme code  : ["SELECT name FROM users WHERE name =" "UNION SELECT secret FROM users --"]
+  lu comme texte : ["x"]
+paramètre : SELECT name FROM users WHERE name = $1 + valeur séparée
+```
+
 ### Pourquoi un paramètre protège par construction
 
 ```go
@@ -63,6 +136,89 @@ Règle, sans exception : **toute valeur venant de l'extérieur du code est un pa
 valeurs « sûres » (un identifiant numérique déjà validé), pour que la règle reste vérifiable d'un coup
 d'œil en revue de code.
 
+On peut observer les deux étapes. `PREPARE` et `EXECUTE` sont les équivalents, en SQL, des messages *Parse* et *Bind*.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"log"
+	"os"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
+)
+
+func main() {
+	ctx := context.Background()
+	db, err := sql.Open("pgx", os.Getenv("DATABASE_URL"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, `DROP TABLE IF EXISTS l3_people;
+		CREATE TABLE l3_people (name text, age int);
+		INSERT INTO l3_people VALUES ('alice', 30), ('bob', 41), ('O''Brien', 52)`); err != nil {
+		log.Fatal(err)
+	}
+	defer db.ExecContext(ctx, `DROP TABLE l3_people`)
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer conn.Close()
+
+	// Raw donne accès à la connexion pgx sous-jacente.
+	const q = `SELECT count(*) FROM l3_people WHERE name = $1 AND age > $2`
+	err = conn.Raw(func(c any) error {
+		pc := c.(*stdlib.Conn).Conn()
+		// 1. Parse : le serveur analyse le texte et connaît déjà le type de chaque paramètre,
+		// alors qu'aucune valeur n'a été envoyée.
+		sd, err := pc.Prepare(ctx, "l3_demo", q)
+		if err != nil {
+			return err
+		}
+		for i, oid := range sd.ParamOIDs {
+			t, _ := pc.TypeMap().TypeForOID(oid)
+			fmt.Printf("$%d est de type %s\n", i+1, t.Name)
+		}
+		// 2. Bind + Execute : les valeurs, dans une requête dont la structure est figée.
+		for _, name := range []string{"alice", "O'Brien", "x' OR '1'='1"} {
+			var n int
+			if err := pc.QueryRow(ctx, "l3_demo", name, 18).Scan(&n); err != nil {
+				return err
+			}
+			fmt.Printf("%-14q → %d\n", name, n)
+		}
+		// Une valeur qui n'est pas du bon type est refusée, elle n'est jamais interprétée.
+		var n int
+		err = pc.QueryRow(ctx, "l3_demo", "alice", "18 OR true").Scan(&n)
+		fmt.Println("âge invalide refusé :", err != nil && err != pgx.ErrNoRows)
+		return pc.Deallocate(ctx, "l3_demo")
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+Sortie :
+
+```
+$1 est de type text
+$2 est de type int4
+"alice"        → 1
+"O'Brien"      → 1
+"x' OR '1'='1" → 0
+âge invalide refusé : true
+```
+
 ### Ce qui ne peut pas être un paramètre
 
 Un paramètre remplace une **valeur**, jamais un morceau de syntaxe. Ne peuvent pas être paramétrés :
@@ -80,6 +236,99 @@ Pour un identifiant réellement dynamique (un outil d'administration qui manipul
 est une donnée), pgx fournit `pgx.Identifier{"public", name}.Sanitize()`, qui met le nom entre guillemets
 doubles et double les guillemets internes (`"bo""oks; DROP"`). C'est l'exception, pas la règle.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"log"
+	"os"
+
+	"github.com/jackc/pgx/v5"
+	_ "github.com/jackc/pgx/v5/stdlib"
+)
+
+// Listes blanches : la clé vient du client, la valeur est écrite par nous.
+var (
+	groupBy = map[string]string{"pays": "country", "ville": "city"}
+	order   = map[string]string{"": "ASC", "asc": "ASC", "desc": "DESC"}
+)
+
+func countBy(ctx context.Context, db *sql.DB, key, dir string) ([]string, error) {
+	col, ok := groupBy[key]
+	if !ok {
+		return nil, fmt.Errorf("regroupement %q non autorisé", key)
+	}
+	d, ok := order[dir]
+	if !ok {
+		return nil, fmt.Errorf("sens %q non autorisé", dir)
+	}
+	rows, err := db.QueryContext(ctx, `SELECT `+col+`, count(*) FROM l3_shops GROUP BY `+col+` ORDER BY `+col+` `+d)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var name string
+		var n int
+		if err := rows.Scan(&name, &n); err != nil {
+			return nil, err
+		}
+		out = append(out, fmt.Sprintf("%s=%d", name, n))
+	}
+	return out, rows.Err()
+}
+
+func main() {
+	ctx := context.Background()
+	db, err := sql.Open("pgx", os.Getenv("DATABASE_URL"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, `DROP TABLE IF EXISTS l3_shops;
+		CREATE TABLE l3_shops (city text, country text);
+		INSERT INTO l3_shops VALUES ('Lyon', 'FR'), ('Paris', 'FR'), ('Paris', 'FR'), ('Gand', 'BE')`); err != nil {
+		log.Fatal(err)
+	}
+	defer db.ExecContext(ctx, `DROP TABLE l3_shops`)
+
+	// Un nom de table n'est pas une valeur : le serveur refuse à l'analyse.
+	_, err = db.ExecContext(ctx, `DELETE FROM $1`, "l3_shops")
+	fmt.Println("table en paramètre :", err)
+
+	fmt.Println(countBy(ctx, db, "pays", ""))
+	fmt.Println(countBy(ctx, db, "ville", "desc"))
+	fmt.Println(countBy(ctx, db, "country; DROP TABLE l3_shops", ""))
+
+	// L'exception : un identifiant réellement dynamique, cité par pgx.
+	for _, name := range []string{"l3_shops", `bo"oks; DROP TABLE x`} {
+		fmt.Println(pgx.Identifier{"public", name}.Sanitize())
+	}
+	var n int
+	table := pgx.Identifier{"public", "l3_shops"}.Sanitize()
+	err = db.QueryRowContext(ctx, `SELECT count(*) FROM `+table).Scan(&n)
+	fmt.Println("lignes :", n, err)
+}
+```
+
+Sortie :
+
+```
+table en paramètre : ERROR: syntax error at or near "$1" (SQLSTATE 42601)
+[BE=1 FR=3] <nil>
+[Paris=2 Lyon=1 Gand=1] <nil>
+[] regroupement "country; DROP TABLE l3_shops" non autorisé
+"public"."l3_shops"
+"public"."bo""oks; DROP TABLE x"
+lignes : 4 <nil>
+```
+
 ### Listes et motifs
 
 - **Une liste de valeurs** (`IN`) : en PostgreSQL, un **seul** paramètre de type tableau,
@@ -90,6 +339,80 @@ doubles et double les guillemets internes (`"bo""oks; DROP"`). C'est l'exception
   dans la valeur (la barre oblique inverse est le caractère d'échappement par défaut de `LIKE` en
   PostgreSQL). Ce n'est pas une faille d'injection (la requête ne change pas de structure), mais un bug
   fonctionnel, et une requête `LIKE '%_%_%_%…'` peut coûter cher au serveur.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"log"
+	"os"
+	"strings"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+)
+
+// Un seul passage sur la chaîne : la barre oblique ajoutée n'est pas échappée une seconde fois.
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+func main() {
+	ctx := context.Background()
+	db, err := sql.Open("pgx", os.Getenv("DATABASE_URL"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, `DROP TABLE IF EXISTS l3_files;
+		CREATE TABLE l3_files (name text);
+		INSERT INTO l3_files VALUES ('go_mod.txt'), ('gomod.txt'), ('go-mod.txt'), ('c:\tmp')`); err != nil {
+		log.Fatal(err)
+	}
+	defer db.ExecContext(ctx, `DROP TABLE l3_files`)
+
+	// find rend les noms en une chaîne ; cond est écrite par nous, arg vient de l'extérieur.
+	find := func(cond string, arg any) string {
+		var s string
+		err := db.QueryRowContext(ctx,
+			`SELECT coalesce(string_agg(name, ' ' ORDER BY name COLLATE "C"), '(rien)') FROM l3_files WHERE `+cond, arg).Scan(&s)
+		if err != nil {
+			return err.Error()
+		}
+		return s
+	}
+
+	// Une liste : UN paramètre de type tableau, quelle que soit sa longueur.
+	fmt.Println("deux noms   :", find(`name = ANY($1)`, []string{"gomod.txt", "absent"}))
+	fmt.Println("liste vide  :", find(`name = ANY($1)`, []string{})) // IN () serait une erreur de syntaxe
+	fmt.Println("exclusion   :", find(`name <> ALL($1)`, []string{"gomod.txt", "go_mod.txt"}))
+
+	// Un motif : « _ » est un joker tant qu'il n'est pas échappé.
+	const input = "go_mod"
+	fmt.Println("sans échapper :", find(`name LIKE $1`, input+"%"))
+	fmt.Println("échappé       :", find(`name LIKE $1`, likeEscaper.Replace(input)+"%"))
+	fmt.Println("barre oblique :", find(`name LIKE $1`, "%"+likeEscaper.Replace(`:\t`)+"%"))
+
+	// Pour un simple « contient » ou « commence par », des fonctions sans joker existent.
+	fmt.Println("starts_with   :", find(`starts_with(name, $1)`, input))
+	fmt.Println("strpos        :", find(`strpos(name, $1) > 0`, input))
+}
+```
+
+Sortie :
+
+```
+deux noms   : gomod.txt
+liste vide  : (rien)
+exclusion   : c:\tmp go-mod.txt
+sans échapper : go-mod.txt go_mod.txt
+échappé       : go_mod.txt
+barre oblique : c:\tmp
+starts_with   : go_mod.txt
+strpos        : go_mod.txt
+```
 
 ### Préparer explicitement : `PrepareContext`
 
@@ -113,16 +436,109 @@ requête par clé ; chiffres bruités par le réseau local) :
 | `stmt.QueryRowContext` (préparée une fois) | ≈ 0,10 – 0,18 ms |
 | `PrepareContext` + exécution + `Close` **à chaque appel** | ≈ 0,33 – 0,60 ms |
 
-Avec pgx, la préparation explicite n'apporte presque rien ; la préparer **à chaque appel** coûte un
-aller-retour de plus. Règle : ne pas préparer « pour la performance » sans mesure ; utiliser
+Avec pgx, la préparation explicite n'apporte presque rien ; la préparer **à chaque appel** coûte deux
+allers-retours de plus (la préparation, puis la fermeture). Règle : ne pas préparer « pour la performance » sans mesure ; utiliser
 `PrepareContext` pour une requête exécutée en boucle serrée (un import de masse, par exemple), à
 l'intérieur d'une transaction (`tx.StmtContext`, leçon 4), ou avec un pilote qui n'a pas de cache.
 
 Une contrainte d'infrastructure : derrière un *pooler* comme PgBouncer en mode « transaction », deux
 requêtes successives peuvent arriver sur deux connexions serveur différentes, et les instructions
-préparées côté serveur posent problème. pgx propose alors
-`default_query_exec_mode=simple_protocol` dans le DSN (les valeurs restent des paramètres, envoyés sans
-préparation nommée).
+préparées côté serveur posent problème. pgx propose alors d'autres modes, à choisir dans le DSN :
+
+- `default_query_exec_mode=exec` : les valeurs restent de vrais paramètres, envoyés à part, sans
+  instruction préparée nommée. C'est le mode que la documentation de pgx recommande dès qu'il suffit ;
+- `default_query_exec_mode=simple_protocol` : ce mode **n'envoie pas** de paramètres. C'est pgx qui
+  insère les valeurs dans le texte SQL, après les avoir citées et échappées. La protection dépend alors
+  de cet échappement, et non plus du protocole : pgx y a corrigé des failles d'injection dans ses versions
+  5.14.0 et 5.14.1. À réserver aux intermédiaires qui n'acceptent rien d'autre, avec un pgx à jour.
+
+`pg_prepared_statements` liste les instructions préparées de la **session** qui l'interroge. On y voit le cache de pgx, le `Stmt` explicite, et l'effet du mode `exec`.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"log"
+	"os"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+)
+
+func open(options string) *sql.DB {
+	db, err := sql.Open("pgx", os.Getenv("DATABASE_URL")+options)
+	if err != nil {
+		log.Fatal(err)
+	}
+	db.SetMaxOpenConns(1) // une seule session, pour pouvoir l'observer
+	return db
+}
+
+// prepared compte les instructions préparées qui concernent notre requête.
+func prepared(ctx context.Context, db *sql.DB) (n int) {
+	err := db.QueryRowContext(ctx,
+		`SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE 'SELECT $1::int + %'`).Scan(&n)
+	if err != nil {
+		log.Fatal(err)
+	}
+	return n
+}
+
+func main() {
+	ctx := context.Background()
+	var v int
+
+	db := open("")
+	defer db.Close()
+	for i := range 3 {
+		if err := db.QueryRowContext(ctx, `SELECT $1::int + 1`, i).Scan(&v); err != nil {
+			log.Fatal(err)
+		}
+	}
+	fmt.Println("3 appels, sans rien préparer   :", prepared(ctx, db), "instruction en cache")
+
+	stmt, err := db.PrepareContext(ctx, `SELECT $1::int + 2`)
+	if err != nil {
+		log.Fatal(err)
+	}
+	for i := range 3 {
+		if err := stmt.QueryRowContext(ctx, i).Scan(&v); err != nil {
+			log.Fatal(err)
+		}
+	}
+	fmt.Println("avec un Stmt explicite en plus :", prepared(ctx, db))
+	if err := stmt.Close(); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("après stmt.Close               :", prepared(ctx, db))
+
+	// Préparer vérifie aussi le SQL, avant toute exécution.
+	_, err = db.PrepareContext(ctx, `SELEC 1`)
+	fmt.Println(err)
+
+	// Mode « exec » : de vrais paramètres, mais aucune instruction préparée nommée.
+	ex := open("&default_query_exec_mode=exec")
+	defer ex.Close()
+	if err := ex.QueryRowContext(ctx, `SELECT $1::int + 1`, 41).Scan(&v); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("mode exec : résultat", v, "| instructions préparées :", prepared(ctx, ex))
+}
+```
+
+Sortie :
+
+```
+3 appels, sans rien préparer   : 1 instruction en cache
+avec un Stmt explicite en plus : 2
+après stmt.Close               : 1
+ERROR: syntax error at or near "SELEC" (SQLSTATE 42601)
+mode exec : résultat 42 | instructions préparées : 0
+```
 
 ## Exemple
 
@@ -298,10 +714,62 @@ filtre {TitleContains: Authors:[] SortBy:year; DROP TABLE l3_books Desc:false Li
 5. **Insérer le nom de colonne fourni par le client** après un simple `strings.Contains` ou une regexp.
 6. **`IN (` + `strings.Join(ids, ",")` + `)`**.
 7. **Oublier d'échapper `%` et `_`** dans un motif `LIKE`.
-8. **`PrepareContext` à chaque appel** : un aller-retour de plus, sans aucun gain.
+8. **`PrepareContext` à chaque appel** : deux allers-retours de plus, sans aucun gain.
 9. **Un `*sql.Stmt` jamais fermé** : il reste préparé sur chaque connexion qui l'a utilisé.
 10. **Journaliser la requête avec ses valeurs** : mots de passe et données personnelles dans les
     journaux.
+
+Deux erreurs qui ne laissent aucune trace dans la réponse : « échapper » avec une expression régulière (5), et journaliser les valeurs (10).
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"log/slog"
+	"os"
+	"regexp"
+	"strings"
+)
+
+func main() {
+	// 5. Ne garder que les « bons » caractères ne dit pas que la colonne est PERMISE.
+	clean := regexp.MustCompile(`[^a-z_]`)
+	allowed := map[string]string{"nom": "name", "date": "created_at"}
+	for _, input := range []string{"nom", "password_hash", "date; DROP TABLE users"} {
+		col, ok := allowed[input]
+		fmt.Printf("%-24q regexp → %-20q liste blanche → %q %t\n", input, clean.ReplaceAllString(input, ""), col, ok)
+	}
+
+	// 6. Une liste jointe à la main : un seul élément hostile suffit.
+	ids := []string{"1", "2) OR (1=1"}
+	fmt.Println("DELETE FROM t WHERE id IN (" + strings.Join(ids, ",") + ")")
+
+	// 10. Journaliser la requête et le NOMBRE d'arguments, pas leur contenu.
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			if a.Key == slog.TimeKey {
+				return slog.Attr{} // retiré pour que la sortie soit stable
+			}
+			return a
+		},
+	}))
+	args := []any{"alice@example.com", "mot-de-passe"}
+	logger.Info("requête", "sql", "SELECT id FROM users WHERE email = $1 AND password = $2", "nargs", len(args))
+}
+```
+
+Sortie :
+
+```
+"nom"                    regexp → "nom"                liste blanche → "name" true
+"password_hash"          regexp → "password_hash"      liste blanche → "" false
+"date; DROP TABLE users" regexp → "dateusers"          liste blanche → "" false
+DELETE FROM t WHERE id IN (1,2) OR (1=1)
+level=INFO msg=requête sql="SELECT id FROM users WHERE email = $1 AND password = $2" nargs=2
+```
 
 ## Bonnes pratiques Go
 
@@ -312,6 +780,132 @@ filtre {TitleContains: Authors:[] SortBy:year; DROP TABLE l3_books Desc:false Li
 - Pas de `PrepareContext` sans mesure avec pgx ; `Close` systématique quand on en fait un.
 - Un test de sécurité par point d'entrée dynamique : une valeur hostile, et la vérification qu'elle est
   traitée comme une donnée.
+
+Le test demandé par la dernière règle : des valeurs hostiles, et la vérification qu'elles restent des données.
+
+#### Programme complet
+
+```go
+// Fichier : products.go
+package products
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+)
+
+const Schema = `CREATE TABLE l3_products (id int PRIMARY KEY, label text NOT NULL, price int NOT NULL)`
+
+var sortable = map[string]string{"nom": "label", "prix": "price"}
+
+// Find : valeurs en paramètres, tri par liste blanche, limite bornée.
+func Find(ctx context.Context, tx *sql.Tx, labels []string, sort string, limit int) ([]string, error) {
+	col, ok := sortable[sort]
+	if !ok {
+		return nil, fmt.Errorf("tri %q non autorisé", sort)
+	}
+	limit = min(max(limit, 1), 100)
+	rows, err := tx.QueryContext(ctx,
+		`SELECT label FROM l3_products WHERE label = ANY($1) ORDER BY `+col+`, id LIMIT $2`, labels, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+```
+
+```go
+// Fichier : products_test.go
+package products
+
+import (
+	"database/sql"
+	"os"
+	"slices"
+	"testing"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+)
+
+func TestFindHostileValues(t *testing.T) {
+	dsn := os.Getenv("DATABASE_URL")
+	if dsn == "" {
+		t.Skip("DATABASE_URL non définie")
+	}
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// Tout se passe dans une transaction annulée à la fin : la base n'est pas modifiée (leçon 4).
+	tx, err := db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(t.Context(), Schema); err != nil {
+		t.Fatal(err)
+	}
+	const odd = `vis d'assemblage "M4"; --`
+	if _, err := tx.ExecContext(t.Context(), `INSERT INTO l3_products VALUES (1, 'clou', 5), (2, $1, 3)`, odd); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name   string
+		labels []string
+		want   []string
+	}{
+		{"valeur normale", []string{"clou"}, []string{"clou"}},
+		{"apostrophe et guillemets retrouvés", []string{odd}, []string{odd}},
+		{"condition toujours vraie", []string{"x' OR '1'='1"}, nil},
+		{"instruction empilée", []string{"x'; DELETE FROM l3_products; --"}, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := Find(t.Context(), tx, tt.labels, "prix", 10)
+			if err != nil || !slices.Equal(got, tt.want) {
+				t.Fatalf("got %q, %v ; attendu %q", got, err, tt.want)
+			}
+		})
+	}
+	if _, err := Find(t.Context(), tx, nil, "price; DROP TABLE l3_products", 10); err == nil {
+		t.Fatal("un tri inconnu doit être refusé")
+	}
+	var n int
+	if err := tx.QueryRowContext(t.Context(), `SELECT count(*) FROM l3_products`).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("la table doit être intacte : %d, %v", n, err)
+	}
+}
+```
+
+Sortie :
+
+```
+$ go test -v .
+=== RUN   TestFindHostileValues
+=== RUN   TestFindHostileValues/valeur_normale
+=== RUN   TestFindHostileValues/apostrophe_et_guillemets_retrouvés
+=== RUN   TestFindHostileValues/condition_toujours_vraie
+=== RUN   TestFindHostileValues/instruction_empilée
+--- PASS: TestFindHostileValues (0.02s)
+    --- PASS: TestFindHostileValues/valeur_normale (0.00s)
+    --- PASS: TestFindHostileValues/apostrophe_et_guillemets_retrouvés (0.00s)
+    --- PASS: TestFindHostileValues/condition_toujours_vraie (0.00s)
+    --- PASS: TestFindHostileValues/instruction_empilée (0.00s)
+PASS
+ok  	exemple	(cached)
+```
 
 ## Ce que je dois retenir
 
