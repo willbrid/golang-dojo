@@ -108,7 +108,7 @@ func (l *List) Slice() []int
 ```
 **Contraintes :** `var l List` doit être immédiatement utilisable ; aucune méthode ne panique
 sur liste vide ; `Remove` correct sur la tête, la queue, l'élément unique et l'élément absent
-— *c'est là que 90 % des implémentations échouent* ; après `PopFront`, le nœud retiré ne doit
+— *c'est là que se cachent la plupart des bugs* ; après `PopFront`, le nœud retiré ne doit
 plus référencer la suite.
 
 Ajouter ensuite `HasCycle(head *Node) bool` en **O(1) mémoire** (interdiction d'une map de
@@ -127,7 +127,7 @@ une seconde structure pour l'ordre d'usage ; un `Get` compte comme un usage ; `P
 existante met à jour **et** rafraîchit ; capacité nulle ou négative refusée.
 Écrire dans `main` un scénario prouvant l'éviction correcte sur au moins huit opérations.
 
-*Le LRU est l'exercice d'entretien le plus demandé au monde. Le faire une fois sérieusement,
+*Le LRU est un grand classique des entretiens techniques. Le faire une fois sérieusement,
 sans regarder de solution, vaut dix exercices faciles.*
 
 ---

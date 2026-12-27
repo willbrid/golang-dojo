@@ -42,6 +42,72 @@ var _ Shape = Circle{}         // erreur de compilation si Circle ne satisfait p
 var _ Shape = (*Circle)(nil)   // idem pour *Circle — à utiliser si les récepteurs sont des pointeurs
 ```
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"math"
+	"strings"
+	"time"
+)
+
+type Shape interface {
+	Area() float64
+	Perimeter() float64
+}
+
+type Circle struct{ R float64 }
+
+func (c Circle) Area() float64      { return math.Pi * c.R * c.R }
+func (c Circle) Perimeter() float64 { return 2 * math.Pi * c.R }
+
+type Square struct{ Side float64 }
+
+func (s Square) Area() float64      { return s.Side * s.Side }
+func (s Square) Perimeter() float64 { return 4 * s.Side }
+
+type Line struct{ L float64 }
+
+func (l Line) Area() float64 { return 0 } // Perimeter manque
+
+var (
+	_ Shape = Circle{} // contrôle à la compilation
+	_ Shape = Square{}
+	// _ Shape = Line{} // ERREUR : cannot use Line{} (value of struct type Line) as Shape value in variable declaration: Line does not implement Shape (missing method Perimeter)
+)
+
+func describe(s Shape) string {
+	return fmt.Sprintf("aire %.2f, périmètre %.2f", s.Area(), s.Perimeter())
+}
+
+// stringer est écrite APRÈS COUP : time.Duration et *strings.Builder la satisfont déjà.
+type stringer interface{ String() string }
+
+func main() {
+	for _, s := range []Shape{Circle{R: 1}, Square{Side: 2}} {
+		fmt.Println(describe(s))
+	}
+
+	var b strings.Builder
+	b.WriteString("texte")
+	for _, s := range []stringer{90 * time.Second, &b} {
+		fmt.Println(s.String())
+	}
+}
+```
+
+Sortie :
+
+```
+aire 3.14, périmètre 6.28
+aire 4.00, périmètre 8.00
+1m30s
+texte
+```
+
 ### Ce qu'une interface contient réellement
 
 Une valeur d'interface est un **couple (type dynamique, valeur)** :
@@ -52,6 +118,63 @@ s = Circle{R: 2}   // (Circle, {2})
 ```
 
 Ce détail explique le piège le plus célèbre de Go, plus bas.
+
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+type Shape interface{ Area() float64 }
+
+type Square struct{ Side float64 }
+
+func (s Square) Area() float64 { return s.Side * s.Side }
+
+type Rect struct{ W, H float64 }
+
+func (r *Rect) Area() float64 { return r.W * r.H }
+
+func show(s Shape) { fmt.Printf("(%T, %v) nil=%t\n", s, s, s == nil) }
+
+func main() {
+	var s Shape
+	show(s)
+
+	sq := Square{Side: 2}
+	s = sq
+	sq.Side = 100 // l'interface contient une COPIE
+	show(s)
+	fmt.Println(s.Area())
+
+	r := &Rect{1, 2}
+	s = r
+	r.W = 50 // l'interface contient une copie du POINTEUR : la struct est partagée
+	fmt.Println(s.Area())
+
+	// Deux interfaces sont égales si le type ET la valeur le sont.
+	var a, b any = 1, 1
+	var c any = 1.0
+	fmt.Println(a == b, a == c)
+
+	// Appeler une méthode sur une interface nil panique : aucun type, donc aucune méthode.
+	defer func() { fmt.Println("panique :", recover()) }() // leçon 7
+	s = nil
+	s.Area()
+}
+```
+
+Sortie :
+
+```
+(<nil>, <nil>) nil=true
+(main.Square, {2}) nil=false
+4
+100
+true false
+panique : runtime error: invalid memory address or nil pointer dereference
+```
 
 ### Petites interfaces : la culture Go
 
@@ -71,6 +194,75 @@ abstraction »* — plus une interface est grosse, plus l'abstraction est faible
 connexion réseau, un buffer mémoire, un décompresseur, une chaîne (via `strings.NewReader`) —
 tous des `io.Reader`, et toute fonction qui en accepte un fonctionne avec les cinq. C'est ce
 que visera le projet 1 en acceptant un `io.Reader` plutôt qu'un nom de fichier.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+)
+
+// CountVowels n'exige que la capacité de lire.
+func CountVowels(r io.Reader) (int, error) {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, b := range data {
+		if strings.IndexByte("aeiouy", b) >= 0 {
+			n++
+		}
+	}
+	return n, nil
+}
+
+// upperWriter : une seule méthode suffit pour devenir un io.Writer.
+type upperWriter struct{ next io.Writer }
+
+func (u upperWriter) Write(p []byte) (int, error) {
+	if _, err := u.next.Write(bytes.ToUpper(p)); err != nil {
+		return 0, err
+	}
+	return len(p), nil // contrat de Writer : le nombre d'octets de p traités
+}
+
+func main() {
+	fmt.Println(CountVowels(strings.NewReader("bonjour")))
+	fmt.Println(CountVowels(bytes.NewBufferString("salut")))
+
+	if err := os.WriteFile("t.txt", []byte("fichier"), 0o644); err != nil {
+		fmt.Println(err)
+		return
+	}
+	defer os.Remove("t.txt") // leçon 7
+	f, err := os.Open("t.txt")
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	defer f.Close()
+	fmt.Println(CountVowels(f))
+
+	// Notre type fonctionne avec toute la bibliothèque standard.
+	fmt.Fprintf(upperWriter{os.Stdout}, "%s, %d\n", "une seule méthode", 1)
+}
+```
+
+Sortie :
+
+```
+3 <nil>
+2 <nil>
+3 <nil>
+UNE SEULE MÉTHODE, 1
+```
 
 ### Définir l'interface **côté consommateur**
 
@@ -104,6 +296,74 @@ l'appelant des méthodes supplémentaires et rend le code plus difficile à fair
 Et surtout : **ne pas créer d'interface tant qu'il n'y a qu'une seule implémentation et
 aucun besoin de test**. L'interface prématurée est la sur-ingénierie la plus fréquente en Go.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+)
+
+// --- Fournisseur (dans un vrai projet : package storage). Un type concret, aucune interface.
+
+type MemoryStore struct{ names map[string]string }
+
+func NewMemoryStore() *MemoryStore { return &MemoryStore{names: map[string]string{}} }
+
+func (m *MemoryStore) Get(id string) (string, error) {
+	n, ok := m.names[id]
+	if !ok {
+		return "", fmt.Errorf("identifiant %q inconnu", id)
+	}
+	return n, nil
+}
+func (m *MemoryStore) Put(id, name string) { m.names[id] = name }
+func (m *MemoryStore) Len() int            { return len(m.names) }
+
+// --- Consommateur (package service). Il déclare le strict nécessaire : une méthode.
+
+type nameGetter interface {
+	Get(id string) (string, error)
+}
+
+type Greeter struct{ names nameGetter }
+
+func NewGreeter(g nameGetter) *Greeter { return &Greeter{names: g} } // accepte une interface, retourne une struct
+
+func (g *Greeter) Greet(id string) string {
+	name, err := g.names.Get(id)
+	if err != nil {
+		return "bonjour, inconnu"
+	}
+	return "bonjour, " + name
+}
+
+// --- Un faux, pour vérifier Greeter sans stockage : trois lignes.
+
+type brokenGetter struct{}
+
+func (brokenGetter) Get(string) (string, error) { return "", errors.New("panne") }
+
+func main() {
+	store := NewMemoryStore()
+	store.Put("1", "Alice")
+	fmt.Println(store.Len()) // le type concret garde toutes ses méthodes
+
+	fmt.Println(NewGreeter(store).Greet("1"))
+	fmt.Println(NewGreeter(brokenGetter{}).Greet("1"))
+}
+```
+
+Sortie :
+
+```
+1
+bonjour, Alice
+bonjour, inconnu
+```
+
 ### `any` et l'assertion de type
 
 `any` est un alias de `interface{}` (depuis Go 1.18) : l'interface vide, que **tout** type
@@ -117,6 +377,56 @@ s, ok := x.(string)      // forme sûre : ok vaut false au lieu de paniquer
 ```
 
 Toujours préférer la forme à deux résultats, sauf quand un échec serait un vrai bug.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"strings"
+)
+
+func main() {
+	var x any = "bonjour"
+	s := x.(string)
+	fmt.Println(strings.ToUpper(s))
+	// fmt.Println(x + " toi") // ERREUR : invalid operation: x + " toi" (mismatched types any and string)
+
+	n, ok := x.(int)
+	fmt.Println(n, ok) // zéro-valeur et false
+
+	// L'assertion vise le type exact, pas un type voisin.
+	x = 3
+	_, isInt64 := x.(int64)
+	fmt.Println(isInt64)
+
+	// Vers une INTERFACE : la valeur a-t-elle aussi cette capacité ?
+	var w io.Writer = os.Stdout
+	_, canClose := w.(io.Closer)
+	fmt.Println(canClose)
+	w = new(strings.Builder)
+	_, canClose = w.(io.Closer)
+	fmt.Println(canClose)
+
+	defer func() { fmt.Println("panique :", recover()) }() // leçon 7
+	fmt.Println(x.(string))
+}
+```
+
+Sortie :
+
+```
+BONJOUR
+0 false
+false
+true
+false
+panique : interface conversion: interface {} is int, not string
+```
 
 ### Le `switch` de type
 
@@ -146,6 +456,62 @@ variable change de type selon la branche. Attention : dans un `case` à plusieur
 **Un `switch` de type sur un type qu'on contrôle est presque toujours un signe qu'il fallait
 une méthode.** Il est légitime pour du décodage (JSON, `any`), pour les erreurs, pour du
 code générique — pas pour simuler du polymorphisme.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+)
+
+func describe(v any) string {
+	switch val := v.(type) {
+	case nil:
+		return "nil"
+	case int:
+		return fmt.Sprintf("entier, double = %d", val*2) // val est un int
+	case string:
+		return fmt.Sprintf("chaîne de %d octets", len(val)) // val est un string
+	case int8, int16:
+		return fmt.Sprintf("petit entier %v (val reste un any)", val) // val*2 ne compilerait pas
+	case []int:
+		return fmt.Sprintf("%d entiers", len(val))
+	case error:
+		return "erreur : " + val.Error()
+	case fmt.Stringer:
+		return "sait se décrire : " + val.String()
+	default:
+		return fmt.Sprintf("type inconnu %T", val)
+	}
+}
+
+type Level int
+
+func (l Level) String() string { return fmt.Sprintf("niveau %d", int(l)) }
+
+func main() {
+	values := []any{nil, 21, "été", int8(3), []int{1, 2}, errors.New("panne"), Level(4), 2.5}
+	for _, v := range values {
+		fmt.Println(describe(v))
+	}
+}
+```
+
+Sortie :
+
+```
+nil
+entier, double = 42
+chaîne de 5 octets
+petit entier 3 (val reste un any)
+2 entiers
+erreur : panne
+sait se décrire : niveau 4
+type inconnu float64
+```
 
 ### Le piège : interface nil ≠ pointeur nil
 
@@ -181,6 +547,50 @@ func mayFail() error {
 Ce bug a mordu absolument tout le monde, y compris dans du code de production largement
 diffusé. Le connaître est un marqueur de niveau.
 
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+type MyErr struct{ Code int }
+
+func (e *MyErr) Error() string { return fmt.Sprintf("code %d", e.Code) }
+
+func check(code int) *MyErr { // le type de retour concret prépare le piège
+	if code == 0 {
+		return nil
+	}
+	return &MyErr{Code: code}
+}
+
+func broken(code int) error {
+	return check(code) // *MyErr nil converti en error : jamais nil
+}
+
+func fixed(code int) error {
+	if e := check(code); e != nil { // on compare le POINTEUR, avant la conversion
+		return e
+	}
+	return nil // le vrai nil
+}
+
+func main() {
+	fmt.Println(check(0) == nil, broken(0) == nil, fixed(0) == nil)
+	fmt.Printf("%T\n", broken(0)) // le type est là : d'où le « non nil »
+	fmt.Println(broken(7), fixed(7))
+}
+```
+
+Sortie :
+
+```
+true false true
+*main.MyErr
+code 7 code 7
+```
+
 ### Ce qui vient ensuite : la composition
 
 Une interface peut en **embarquer** d'autres, et une struct peut embarquer un type pour en
@@ -192,6 +602,49 @@ d'implémentation**. Il a les interfaces pour le polymorphisme — sans aucun li
 entre les types — l'embedding pour réutiliser du code, et les fonctions de première classe
 pour le comportement paramétrable (niveau 1, leçon 11). Ces trois outils couvrent l'essentiel
 de ce que fait l'héritage, sans hiérarchies fragiles.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+type Speaker interface{ Speak() string }
+
+// Polymorphisme : deux types sans aucun lien de parenté
+type Dog struct{}
+type Robot struct{ ID int }
+
+func (Dog) Speak() string     { return "ouaf" }
+func (r Robot) Speak() string { return fmt.Sprintf("unité %d", r.ID) }
+
+// Réutilisation : Puppy embarque Dog et récupère Speak (leçon 5)
+type Puppy struct {
+	Dog
+	Name string
+}
+
+// Comportement paramétrable : une fonction suffit, sans créer de type
+func say(s Speaker, style func(string) string) string { return style(s.Speak()) }
+
+func main() {
+	for _, s := range []Speaker{Dog{}, Robot{ID: 7}, Puppy{Name: "Rex"}} {
+		fmt.Println(say(s, strings.ToUpper))
+	}
+}
+```
+
+Sortie :
+
+```
+OUAF
+UNITÉ 7
+OUAF
+```
 
 ## Exemple
 
@@ -303,6 +756,60 @@ func main() {
    message d'erreur (« method has pointer receiver ») déroute. C'est la raison profonde de
    la règle de cohérence de la leçon 3.
 
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+// 7. Un switch sur ses propres types : à modifier à chaque nouveau type.
+type Cat struct{}
+type Cow struct{}
+
+func soundSwitch(a any) string {
+	switch a.(type) {
+	case Cat:
+		return "miaou"
+	case Cow:
+		return "meuh"
+	}
+	return "?" // un oubli ne se voit qu'à l'exécution
+}
+
+// Avec une méthode, un oubli ne compile pas.
+type Animal interface{ Sound() string }
+
+func (Cat) Sound() string { return "miaou" }
+func (Cow) Sound() string { return "meuh" }
+
+// 9. Récepteur pointeur : seul *Duck satisfait Animal.
+type Duck struct{ quacks int }
+
+func (d *Duck) Sound() string { d.quacks++; return fmt.Sprint("coin ×", d.quacks) }
+
+func main() {
+	fmt.Println(soundSwitch(Cat{}), soundSwitch(&Cow{})) // *Cow n'est pas Cow
+
+	// animals := []Animal{Duck{}} // ERREUR : Duck does not implement Animal (method Sound has pointer receiver)
+	animals := []Animal{Cat{}, &Cow{}, &Duck{}} // *Cow a aussi les méthodes de Cow
+	for _, a := range animals {
+		fmt.Println(a.Sound())
+	}
+	fmt.Println(animals[2].Sound()) // même canard : l'état est partagé
+}
+```
+
+Sortie :
+
+```
+miaou ?
+miaou
+meuh
+coin ×1
+coin ×2
+```
+
 ## Bonnes pratiques Go
 
 - **Petites interfaces**, une à trois méthodes.
@@ -314,6 +821,72 @@ func main() {
 - Ne jamais retourner un pointeur concret dans une variable de type `error`.
 - Réutiliser les interfaces de la stdlib (`io.Reader`, `io.Writer`, `fmt.Stringer`, `error`)
   plutôt que d'en inventer d'équivalentes.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"strings"
+)
+
+// Formatter met en forme une ligne. Une méthode, un nom d'agent.
+type Formatter interface {
+	Format(line string) string
+}
+
+// Report écrit dans n'importe quel io.Writer, avec n'importe quel Formatter.
+type Report struct {
+	out io.Writer
+	f   Formatter
+}
+
+// NewReport accepte des interfaces et retourne un type concret.
+func NewReport(out io.Writer, f Formatter) *Report { return &Report{out: out, f: f} }
+
+func (r *Report) Print(lines ...string) error {
+	for _, l := range lines {
+		if _, err := fmt.Fprintln(r.out, r.f.Format(l)); err != nil {
+			return fmt.Errorf("écriture du rapport : %w", err)
+		}
+	}
+	return nil
+}
+
+type Bullet struct{ Mark string }
+
+func (b Bullet) Format(l string) string { return b.Mark + " " + l }
+
+type Padded struct{ Width int }
+
+func (p *Padded) Format(l string) string { return fmt.Sprintf("|%-*s|", p.Width, l) }
+
+var (
+	_ Formatter = Bullet{}
+	_ Formatter = (*Padded)(nil) // récepteur pointeur : on vérifie *Padded
+)
+
+func main() {
+	if err := NewReport(os.Stdout, Bullet{"-"}).Print("un", "deux"); err != nil {
+		fmt.Println(err)
+	}
+	var mem strings.Builder // la même Report, vérifiable en mémoire
+	_ = NewReport(&mem, &Padded{Width: 6}).Print("un")
+	fmt.Printf("%q\n", mem.String())
+}
+```
+
+Sortie :
+
+```
+- un
+- deux
+"|un    |\n"
+```
 
 ## Ce que je dois retenir
 

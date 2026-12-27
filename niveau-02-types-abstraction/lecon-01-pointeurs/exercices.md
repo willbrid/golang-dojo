@@ -1,6 +1,6 @@
 # Leçon 1 — Exercices
 
-Code dans `mes-solutions/niveau-01/lecon-09/`.
+Code dans `mes-solutions/niveau-02/lecon-01/`.
 
 ## Exercices faciles
 
@@ -71,8 +71,8 @@ de la [leçon 3](../lecon-03-methodes/exercices.md), défi (b). En attendant, co
 pourquoi `**T` existe :
 
 ```go
-func setToNil(p *int)   { p = nil }     // sans effet chez l'appelant
-func setToNil(p **int)  { *p = nil }    // fonctionne
+func setToNilValue(p *int) { p = nil }  // sans effet chez l'appelant
+func setToNilPtr(p **int)  { *p = nil } // fonctionne
 ```
 Écrire les deux, montrer la différence, et l'expliquer en trois phrases. Quand a-t-on
 réellement besoin de `**T` en Go ? *(Indice : la même raison qui justifie `*[]int`.)*
@@ -95,7 +95,7 @@ Expliquer le résultat — la réponse ne concerne pas seulement le nombre d'oct
 3. Faut-il un pointeur pour modifier un élément d'un slice depuis une fonction ?
 4. Pourquoi `*map[string]int` est-il presque toujours une erreur ?
 5. Que se passe-t-il quand on déréférence un pointeur `nil` ?
-6. Peut-on écrire `p := &42` ? Pourquoi ?
+6. Peut-on écrire `p := &42` ? Pourquoi ? Que peut-on écrire à la place ?
 7. Retourner l'adresse d'une variable locale est-il sûr en Go ? Pourquoi ?
 8. Peut-on faire de l'arithmétique de pointeurs en Go ? Quel bénéfice en tire-t-on ?
 9. Citer les quatre raisons légitimes d'utiliser un pointeur.
