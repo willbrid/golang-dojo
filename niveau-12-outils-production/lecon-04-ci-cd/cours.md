@@ -529,7 +529,7 @@ Sur un workflow de test qui insère le titre d'une *pull request* dans un script
 | `set -euo pipefail` | Le script s'arrête à la première commande qui échoue, à la première variable non définie, et si une commande d'un tube échoue. Sans cela, un contrôle en échec pourrait être suivi d'un « ok ». |
 | `go mod tidy` puis `git diff --quiet` | Compare au **commit**. La CI part d'un dépôt propre : toute différence signifie un `go.mod` validé qui n'est pas à jour. |
 | `go run …/staticcheck@v0.8.2` | La version de l'outil est fixée par le script, et compilée avec la version de Go du projet. |
-| `-coverprofile=cover.out` | Le rapport de couverture (N5 L5), conservé comme artefact par la CI. |
+| `-coverprofile=cover.out` | Le rapport de couverture (N5 L4), conservé comme artefact par la CI. |
 | `//go:build integration` | Le test n'est compilé qu'avec `-tags integration` : `go test ./...` ne demande pas de base. `ci.sh` le vérifie tout de même avec `go vet -tags integration`. |
 | `t.Fatal` si `DATABASE_URL` manque | Avec l'étiquette, l'absence de base est une **erreur**, pas un `t.Skip`. Un test d'intégration qui se saute en silence en CI ne teste rien. |
 | `concurrency`, `cancel-in-progress` | Une vérification par branche à la fois ; la plus ancienne est annulée. |

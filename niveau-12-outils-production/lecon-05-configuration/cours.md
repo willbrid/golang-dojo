@@ -45,7 +45,7 @@ la plupart des services, ce n'est pas nécessaire. Ce qui compte est que la pré
 Les variables d'environnement sont des chaînes. La conversion vers le bon type (durée, entier, niveau de
 journal, URL) se fait au chargement, avec les fonctions de la bibliothèque standard :
 `time.ParseDuration`, `strconv.Atoi`, `slog.Level.UnmarshalText`, `url.Parse`. Les options utilisent le paquet
-`flag` déjà vu, avec un `FlagSet` (leçon 1). `fs.TextVar` accepte toute valeur qui sait se lire depuis du texte,
+`flag` déjà vu, avec un `FlagSet` (un jeu d'options indépendant, qu'on peut créer dans un test). `fs.TextVar` accepte toute valeur qui sait se lire depuis du texte,
 comme `slog.Level`.
 
 ### Une struct, chargée une fois
@@ -77,7 +77,7 @@ vérifie donc dans `Load` :
 - **les plages** (`WORKERS` dans [1, 256], un délai d'arrêt raisonnable) ;
 - **la cohérence entre valeurs** (l'adresse d'administration différente de l'adresse publique).
 
-Toutes les erreurs sont **rassemblées** (`errors.Join`, N2 L4) et rapportées ensemble. Corriger une erreur,
+Toutes les erreurs sont **rassemblées** (`errors.Join`, N2 L6) et rapportées ensemble. Corriger une erreur,
 relancer, découvrir la suivante, et ainsi de suite, est une perte de temps pendant un déploiement. Le
 programme sort avec un code **distinct** (2), qu'un script ou un orchestrateur distingue d'un plantage.
 
