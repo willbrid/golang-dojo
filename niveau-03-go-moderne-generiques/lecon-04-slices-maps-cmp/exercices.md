@@ -41,7 +41,7 @@ signe faux ? Calculer à la main sa valeur.
 
 **E4 — Dédoublonner.**
 Écrire `Unique[S ~[]E, E cmp.Ordered](s S) S` qui rend les valeurs distinctes, triées, **sans
-modifier** `s`. Deux lignes suffisent. Vérifier que `type Tags []string` ressort bien en `Tags`
+modifier** `s`. Trois lignes suffisent. Vérifier que `type Tags []string` ressort bien en `Tags`
 (`%T`).
 
 **E5 — `maps.Clone` est superficiel.**

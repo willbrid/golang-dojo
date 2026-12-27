@@ -1,6 +1,6 @@
 # Leçon 3 — Méthodes génériques
 
-> Pendant quatre ans, de Go 1.18 à Go 1.26, une méthode ne pouvait pas déclarer ses propres
+> Pendant plus de quatre ans, de Go 1.18 à Go 1.26, une méthode ne pouvait pas déclarer ses propres
 > paramètres de type : seul le **type** pouvait en avoir. Go 1.27 (août 2026) lève cette
 > restriction. C'est la nouveauté de langage la plus visible depuis les génériques eux-mêmes,
 > et elle s'accompagne de limites qu'il faut connaître **avant** de s'en servir — parce
@@ -39,6 +39,49 @@ func Map[T, U any](l List[T], f func(T) U) List[U]
 Ce qui fonctionne, mais casse l'enchaînement : `Map(Map(l, f), g)` se lit de l'intérieur vers
 l'extérieur, au lieu de `l.Map(f).Map(g)`.
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strconv"
+)
+
+type List[T any] []T
+
+// La seule écriture possible jusqu'en 1.26 : une fonction à deux paramètres de type.
+func Map[T, U any](l List[T], f func(T) U) List[U] {
+	out := make(List[U], 0, len(l))
+	for _, v := range l {
+		out = append(out, f(v))
+	}
+	return out
+}
+
+// Une méthode restait possible tant que le type ne changeait pas : T suffit.
+func (l List[T]) Each(f func(T) T) List[T] { return Map(l, f) }
+
+func main() {
+	l := List[int]{1, 2, 3}
+	double := func(n int) int { return n * 2 }
+	quote := func(s string) string { return "<" + s + ">" }
+
+	// L'ordre de lecture est inversé : double, puis Itoa, puis quote.
+	fmt.Println(Map(Map(Map(l, double), strconv.Itoa), quote))
+
+	fmt.Println(l.Each(double).Each(double)) // int → int seulement
+}
+```
+
+Sortie :
+
+```
+[<2> <4> <6>]
+[4 8 12]
+```
+
 ### La syntaxe Go 1.27
 
 ```go
@@ -71,6 +114,78 @@ type Rows struct{ data [][]string }
 func (r *Rows) Col[T any](i int, parse func(string) (T, error)) ([]T, error)
 
 ints, err := rows.Col(1, strconv.Atoi)   // T = int
+```
+
+La bibliothèque standard en contient une depuis Go 1.27 : `(*rand.Rand).N`, dans `math/rand/v2`,
+qui rend une valeur du type de son argument. Un `rand.Rand` est un générateur qu'on initialise
+soi-même ; avec une graine fixe, la suite est toujours la même.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"math/rand/v2"
+	"strconv"
+	"time"
+)
+
+type List[T any] []T
+
+func (l List[T]) Map[U any](f func(T) U) List[U] {
+	out := make(List[U], 0, len(l))
+	for _, v := range l {
+		out = append(out, f(v))
+	}
+	return out
+}
+
+// Rows n'est pas générique ; sa méthode l'est.
+type Rows struct{ data [][]string }
+
+func (r *Rows) Col[T any](i int, parse func(string) (T, error)) ([]T, error) {
+	out := make([]T, 0, len(r.data))
+	for n, row := range r.data {
+		v, err := parse(row[i])
+		if err != nil {
+			return nil, fmt.Errorf("ligne %d : %w", n+1, err)
+		}
+		out = append(out, v)
+	}
+	return out, nil
+}
+
+func half(n int) float64 { return float64(n) / 2 }
+
+func main() {
+	l := List[int]{1, 2, 3}
+	fmt.Printf("%q\n", l.Map(strconv.Itoa)) // U = string, inféré
+	fmt.Println(l.Map[float64](half))       // U écrit explicitement
+	fmt.Println(l.Map(half).Map(func(f float64) bool { return f > 1 }))
+
+	rows := &Rows{data: [][]string{{"clavier", "12"}, {"souris", "x"}}}
+	names, err := rows.Col(0, func(s string) (string, error) { return s, nil })
+	fmt.Println(names, err)
+	_, err = rows.Col(1, strconv.Atoi) // T = int
+	fmt.Println(err)
+
+	// Dans la bibliothèque standard : le résultat a le type de l'argument.
+	r := rand.New(rand.NewPCG(1, 2))
+	fmt.Printf("%T %T\n", r.N(10), r.N(10*time.Second))
+}
+```
+
+Sortie :
+
+```
+["1" "2" "3"]
+[0.5 1 1.5]
+[false false true]
+[clavier souris] <nil>
+ligne 2 : strconv.Atoi: parsing "x": invalid syntax
+int time.Duration
 ```
 
 ### La limite fondamentale : pas d'interface
@@ -118,6 +233,60 @@ Conséquences pratiques à connaître :
 | `reflect` (`NumMethod`, `MethodByName`, niveau 9) | **non** |
 | `fmt` (qui cherche `String()` par assertion) | **non** — un `String[T any]()` ne sera jamais appelé |
 
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"reflect"
+)
+
+type Box struct{ v int }
+
+// Méthode générique : appelable directement, invisible pour les interfaces.
+func (b Box) Conv[T ~int | ~int64]() T { return T(b.v) }
+func (b Box) String[T any]() string    { return "jamais appelée par fmt" }
+
+// Méthode ordinaire.
+func (b Box) Value() int { return b.v }
+
+type Converter interface{ Conv() int }
+type Valuer interface{ Value() int }
+
+// type Mapper interface{ Map[U any](func(int) U) } // ERREUR : interface method must have no type parameters
+
+var _ Valuer = Box{}
+
+// var _ Converter = Box{} // ERREUR : Box does not implement Converter (wrong type for method Conv)
+
+func main() {
+	b := Box{v: 42}
+	fmt.Println(b.Conv[int](), b.Conv[int64]()) // appel direct : oui
+
+	var x any = b
+	_, isConverter := x.(Converter)
+	_, isValuer := x.(Valuer)
+	fmt.Println("assertion :", isConverter, isValuer)
+
+	_, isStringer := x.(fmt.Stringer)
+	fmt.Println("Stringer :", isStringer, b) // fmt affiche la struct brute
+
+	// reflect (niveau 9) ne compte que la méthode ordinaire.
+	fmt.Println("reflect :", reflect.TypeOf(b).NumMethod(), reflect.TypeOf(b).Method(0).Name)
+}
+```
+
+Sortie :
+
+```
+42 42
+assertion : false true
+Stringer : false {42}
+reflect : 1 Value
+```
+
 ### Les valeurs de méthode doivent être instanciées
 
 ```go
@@ -128,6 +297,55 @@ g := (*Rows).Col[int]      // ✓ expression de méthode : func(*Rows, int, func
 
 Même règle que pour une fonction générique (leçon 1) : une valeur doit avoir un type
 concret.
+
+Même assouplissement que pour les fonctions (leçon 1) : si le type de la variable est déjà écrit, il
+fixe le paramètre et l'instanciation devient implicite.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strconv"
+)
+
+type List[T any] []T
+
+func (l List[T]) Map[U any](f func(T) U) List[U] {
+	out := make(List[U], 0, len(l))
+	for _, v := range l {
+		out = append(out, f(v))
+	}
+	return out
+}
+
+func main() {
+	l := List[int]{1, 2, 3}
+
+	// f := l.Map // ERREUR : cannot use generic function l.Map without instantiation
+
+	f := l.Map[string] // valeur de méthode : l est capturé
+	fmt.Printf("%T\n%q\n", f, f(strconv.Itoa))
+
+	g := List[int].Map[string] // expression de méthode : le récepteur devient un paramètre
+	fmt.Printf("%T\n%q\n", g, g(List[int]{7}, strconv.Itoa))
+
+	var h func(func(int) bool) List[bool] = l.Map // U = bool, déduit du type de h
+	fmt.Println(h(func(n int) bool { return n%2 == 1 }))
+}
+```
+
+Sortie :
+
+```
+func(func(int) string) main.List[string]
+["1" "2" "3"]
+func(main.List[int], func(int) string) main.List[string]
+["7"]
+[true false true]
+```
 
 ### Méthode générique ou fonction générique ?
 
@@ -146,6 +364,65 @@ restera, par compatibilité (niveau 13, leçon 6). Le paquet `slices` (leçon 4)
 slices **ordinaires**, pas sur un type `List` : une fonction y est le bon choix, et le
 resterait même avec les méthodes génériques.
 
+Le programme emprunte `slices.Clone` et `slices.Reverse` à la leçon 4 : elles copient et retournent un slice.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"slices"
+	"strconv"
+)
+
+type List[T any] []T
+
+// Attachée au type, le résultat change de type : méthode générique.
+func (l List[T]) Map[U any](f func(T) U) List[U] {
+	out := make(List[U], 0, len(l))
+	for _, v := range l {
+		out = append(out, f(v))
+	}
+	return out
+}
+
+// Doit satisfaire fmt.Stringer : méthode ordinaire.
+func (l List[T]) String() string { return fmt.Sprintf("List%v", []T(l)) }
+
+// Symétrique : fonction.
+func SameLen[T, U any](a List[T], b List[U]) bool { return len(a) == len(b) }
+
+// Doit marcher sur TOUT slice : fonction.
+func Reversed[S ~[]E, E any](s S) S {
+	out := slices.Clone(s)
+	slices.Reverse(out)
+	return out
+}
+
+func main() {
+	l := List[int]{1, 2, 3}
+	names := []string{"a", "b"}
+
+	fmt.Println(l.Map(strconv.Itoa))
+	fmt.Println(SameLen(l, List[string](names)))
+	fmt.Println(Reversed(l), Reversed(names)) // une List ET un slice ordinaire
+
+	// names.Map(strconv.Quote) // ERREUR : names.Map undefined (type []string has no field or method Map)
+	fmt.Println(List[string](names).Map(strconv.Quote)) // il faut convertir d'abord
+}
+```
+
+Sortie :
+
+```
+List[1 2 3]
+false
+List[3 2 1] [b a]
+List["a" "b"]
+```
+
 ### Le piège de la chaîne trop longue
 
 L'enchaînement est le principal attrait, et le principal risque :
@@ -158,6 +435,64 @@ Lisible ? Peut-être. Débogable ? Mal : pas de variable intermédiaire à inspe
 allocation par étape, et aucun moyen de s'arrêter au premier élément. La culture Go préfère
 une boucle explicite dès que la chaîne dépasse deux maillons. Les **itérateurs** (leçon 5)
 résolvent la question des allocations ; aucune syntaxe ne résout celle de la lisibilité.
+
+Compter les appels rend le coût visible : la chaîne traite **toute** la liste à chaque étape, alors
+que la boucle s'arrête dès qu'elle a sa réponse.
+
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+type List[T any] []T
+
+func (l List[T]) Map[U any](f func(T) U) List[U] {
+	out := make(List[U], 0, len(l))
+	for _, v := range l {
+		out = append(out, f(v))
+	}
+	return out
+}
+
+func (l List[T]) Filter(keep func(T) bool) List[T] {
+	var out List[T]
+	for _, v := range l {
+		if keep(v) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func main() {
+	prices := List[int]{120, 80, 300, 45, 210, 99}
+	calls := 0
+	withTax := func(p int) int { calls++; return p * 120 / 100 }
+	expensive := func(p int) bool { calls++; return p > 100 }
+
+	// Le premier prix TTC supérieur à 100, en chaîne.
+	first := prices.Map(withTax).Filter(expensive)[0]
+	fmt.Println(first, "en", calls, "appels")
+
+	// La même chose en boucle : un seul élément examiné.
+	calls = 0
+	for _, p := range prices {
+		if t := withTax(p); expensive(t) {
+			fmt.Println(t, "en", calls, "appels")
+			break
+		}
+	}
+}
+```
+
+Sortie :
+
+```
+144 en 12 appels
+144 en 2 appels
+```
 
 ## Exemple
 
@@ -307,6 +642,49 @@ func(func(float64) string) main.List[string]
 5. **Des chaînes de cinq maillons** qui allouent cinq slices et ne se déboguent pas.
 6. **Prendre une valeur de méthode sans instancier.**
 
+Compilé avec `go 1.26` dans `go.mod`, le même fichier est refusé : c'est l'erreur n° 3.
+
+#### Programme complet
+
+```go
+package main
+
+import "fmt"
+
+type Temp float64
+
+// 2. Générique pour rien : fmt ne la verra pas.
+func (t Temp) String[T any]() string { return fmt.Sprintf("%.1f°C", float64(t)) }
+
+type Fixed float64
+
+func (t Fixed) String() string { return fmt.Sprintf("%.1f°C", float64(t)) }
+
+// 1. Interdit dans une interface.
+// type Printer interface{ Print[T any](T) } // ERREUR : interface method must have no type parameters
+
+func main() {
+	fmt.Println(Temp(21.5), Fixed(21.5))
+
+	// 6. Valeur de méthode sans instanciation.
+	// f := Temp(1).String // ERREUR : cannot use generic function Temp(1).String without instantiation
+	f := Temp(1).String[int] // l'argument de type ne sert à rien : signe que T est inutile
+	fmt.Println(f())
+}
+```
+
+Sortie :
+
+```
+$ go run .
+21.5 21.5°C
+1.0°C
+$ go mod edit -go=1.26
+$ go run .
+# exemple
+./main.go:8:22: generic method requires go1.27 or later (-lang was set to go1.26; check go.mod)
+```
+
 ## Bonnes pratiques Go
 
 - Une méthode générique pour une opération **attachée** au type et dont le type de sortie
@@ -318,6 +696,66 @@ func(func(float64) string) main.List[string]
   ou écrire une boucle.
 - Dans une bibliothèque publique, se souvenir qu'ajouter une méthode générique **exige** que
   tous les utilisateurs passent à Go 1.27 : c'est un changement de version minimale.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strconv"
+	"time"
+)
+
+// Settings range des chaînes ; chaque lecture choisit son type de sortie.
+type Settings map[string]string
+
+// Read : opération attachée au type, sortie dépendante de l'appel.
+func (s Settings) Read[T any](key string, parse func(string) (T, error)) (T, error) {
+	v, err := parse(s[key])
+	if err != nil {
+		var zero T
+		return zero, fmt.Errorf("réglage %q : %w", key, err)
+	}
+	return v, nil
+}
+
+// Merge : symétrique, donc fonction.
+func Merge[K comparable, V any](a, b map[K]V) map[K]V {
+	out := make(map[K]V, len(a)+len(b))
+	for k, v := range a {
+		out[k] = v
+	}
+	for k, v := range b {
+		out[k] = v
+	}
+	return out
+}
+
+func main() {
+	s := Settings(Merge(
+		map[string]string{"port": "8080", "timeout": "2s"},
+		map[string]string{"port": "9090", "debug": "oui"},
+	))
+
+	// Des résultats intermédiaires nommés plutôt qu'une chaîne.
+	port, err := s.Read("port", strconv.Atoi)
+	fmt.Println(port, err)
+	timeout, err := s.Read("timeout", time.ParseDuration)
+	fmt.Println(timeout, err)
+	_, err = s.Read("debug", strconv.ParseBool)
+	fmt.Println(err)
+}
+```
+
+Sortie :
+
+```
+9090 <nil>
+2s <nil>
+réglage "debug" : strconv.ParseBool: parsing "oui": invalid syntax
+```
 
 ## Ce que je dois retenir
 
