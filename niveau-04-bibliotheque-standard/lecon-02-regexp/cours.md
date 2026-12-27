@@ -29,7 +29,7 @@ Un moteur à retour arrière essaie toutes les façons de répartir les `a` entr
 2³⁰ tentatives. C'est une **attaque par déni de service** connue (ReDoS) : une seule requête
 HTTP contenant une chaîne bien choisie bloque un cœur de processeur pendant des minutes.
 
-Go utilise **RE2**, un moteur à base d'automates qui garantit un temps **proportionnel à la
+Le paquet `regexp` accepte la syntaxe **RE2** et utilise un moteur à base d'automates, qui garantit un temps **proportionnel à la
 taille de l'entrée**, quelle que soit l'expression. La même expression sur 50 000 `a` répond
 instantanément en Go.
 
@@ -149,7 +149,7 @@ regexp.MustCompile(`\p{L}+`).FindAllString("été élève", -1) // [été élèv
 ```
 
 En RE2, `\w`, `\d`, `\b` et `\s` sont **ASCII seulement**. Pour du texte français, utiliser
-les classes Unicode : `\p{L}` (lettre), `\p{N}` (chiffre), `\p{Lu}` (majuscule).
+les classes Unicode : `\p{L}` (lettre), `\p{Nd}` (chiffre décimal), `\p{Lu}` (majuscule).
 
 ### Gourmand ou paresseux
 

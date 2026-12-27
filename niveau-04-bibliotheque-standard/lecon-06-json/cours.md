@@ -35,7 +35,7 @@ err = json.Unmarshal(b, &u)          // []byte → Go : il faut un POINTEUR
 Les règles de correspondance :
 
 - **Seuls les champs exportés** sont encodés : `json` passe par la réflexion (niveau 9), qui
-  ne voit pas les champs non exportés. Un champ en minuscule est **silencieusement** ignoré.
+  n'a pas le droit de lire ni de modifier la valeur des autres. Un champ en minuscule est **silencieusement** ignoré.
 - La **balise** (niveau 2, leçon 2) donne le nom JSON. Sans balise, le nom du champ Go est
   utilisé tel quel (`Name` → `"Name"`).
 - `json:"-"` exclut le champ ; `json:",omitempty"` l'omet s'il est « vide » (zéro, `""`, nil,
@@ -54,7 +54,11 @@ Les règles de correspondance :
 | chaîne | `string`, `[]byte` (base64) | `string` |
 | tableau | slice, tableau | `[]any` |
 | objet | struct, `map[string]T` | `map[string]any` |
-| `null` | zéro-valeur (ou nil pour pointeurs, slices, maps) | `nil` |
+| `null` | nil pour pointeurs, slices, maps, interfaces ; **aucun effet** sur les autres types | `nil` |
+
+« Aucun effet » veut dire que `{"id": null}` laisse dans le champ `ID` la valeur qu'il avait
+avant le décodage : zéro si la struct est neuve, l'ancienne valeur si on la réutilise. (En v2,
+présenté plus bas, `null` remet toujours le champ à zéro.)
 
 La colonne de droite contient un piège important : décodé dans un `any`, **tout nombre devient
 un `float64`**. Un identifiant `12345678901234567890` devient `1.2345678901234567e+19` — les
@@ -76,7 +80,7 @@ Mesurés en Go 1.27 :
 3. **Les champs inconnus sont ignorés** silencieusement : une faute de frappe côté client
    (`"emial"`) ne produit aucune erreur. `decoder.DisallowUnknownFields()` les refuse.
 4. **Les clés dupliquées** sont acceptées, la dernière gagne.
-5. **`<`, `>` et `&` sont échappés** en `<`… par défaut (prévu pour l'inclusion dans du
+5. **`<`, `>` et `&` sont échappés** en `\u003c`, `\u003e` et `\u0026` par défaut (prévu pour l'inclusion dans du
    HTML) : surprenant dans un journal ou un fichier.
 6. Un `time.Duration` s'encode en **nanosecondes** (`3000000000` pour 3 s) — rarement ce qu'on
    veut dans une API.
@@ -144,7 +148,8 @@ Le paquet v2 corrige les défauts de v1 **par défaut**. Comparaison mesurée en
 | slice/map nil | `null` | `[]` / `{}` |
 | `{"NAME": …}` pour un champ `name` | accepté | **ignoré** (sensible à la casse) |
 | clé dupliquée | dernière gagne | **erreur** `duplicate object member name` |
-| `<`, `>`, `&` | échappés `<` | laissés tels quels |
+| `<`, `>`, `&` | échappés (`\u003c`…) | laissés tels quels |
+| `null` vers un champ non pointeur | sans effet | remet le champ à zéro |
 | ordre des clés d'une map | trié | **non trié** (option `Deterministic(true)`) |
 | `time.Duration` | nanosecondes | **erreur** : pas de représentation par défaut |
 | champs inconnus | ignorés | ignorés (option `RejectUnknownMembers(true)`) |
