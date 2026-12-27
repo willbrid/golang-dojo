@@ -36,6 +36,56 @@ C'est la **loi d'Amdahl**. Quelques exemples :
 Le profil (leçons 4 et 5) donne p. Avant toute optimisation, faire le calcul. Si le gain maximal ne se
 verrait pas de bout en bout (leçon 7), ne pas l'écrire.
 
+La loi, dans les deux sens : le gain qu'on peut espérer, et l'accélération qu'il **faudrait** pour atteindre un objectif, si elle existe.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"math"
+)
+
+// gain global quand une fraction p du temps devient s fois plus rapide.
+func gain(p, s float64) float64 { return 1 / ((1 - p) + p/s) }
+
+// needed : accélération s nécessaire sur la fraction p pour un gain global g ; +Inf si impossible.
+func needed(p, g float64) float64 {
+	rest := 1/g - (1 - p) // ce que la partie optimisée a le droit de prendre
+	if rest <= 0 {
+		return math.Inf(1)
+	}
+	return p / rest
+}
+
+func main() {
+	fmt.Printf("p=10 %% ×10  → ×%.2f\n", gain(0.10, 10))
+	fmt.Printf("p=80 %% ×2   → ×%.2f\n", gain(0.80, 2))
+	fmt.Printf("p=10 %% ×∞   → ×%.2f\n", gain(0.10, math.Inf(1)))
+
+	for _, p := range []float64{0.40, 0.60, 0.90} { // objectif : deux fois plus rapide
+		if s := needed(p, 2); math.IsInf(s, 1) {
+			fmt.Printf("objectif ×2, poste de %.0f %% : impossible en ne touchant que lui (×%.2f au mieux)\n", p*100, gain(p, s))
+		} else {
+			fmt.Printf("objectif ×2, poste de %.0f %% : le rendre %.1f fois plus rapide\n", p*100, s)
+		}
+	}
+}
+```
+
+Sortie :
+
+```
+p=10 % ×10  → ×1.10
+p=80 % ×2   → ×1.67
+p=10 % ×∞   → ×1.11
+objectif ×2, poste de 40 % : impossible en ne touchant que lui (×1.67 au mieux)
+objectif ×2, poste de 60 % : le rendre 6.0 fois plus rapide
+objectif ×2, poste de 90 % : le rendre 2.2 fois plus rapide
+```
+
 ### L'ordre des optimisations
 
 Du meilleur rendement au plus faible :
@@ -55,6 +105,64 @@ Du meilleur rendement au plus faible :
 6. **Les micro-optimisations** : ordre des champs, faux partage (leçon 6). Seulement là où le profil
    les désigne.
 
+Le premier rang en pratique : répondre à 1 000 questions « combien de ventes entre le jour a et le jour b ? ». On compte les additions, pas les nanosecondes.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"math/rand/v2"
+)
+
+func main() {
+	r := rand.New(rand.NewPCG(1, 2))
+	const days = 10_000
+	sales := make([]int, days)
+	for i := range sales {
+		sales[i] = r.IntN(100)
+	}
+	type query struct{ a, b int }
+	queries := make([]query, 1000)
+	for i := range queries {
+		a := r.IntN(days)
+		queries[i] = query{a, a + r.IntN(days-a)}
+	}
+
+	adds, want := 0, 0
+	for _, q := range queries { // direct : on peut l'accélérer, le paralléliser…
+		for _, s := range sales[q.a:q.b] {
+			want += s
+			adds++
+		}
+	}
+	fmt.Println("somme directe    :", adds, "additions")
+
+	adds, got := 0, 0
+	prefix := make([]int, days+1) // … ou ne plus faire le travail : les sommes cumulées
+	for i, s := range sales {
+		prefix[i+1] = prefix[i] + s
+		adds++
+	}
+	for _, q := range queries {
+		got += prefix[q.b] - prefix[q.a]
+		adds += 2
+	}
+	fmt.Println("sommes cumulées  :", adds, "additions")
+	fmt.Println("même résultat    :", got == want)
+}
+```
+
+Sortie :
+
+```
+somme directe    : 2507707 additions
+sommes cumulées  : 12000 additions
+même résultat    : true
+```
+
 ### Les entrées-sorties
 
 `fmt.Fprintf(f, …)` sur un `*os.File` fait **un appel système par ligne**. Placer un `bufio.Writer` (tampon
@@ -63,6 +171,80 @@ pas. Il faut seulement penser au `Flush` final et vérifier son erreur.
 
 C'est presque toujours la première optimisation à faire quand un programme écrit beaucoup. Elle est aussi la
 plus oubliée, car le code « a l'air » efficace.
+
+La taille du tampon règle le nombre d'appels. Au-delà de quelques dizaines de Kio, le gain devient négligeable : le plus gros est déjà fait par les 4 premiers Kio.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"io"
+	"os"
+)
+
+type counter struct {
+	io.Writer
+	calls int
+}
+
+func (c *counter) Write(p []byte) (int, error) { c.calls++; return c.Writer.Write(p) }
+
+func write(w io.Writer) error {
+	for i := range 10_000 {
+		if _, err := fmt.Fprintf(w, "%05d;article;12.50\n", i); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func run() error {
+	f, err := os.CreateTemp("", "demo")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+
+	direct := &counter{Writer: f}
+	if err := write(direct); err != nil {
+		return err
+	}
+	fmt.Printf("sans tampon      : %5d appels système\n", direct.calls)
+	for _, size := range []int{512, 4 << 10, 64 << 10} {
+		c := &counter{Writer: f}
+		bw := bufio.NewWriterSize(c, size)
+		if err := write(bw); err != nil {
+			return err
+		}
+		if err := bw.Flush(); err != nil {
+			return err
+		}
+		fmt.Printf("tampon de %5d  : %5d appels système\n", size, c.calls)
+	}
+	return nil
+}
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+```
+
+Sortie :
+
+```
+sans tampon      : 10000 appels système
+tampon de   512  :   391 appels système
+tampon de  4096  :    49 appels système
+tampon de 65536  :     4 appels système
+```
 
 ### `sync.Pool`
 
@@ -86,12 +268,142 @@ Le pool est utile pour les objets **gros** (des tampons de plusieurs Kio) et **f
 **concurrent** : il garde un cache par processeur, et `Get` ne prend aucun verrou dans le cas courant (le
 défi de la leçon 6 l'a vérifié). Pour un petit objet, le gain mesuré est de quelques nanosecondes.
 
+Deux des règles, vérifiées : sans remise à zéro, les données du précédent utilisateur ressortent ; et mettre une valeur plutôt qu'un pointeur alloue à chaque `Put`. (Ce que coûte un usage **après** `Put` est l'exercice 3.)
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"sync"
+	"testing"
+)
+
+var pool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+
+func render(name string, reset bool) string {
+	buf := pool.Get().(*bytes.Buffer)
+	defer pool.Put(buf)
+	if reset {
+		buf.Reset()
+	}
+	buf.WriteString("bonjour " + name)
+	return buf.String() // une COPIE : elle reste valable après le Put
+}
+
+func main() {
+	leaked := false
+	for range 100 { // le pool rend presque toujours le même tampon, sans le garantir
+		render("ada (carte 4242)", true)
+		if out := render("bob", false); out != "bonjour bob" {
+			leaked = true
+		}
+	}
+	fmt.Println("sans Reset, bob reçoit parfois les données d'ada :", leaked)
+
+	values := sync.Pool{New: func() any { return make([]byte, 0, 1024) }}
+	pointers := sync.Pool{New: func() any { b := make([]byte, 0, 1024); return &b }}
+	fmt.Println("pool de []byte  :", testing.AllocsPerRun(1000, func() {
+		b := values.Get().([]byte)
+		values.Put(b[:0])
+	}), "allocation par usage")
+	fmt.Println("pool de *[]byte :", testing.AllocsPerRun(1000, func() {
+		b := pointers.Get().(*[]byte)
+		*b = (*b)[:0]
+		pointers.Put(b)
+	}), "allocation par usage")
+}
+```
+
+Sortie :
+
+```
+sans Reset, bob reçoit parfois les données d'ada : true
+pool de []byte  : 1 allocation par usage
+pool de *[]byte : 0 allocation par usage
+```
+
 ### Le parallélisme
 
 Lancer une goroutine et attendre sa fin coûte de l'ordre de quelques centaines de nanosecondes : l'exemple mesure environ 3 µs pour 8 goroutines. Paralléliser
 n'est donc rentable que si chaque part de travail dure **bien plus** que ce coût. De plus, un calcul limité
 par la **bande passante mémoire** (parcourir un grand tableau) ne va pas plus vite avec 8 cœurs, qui se
 partagent le même bus mémoire. L'exemple le mesure.
+
+Une forme raisonnable : séquentiel sous un seuil, et jamais plus de goroutines que de processeurs utilisables.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"runtime"
+	"slices"
+	"sync"
+	"time"
+)
+
+const minChunk = 32 << 10 // à fixer d'après une mesure, pas d'après cet exemple
+
+func sum(s []int64) (t int64) {
+	for _, x := range s {
+		t += x
+	}
+	return t
+}
+
+// split : nombre de parts, borné par la taille du travail ET par les processeurs.
+func split(n int) int { return max(1, min(n/minChunk, runtime.GOMAXPROCS(0))) }
+
+func parallel(s []int64, parts int) int64 {
+	if parts == 1 {
+		return sum(s)
+	}
+	res := make([]int64, parts)
+	var wg sync.WaitGroup
+	for p := range parts {
+		wg.Go(func() { res[p] = sum(s[p*len(s)/parts : (p+1)*len(s)/parts]) })
+	}
+	wg.Wait()
+	return sum(res)
+}
+
+func best(f func()) time.Duration {
+	var ds []time.Duration
+	for range 200 {
+		start := time.Now()
+		f()
+		ds = append(ds, time.Since(start))
+	}
+	return slices.Min(ds)
+}
+
+func main() {
+	small := make([]int64, 1000)
+	for i := range small {
+		small[i] = int64(i)
+	}
+	seq, par := best(func() { sum(small) }), best(func() { parallel(small, 8) })
+	fmt.Println("1 000 éléments, 8 goroutines : plus LENT que la boucle simple :", par > seq)
+	fmt.Println("avec le seuil, nombre de parts pour 1 000 éléments :", split(1000))
+	fmt.Println("jamais plus de parts que de processeurs :", split(1<<30) == runtime.GOMAXPROCS(0))
+	fmt.Println("même résultat quel que soit le découpage :", parallel(small, 1) == parallel(small, 7))
+}
+```
+
+Sortie :
+
+```
+1 000 éléments, 8 goroutines : plus LENT que la boucle simple : true
+avec le seuil, nombre de parts pour 1 000 éléments : 1
+jamais plus de parts que de processeurs : true
+même résultat quel que soit le découpage : true
+```
 
 ### Ce qu'il ne faut pas faire
 
@@ -110,6 +422,45 @@ partagent le même bus mémoire. L'exemple le mesure.
 - **Sacrifier la lisibilité d'un code froid.** Un code appelé une fois par requête et qui prend 1 % du temps
   doit rester simple.
 
+Ce que casse une `string` construite par `unsafe` : elle change quand les octets changent, et une map ne la retrouve plus.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"testing"
+	"unsafe"
+)
+
+func main() {
+	b := []byte("ada")
+	key := unsafe.String(&b[0], len(b)) // sans copie… et sans la garantie d'immuabilité
+	m := map[string]int{key: 1}
+	fmt.Println("avant :", key, m["ada"])
+	b[0] = 'i' // le tampon est réutilisé pour autre chose
+	_, byOld := m["ada"]
+	_, byNew := m["ida"]
+	fmt.Println("après :", key, "| retrouvée par « ada » :", byOld, "| par « ida » :", byNew, "| taille :", len(m))
+
+	// Et c'était inutile : la forme ordinaire n'alloue pas non plus pour une recherche.
+	c := []byte("bob")
+	safe := map[string]int{"bob": 2}
+	n := 0
+	fmt.Println("m[string(b)] :", testing.AllocsPerRun(1000, func() { n += safe[string(c)] }), "allocation")
+}
+```
+
+Sortie :
+
+```
+avant : ada 1
+après : ida | retrouvée par « ada » : false | par « ida » : false | taille : 1
+m[string(b)] : 0 allocation
+```
+
 ### Quand s'arrêter
 
 On s'arrête quand l'**objectif** est atteint : un p99 sous 50 ms, un traitement de nuit sous une heure, une
@@ -117,6 +468,62 @@ facture de machines divisée par deux. On s'arrête aussi quand le profil ne mon
 le temps est réparti sur cent fonctions qui en prennent chacune 1 %.
 
 Sans objectif chiffré, on ne s'arrête jamais. Sans mesure, on ne sait pas si on l'a atteint.
+
+La décision, écrite comme une fonction : d'abord l'objectif, ensuite ce que la loi d'Amdahl permet encore.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"slices"
+	"time"
+)
+
+type item struct {
+	name  string
+	share float64 // part du temps, d'après le profil
+}
+
+func next(p99, goal time.Duration, profile []item) string {
+	if p99 <= goal {
+		return "s'arrêter : objectif atteint"
+	}
+	top := slices.MaxFunc(profile, func(a, b item) int {
+		switch {
+		case a.share < b.share:
+			return -1
+		case a.share > b.share:
+			return 1
+		}
+		return 0
+	})
+	if best := 1 / (1 - top.share); best < 1.1 { // même rendu gratuit, ce poste ne changerait rien
+		return fmt.Sprintf("profil plat (%s : ×%.2f au mieux) : revoir la conception, ou l'objectif", top.name, best)
+	}
+	return fmt.Sprintf("s'occuper de %s (%.0f %%)", top.name, top.share*100)
+}
+
+func main() {
+	const goal = 50 * time.Millisecond
+	ms := time.Millisecond
+	fmt.Println(next(180*ms, goal, []item{{"SQL en N+1", 0.70}, {"JSON", 0.15}, {"tri", 0.05}}))
+	fmt.Println(next(62*ms, goal, []item{{"SQL", 0.25}, {"JSON", 0.40}, {"tri", 0.10}}))
+	fmt.Println(next(44*ms, goal, []item{{"SQL", 0.38}, {"JSON", 0.17}, {"tri", 0.15}}))
+	fmt.Println(next(70*ms, goal, []item{{"SQL", 0.05}, {"JSON", 0.04}, {"tri", 0.03}}))
+}
+```
+
+Sortie :
+
+```
+s'occuper de SQL en N+1 (70 %)
+s'occuper de JSON (40 %)
+s'arrêter : objectif atteint
+profil plat (SQL : ×1.05 au mieux) : revoir la conception, ou l'objectif
+```
 
 ## Exemple
 
@@ -510,6 +917,68 @@ Les benchmarks (`go test -bench . -benchmem -count 5`, médianes) :
 7. **Paralléliser un petit travail**, ou un travail limité par la mémoire, en espérant ×8.
 8. **`unsafe` pour gagner une copie.**
 
+L'erreur 3 : avec un tampon, l'échec de l'écriture n'apparaît qu'au `Flush`. Un `defer bw.Flush()` le passe sous silence, et le fichier est tronqué sans que personne le sache.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io"
+)
+
+// disk accepte cap octets, puis se déclare plein.
+type disk struct{ free int }
+
+var errFull = errors.New("plus de place sur le disque")
+
+func (d *disk) Write(p []byte) (int, error) {
+	n := min(len(p), d.free)
+	d.free -= n
+	if n < len(p) {
+		return n, errFull
+	}
+	return n, nil
+}
+
+func exportBad(w io.Writer) error {
+	bw := bufio.NewWriter(w)
+	defer bw.Flush() // FAUTE : son erreur est perdue
+	for i := range 100 {
+		if _, err := fmt.Fprintln(bw, "ligne", i); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func exportGood(w io.Writer) error {
+	bw := bufio.NewWriter(w)
+	for i := range 100 {
+		fmt.Fprintln(bw, "ligne", i) // après un échec, bufio garde l'erreur et n'écrit plus rien
+	}
+	return bw.Flush() // … et la rend ici : une seule vérification suffit
+}
+
+func main() {
+	fmt.Println("defer bw.Flush() :", exportBad(&disk{free: 500}))
+	fmt.Println("return bw.Flush():", exportGood(&disk{free: 500}))
+	fmt.Println("avec la place    :", exportGood(&disk{free: 5000}))
+}
+```
+
+Sortie :
+
+```
+defer bw.Flush() : <nil>
+return bw.Flush(): plus de place sur le disque
+avec la place    : <nil>
+```
+
 ## Bonnes pratiques Go
 
 - Un objectif chiffré, un profil, le calcul d'Amdahl, puis la modification, puis la mesure.
@@ -521,6 +990,92 @@ Les benchmarks (`go test -bench . -benchmem -count 5`, médianes) :
   des pointeurs.
 - Paralléliser des morceaux de travail d'au moins quelques dizaines de microsecondes, et mesurer le gain réel.
 - Garder une trace de chaque optimisation : le benchmark qui la justifie, dans le dépôt.
+
+Une optimisation livrée avec ses preuves : l'ancienne version reste dans les tests, comme référence. Un test compare les deux, un autre fixe le nombre d'allocations.
+
+#### Programme complet
+
+```go
+// Fichier : duration.go
+package duration
+
+import "strconv"
+
+// Append ajoute « 1h05 » ou « 7 min » à dst (min : nombre de minutes, positif ou nul).
+func Append(dst []byte, min int) []byte {
+	if min < 60 {
+		dst = strconv.AppendInt(dst, int64(min), 10)
+		return append(dst, " min"...)
+	}
+	dst = strconv.AppendInt(dst, int64(min/60), 10)
+	dst = append(dst, 'h')
+	if min%60 < 10 {
+		dst = append(dst, '0')
+	}
+	return strconv.AppendInt(dst, int64(min%60), 10)
+}
+```
+
+```go
+// Fichier : duration_test.go
+package duration
+
+import (
+	"fmt"
+	"testing"
+)
+
+// reference : la version d'origine, simple. Elle ne sert plus qu'ici.
+func reference(min int) string {
+	if min < 60 {
+		return fmt.Sprintf("%d min", min)
+	}
+	return fmt.Sprintf("%dh%02d", min/60, min%60)
+}
+
+func TestSameAsReference(t *testing.T) {
+	const upTo = 10_000
+	for m := range upTo {
+		if got, want := string(Append(nil, m)), reference(m); got != want {
+			t.Fatalf("%d : %q, attendu %q", m, got, want)
+		}
+	}
+	t.Logf("%d valeurs identiques, p. ex. %s et %s", upTo, Append(nil, 7), Append(nil, 65))
+}
+
+func TestNoAllocation(t *testing.T) {
+	buf := make([]byte, 0, 32)
+	if n := testing.AllocsPerRun(1000, func() { buf = Append(buf[:0], 65) }); n != 0 {
+		t.Fatalf("%v allocations", n)
+	}
+}
+
+func BenchmarkAppend(b *testing.B) {
+	buf := make([]byte, 0, 32)
+	for b.Loop() {
+		buf = Append(buf[:0], 65)
+	}
+}
+
+func BenchmarkReference(b *testing.B) {
+	for b.Loop() {
+		reference(65)
+	}
+}
+```
+
+Sortie :
+
+```
+$ go test -v .
+=== RUN   TestSameAsReference
+    duration_test.go:23: 10000 valeurs identiques, p. ex. 7 min et 1h05
+--- PASS: TestSameAsReference (0.00s)
+=== RUN   TestNoAllocation
+--- PASS: TestNoAllocation (0.00s)
+PASS
+ok  	exemple	(cached)
+```
 
 ## Ce que je dois retenir
 

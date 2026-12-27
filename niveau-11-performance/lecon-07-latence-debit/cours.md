@@ -35,6 +35,87 @@ lente dès que **l'un** d'eux est lent. Si chacun dépasse son p99 une fois sur 
 probabilité 1 − 0,99¹⁰ ≈ 10 %. Avec 100 appels, c'est 63 %. **Plus un système est découpé, plus la queue de
 distribution de chaque composant devient la latence typique de l'ensemble.**
 
+Un service qui prend 10 ms par requête, mesuré dans une bulle `testing/synctest` : l'horloge est simulée, les chiffres sont donc exacts. Ajouter des workers change le débit, pas la durée du traitement ; un cache fait l'inverse.
+
+#### Programme complet
+
+```go
+package xw
+
+import (
+	"slices"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+type result struct {
+	throughput float64
+	p50        time.Duration
+}
+
+// measure : n requêtes déjà en file ; work rend la durée de traitement de la i-ième.
+func measure(workers, n int, work func(i int) time.Duration) result {
+	start := time.Now()
+	jobs := make(chan int, n)
+	for i := range n {
+		jobs <- i
+	}
+	close(jobs)
+	durations := make([]time.Duration, n)
+	done := make(chan struct{})
+	for range workers {
+		go func() {
+			for i := range jobs {
+				t := time.Now()
+				time.Sleep(work(i))
+				durations[i] = time.Since(t) // le traitement seul, sans l'attente en file
+			}
+			done <- struct{}{}
+		}()
+	}
+	for range workers {
+		<-done
+	}
+	slices.Sort(durations)
+	return result{float64(n) / time.Since(start).Seconds(), durations[n/2]}
+}
+
+func TestThroughputAndLatency(t *testing.T) {
+	const ms = time.Millisecond
+	synctest.Test(t, func(t *testing.T) {
+		plain := func(int) time.Duration { return 10 * ms }
+		cached := func(i int) time.Duration { // 6 requêtes sur 10 trouvées en 1 ms ; les autres, bien plus lentes
+			if i%10 < 6 {
+				return 1 * ms
+			}
+			return 24 * ms
+		}
+		for _, c := range []struct {
+			name    string
+			workers int
+			work    func(int) time.Duration
+		}{{"1 worker", 1, plain}, {"4 workers", 4, plain}, {"1 worker, cache", 1, cached}} {
+			r := measure(c.workers, 400, c.work)
+			t.Logf("%-16s débit %3.0f/s   p50 du traitement %v", c.name, r.throughput, r.p50)
+		}
+	})
+}
+```
+
+Sortie :
+
+```
+$ go test -v .
+=== RUN   TestThroughputAndLatency
+    xw_test.go:58: 1 worker         débit 100/s   p50 du traitement 10ms
+    xw_test.go:58: 4 workers        débit 400/s   p50 du traitement 10ms
+    xw_test.go:58: 1 worker, cache  débit  98/s   p50 du traitement 1ms
+--- PASS: TestThroughputAndLatency (0.00s)
+PASS
+ok  	exemple	(cached)
+```
+
 ### La loi de Little
 
 Pour tout système stable, en moyenne sur une durée suffisante :
@@ -55,6 +136,70 @@ tautologie, mais elle sert sans cesse.
 - **Comprendre un générateur de charge.** Un générateur à N goroutines qui attendent chacune leur réponse
   a toujours exactement N requêtes en cours : L = N. Son débit vaut donc **X = N / W**. Si le serveur
   ralentit, le générateur ralentit aussi. On y revient plus bas.
+
+La loi se vérifie sur un vrai serveur Go, avec un simple compteur de requêtes en cours. Puis elle sert à dimensionner. Horloge simulée, toujours.
+
+#### Programme complet
+
+```go
+package little
+
+import (
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+// gauge mesure le nombre MOYEN de requêtes en cours : l'aire sous la courbe, divisée par la durée.
+type gauge struct {
+	mu      sync.Mutex
+	n       int
+	area    time.Duration // somme des (n × durée passée à n)
+	changed time.Time
+}
+
+func (g *gauge) add(d int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := time.Now()
+	g.area += time.Duration(g.n) * now.Sub(g.changed)
+	g.n, g.changed = g.n+d, now
+}
+
+func TestLittle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const every, hold, n = 4 * time.Millisecond, 30 * time.Millisecond, 5000
+		start := time.Now()
+		g := &gauge{changed: start}
+		var wg sync.WaitGroup
+		for range n { // 250 requêtes par seconde
+			wg.Go(func() {
+				g.add(1)
+				defer g.add(-1)
+				time.Sleep(hold)
+			})
+			time.Sleep(every)
+		}
+		wg.Wait()
+		elapsed := time.Since(start)
+		t.Logf("observé : L = %.2f", float64(g.area)/float64(elapsed))
+		t.Logf("calculé : λ × W = %.0f/s × %v = %.2f", n/elapsed.Seconds(), hold, n/elapsed.Seconds()*hold.Seconds())
+	})
+}
+```
+
+Sortie :
+
+```
+$ go test -v .
+=== RUN   TestLittle
+    little_test.go:42: observé : L = 7.49
+    little_test.go:43: calculé : λ × W = 250/s × 30ms = 7.49
+--- PASS: TestLittle (0.01s)
+PASS
+ok  	exemple	(cached)
+```
 
 ### Le taux d'occupation et l'explosion de la latence
 
@@ -84,6 +229,70 @@ calcule pour chaque requête quand elle commence et quand elle finit. Les consé
 - **Une file commune vaut mieux qu'une file par worker.** Avec une file par worker, une requête peut attendre
   derrière un worker occupé alors qu'un autre est libre. Avec une file commune, le premier worker libre la
   prend. C'est ce que fait un canal partagé entre plusieurs goroutines (N6 L9). L'exemple mesure l'écart.
+
+Le même travail, la même occupation de 90 %, et des attentes sans commune mesure : seule change la **régularité** des arrivées.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"slices"
+)
+
+// waits : temps d'attente de chaque requête, un worker, 0,9 ms de service. arrivals est trié (en ms).
+func waits(arrivals []float64) (avg, worst float64) {
+	free := 0.0
+	for _, t := range arrivals {
+		start := max(t, free)
+		free = start + 0.9
+		avg += (start - t) / float64(len(arrivals))
+		worst = max(worst, start-t)
+	}
+	return avg, worst
+}
+
+// bursts : n requêtes, une par ms EN MOYENNE, mais par paquets de size.
+func bursts(n, size int) []float64 {
+	var a []float64
+	for i := range n {
+		a = append(a, float64(i/size*size))
+	}
+	slices.Sort(a)
+	return a
+}
+
+func main() {
+	fmt.Println("occupation : 0,9 ms de travail par ms = 90 %")
+	for _, size := range []int{1, 5, 20, 100} {
+		avg, worst := waits(bursts(10_000, size))
+		fmt.Printf("arrivées par paquets de %3d : attente moyenne %5.2f ms, maximale %5.1f ms\n", size, avg, worst)
+	}
+	fmt.Println("W = S / (1 − ρ), arrivées aléatoires, S = 1 ms :")
+	for _, rho := range []float64{0, 0.5, 0.8, 0.9, 0.95, 0.99} {
+		fmt.Printf("  ρ = %.2f → %5.1f ms\n", rho, 1/(1-rho))
+	}
+}
+```
+
+Sortie :
+
+```
+occupation : 0,9 ms de travail par ms = 90 %
+arrivées par paquets de   1 : attente moyenne  0.00 ms, maximale   0.0 ms
+arrivées par paquets de   5 : attente moyenne  1.80 ms, maximale   3.6 ms
+arrivées par paquets de  20 : attente moyenne  8.55 ms, maximale  17.1 ms
+arrivées par paquets de 100 : attente moyenne 44.55 ms, maximale  89.1 ms
+W = S / (1 − ρ), arrivées aléatoires, S = 1 ms :
+  ρ = 0.00 →   1.0 ms
+  ρ = 0.50 →   2.0 ms
+  ρ = 0.80 →   5.0 ms
+  ρ = 0.90 →  10.0 ms
+  ρ = 0.95 →  20.0 ms
+  ρ = 0.99 → 100.0 ms
+```
 
 ### Les tests de charge, et l'omission coordonnée
 
@@ -118,12 +327,109 @@ Les autres règles d'un test de charge :
 - Garder les **durées brutes**, ou un histogramme, et jamais une moyenne de moyennes : les percentiles ne
   s'additionnent pas et ne se moyennent pas.
 
+Pourquoi « des minutes, pas des secondes » ? Un percentile élevé ne repose que sur une poignée de mesures. On répète le même test simulé vingt fois et on regarde de combien le p99,9 varie.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"slices"
+)
+
+func percentile(sorted []float64, p float64) float64 {
+	return sorted[max(int(math.Ceil(p/100*float64(len(sorted))))-1, 0)]
+}
+
+func main() {
+	r := rand.New(rand.NewPCG(1, 2))
+	run := func(n int) []float64 { // latences exponentielles, 10 ms en moyenne
+		d := make([]float64, n)
+		for i := range d {
+			d[i] = 10 * r.ExpFloat64()
+		}
+		slices.Sort(d)
+		return d
+	}
+	fmt.Printf("vraies valeurs : p50 %.1f   p99 %.1f   p99,9 %.1f (ms)\n", 10*math.Ln2, 10*math.Log(100), 10*math.Log(1000))
+	for _, n := range []int{1_000, 10_000, 1_000_000} {
+		fmt.Printf("%7d requêtes :", n)
+		for _, p := range []float64{50, 99, 99.9} {
+			lo, hi := math.Inf(1), 0.0
+			for range 20 {
+				v := percentile(run(n), p)
+				lo, hi = min(lo, v), max(hi, v)
+			}
+			fmt.Printf("  p%-4v de %5.1f à %5.1f", p, lo, hi)
+		}
+		fmt.Printf("  (%d mesures au-delà du p99,9)\n", n/1000)
+	}
+}
+```
+
+Sortie :
+
+```
+vraies valeurs : p50 6.9   p99 46.1   p99,9 69.1 (ms)
+   1000 requêtes :  p50   de   6.4 à   7.4  p99   de  41.1 à  51.1  p99.9 de  61.8 à 143.6  (1 mesures au-delà du p99,9)
+  10000 requêtes :  p50   de   6.7 à   7.1  p99   de  43.9 à  47.9  p99.9 de  65.3 à  73.6  (10 mesures au-delà du p99,9)
+1000000 requêtes :  p50   de   6.9 à   6.9  p99   de  45.9 à  46.2  p99.9 de  68.6 à  69.9  (1000 mesures au-delà du p99,9)
+```
+
 ### Quand ne pas s'en soucier
 
 Pour un outil interne à 3 requêtes par minute, la latence se résume à la durée de traitement, et
 aucune file ne se forme. Ces raisonnements comptent dès qu'un service partage une ressource (un processeur,
 un pool, un verrou) entre des requêtes qui arrivent sans se concerter. C'est le cas de presque tous les
 services en production.
+
+Le calcul qui permet de décider, avant toute mesure : l'occupation, et ce que la file ajoute à la durée de traitement.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+// report : arrivées aléatoires (perSecond en moyenne), un worker, durée moyenne de traitement.
+func report(name string, perSecond float64, service time.Duration) {
+	rho := perSecond * service.Seconds()
+	if rho >= 1 {
+		fmt.Printf("%-18s ρ = %3.0f %% : la file grandit sans fin, il faut plus de workers\n", name, rho*100)
+		return
+	}
+	wait := time.Duration(float64(service) * rho / (1 - rho)) // W − S
+	advice := "rien à faire"
+	if wait > service/2 {
+		advice = "à surveiller"
+	}
+	fmt.Printf("%-18s ρ = %5.2f %% : attente moyenne %-9v → %s\n", name, rho*100, wait.Round(time.Microsecond), advice)
+}
+
+func main() {
+	report("outil interne", 3.0/60, 200*time.Millisecond)
+	report("petit service", 20, 10*time.Millisecond)
+	report("service chargé", 80, 10*time.Millisecond)
+	report("service saturé", 120, 10*time.Millisecond)
+}
+```
+
+Sortie :
+
+```
+outil interne      ρ =  1.00 % : attente moyenne 2.02ms    → rien à faire
+petit service      ρ = 20.00 % : attente moyenne 2.5ms     → rien à faire
+service chargé     ρ = 80.00 % : attente moyenne 40ms      → à surveiller
+service saturé     ρ = 120 % : la file grandit sans fin, il faut plus de workers
+```
 
 ## Exemple
 
@@ -476,6 +782,80 @@ Le **même** serveur subit la **même** panne de 500 ms :
    durée réels.
 7. **Une file par worker** (un canal par goroutine, avec répartition circulaire) là où une file commune suffit.
 
+L'erreur 7 : un canal par worker, avec répartition circulaire, contre un canal commun. Les tâches longues tombent toutes sur le même worker pendant que les autres se tournent les pouces.
+
+#### Programme complet
+
+```go
+package pool
+
+import (
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+type job struct {
+	created time.Time
+	d       time.Duration
+}
+
+// run : 4 workers ; pick rend le canal où déposer la i-ième tâche.
+func run(channels int, pick func(i int) int) (total, worst time.Duration) {
+	start := time.Now()
+	ch := make([]chan job, channels)
+	for i := range ch {
+		ch[i] = make(chan job, 100)
+	}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for w := range 4 {
+		wg.Go(func() {
+			for j := range ch[w%channels] {
+				time.Sleep(j.d)
+				mu.Lock()
+				worst = max(worst, time.Since(j.created))
+				mu.Unlock()
+			}
+		})
+	}
+	for i := range 40 {
+		d := 10 * time.Millisecond
+		if i%4 == 0 { // une tâche sur quatre est longue
+			d = 100 * time.Millisecond
+		}
+		ch[pick(i)] <- job{time.Now(), d}
+	}
+	for _, c := range ch {
+		close(c)
+	}
+	wg.Wait()
+	return time.Since(start), worst
+}
+
+func TestPools(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		total, worst := run(4, func(i int) int { return i % 4 })
+		t.Logf("un canal par worker : fini en %v, tâche la plus lente %v", total, worst)
+		total, worst = run(1, func(int) int { return 0 })
+		t.Logf("un canal commun     : fini en %v, tâche la plus lente %v", total, worst)
+	})
+}
+```
+
+Sortie :
+
+```
+$ go test -v .
+=== RUN   TestPools
+    pool_test.go:51: un canal par worker : fini en 1s, tâche la plus lente 1s
+    pool_test.go:53: un canal commun     : fini en 360ms, tâche la plus lente 360ms
+--- PASS: TestPools (0.00s)
+PASS
+ok  	exemple	(cached)
+```
+
 ## Bonnes pratiques Go
 
 - Des histogrammes pour les durées (N10 L10) ; p50, p99, p99,9 dans les tableaux de bord et les objectifs.
@@ -485,6 +865,53 @@ Le **même** serveur subit la **même** panne de 500 ms :
 - Un seul canal partagé par un pool de workers, plutôt qu'un canal par worker.
 - Des tests de charge en boucle ouverte, avec une latence mesurée depuis l'instant prévu, et un générateur
   qui n'est pas saturé.
+
+Les réglages d'un service, calculés d'après des chiffres mesurés plutôt que choisis au hasard. Le test de charge les confirme ou les corrige ensuite.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"math"
+	"time"
+)
+
+// connections : loi de Little, plus une marge pour les rafales (margin = 2 : le double).
+func connections(perSecond float64, hold time.Duration, margin float64) int {
+	return int(math.Ceil(perSecond * hold.Seconds() * margin))
+}
+
+// queueSize : au-delà, la dernière requête attendrait plus que maxWait ; mieux vaut refuser.
+func queueSize(throughput float64, maxWait time.Duration) int {
+	return int(throughput * maxWait.Seconds())
+}
+
+// instances : combien de machines pour rester sous l'occupation visée à l'heure de pointe ?
+func instances(peak, capacity, target float64) int {
+	return int(math.Ceil(peak / (capacity * target)))
+}
+
+func main() {
+	const peak = 1200.0 // requêtes par seconde, mesurées à l'heure de pointe
+	const hold = 8 * time.Millisecond
+	fmt.Printf("connexions occupées en moyenne : %.1f → SetMaxOpenConns(%d)\n", peak*hold.Seconds(), connections(peak, hold, 2))
+	fmt.Println("file d'attente                 : make(chan job,", queueSize(peak, 100*time.Millisecond), ")")
+	fmt.Println("instances de 500 req/s, à 65 % :", instances(peak, 500, 0.65))
+	fmt.Println("  si l'on visait 100 %         :", instances(peak, 500, 1), "(aucune marge : la latence explose au premier pic)")
+}
+```
+
+Sortie :
+
+```
+connexions occupées en moyenne : 9.6 → SetMaxOpenConns(20)
+file d'attente                 : make(chan job, 120 )
+instances de 500 req/s, à 65 % : 4
+  si l'on visait 100 %         : 3 (aucune marge : la latence explose au premier pic)
+```
 
 ## Ce que je dois retenir
 

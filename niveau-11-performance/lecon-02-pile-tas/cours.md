@@ -36,6 +36,56 @@ prudente : dans le doute, le tas.
 Ce n'est **pas** une question de syntaxe : `new(T)` et `&T{}` peuvent rester sur la pile, et une valeur
 déclarée sans pointeur peut partir sur le tas. Seul compte ce que le compilateur peut prouver.
 
+La syntaxe ne décide de rien : ici, `&T{}` et `new` restent sur la pile, tandis qu'une simple variable part sur le tas. `testing.AllocsPerRun` compte les allocations d'un appel.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"testing"
+)
+
+type point struct{ x, y int }
+
+//go:noinline
+func ampersandOnStack() int {
+	p := &point{1, 2} // le pointeur ne sort pas de la fonction
+	q := new(point)
+	q.x = p.x
+	return p.y + q.x
+}
+
+//go:noinline
+func varOnHeap() *point {
+	var p point // aucun « & » à la déclaration…
+	p.x = 1
+	return &p // … mais son adresse lui survit
+}
+
+//go:noinline
+func byValue() point { return point{1, 2} }
+
+func main() {
+	n := 0
+	fmt.Println("&point{} et new, gardés ici :", testing.AllocsPerRun(1000, func() { n += ampersandOnStack() }))
+	fmt.Println("var p, adresse rendue       :", testing.AllocsPerRun(1000, func() { n += varOnHeap().x }))
+	fmt.Println("valeur rendue               :", testing.AllocsPerRun(1000, func() { n += byValue().x }))
+	fmt.Println("somme de contrôle           :", n)
+}
+```
+
+Sortie :
+
+```
+&point{} et new, gardés ici : 0
+var p, adresse rendue       : 1
+valeur rendue               : 0
+somme de contrôle           : 5005
+```
+
 ### Demander au compilateur
 
 ```sh
@@ -55,6 +105,58 @@ Les messages à connaître :
 
 L'*inlining* compte : une fonction recopiée dans son appelant donne au compilateur une vue plus large, et une
 valeur qui s'échappait d'une fonction séparée peut alors rester sur la pile de l'appelant.
+
+Un petit programme et la réponse du compilateur. (`-l` désactive l'*inlining*, pour que chaque fonction soit jugée seule ; ne pas l'utiliser pour mesurer.)
+
+#### Programme complet
+
+```go
+package main
+
+type node struct {
+	val  int
+	next *node
+}
+
+type list struct{ head *node }
+
+func (l *list) push(v int) { // l ne fait que passer ; le nouveau nœud, lui, est rangé
+	l.head = &node{v, l.head}
+}
+
+func sum(n *node) (t int) { // n est lu, jamais gardé
+	for ; n != nil; n = n.next {
+		t += n.val
+	}
+	return t
+}
+
+func last(n *node) *node { // n peut ressortir par le résultat
+	for n.next != nil {
+		n = n.next
+	}
+	return n
+}
+
+func main() {
+	tmp := &node{val: 1} // utilisé seulement ici
+	var l list
+	l.push(sum(tmp))
+	println(last(l.head).val)
+}
+```
+
+Sortie :
+
+```
+$ go build -gcflags='-m -l' .
+# exemple
+./main.go:10:7: leaking param content: l
+./main.go:11:11: &node{...} escapes to heap
+./main.go:14:10: n does not escape
+./main.go:21:11: leaking param: n to result ~r0 level=0
+./main.go:29:9: &node{...} does not escape
+```
 
 ### Ce qui fait s'échapper une valeur
 
@@ -91,9 +193,82 @@ s'échappe pas, et ne passe par le tas que si la taille réelle le dépasse. Le 
 `allocs/op` le dit à coup sûr. Le détail exact (32 octets, conditions) est un comportement du compilateur,
 qui peut évoluer d'une version à l'autre : on le **mesure**, on ne l'apprend pas par cœur.
 
+D'autres cas que ceux du tableau, y compris les exceptions de la conversion en interface.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"testing"
+)
+
+var (
+	sinkAny any
+	sinkF   func() int
+)
+
+type holder struct{ p *int }
+
+//go:noinline
+func inStruct() holder { v := 1; return holder{&v} } // un pointeur DANS une valeur rendue
+
+//go:noinline
+func toAny(v int) { sinkAny = v }
+
+//go:noinline
+func constantToAny() { sinkAny = 123456 }
+
+//go:noinline
+func closureCalled(n int) int { f := func() int { return n + 1 }; return f() }
+
+//go:noinline
+func closureKept(n int) { sinkF = func() int { return n + 1 } }
+
+//go:noinline
+func array64K() int { b := make([]byte, 64<<10); return len(b) + int(b[9]) }
+
+//go:noinline
+func over64K() int { b := make([]byte, 64<<10+1); return len(b) + int(b[9]) }
+
+func main() {
+	n := 0
+	for _, c := range []struct {
+		name string
+		f    func()
+	}{
+		{"pointeur dans une struct rendue", func() { n += *inStruct().p }},
+		{"any : entier de 0 à 255", func() { toAny(200) }},
+		{"any : entier plus grand", func() { toAny(1000) }},
+		{"any : constante", constantToAny},
+		{"fermeture appelée sur place", func() { n += closureCalled(n) }},
+		{"fermeture gardée", func() { closureKept(1000) }},
+		{"make de 64 Kio, taille constante", func() { n += array64K() }},
+		{"make de 64 Kio + 1", func() { n += over64K() }},
+	} {
+		fmt.Printf("%-33s %v allocation(s)\n", c.name, testing.AllocsPerRun(1000, c.f))
+	}
+}
+```
+
+Sortie :
+
+```
+pointeur dans une struct rendue   1 allocation(s)
+any : entier de 0 à 255           0 allocation(s)
+any : entier plus grand           1 allocation(s)
+any : constante                   0 allocation(s)
+fermeture appelée sur place       0 allocation(s)
+fermeture gardée                  1 allocation(s)
+make de 64 Kio, taille constante  0 allocation(s)
+make de 64 Kio + 1                1 allocation(s)
+```
+
 ### Faut-il y penser ?
 
-Dans 95 % du code, non : écrire du code clair, et laisser le compilateur faire. L'analyse d'échappement
+Dans la plupart du code, non : écrire du code clair, et laisser le compilateur faire. L'analyse d'échappement
 devient utile **quand un profil** (leçons 4 et 5) montre qu'une fonction alloue beaucoup sur un chemin
 chaud. Alors `-gcflags=-m` explique **pourquoi**, et les corrections typiques sont simples :
 
@@ -102,6 +277,61 @@ chaud. Alors `-gcflags=-m` explique **pourquoi**, et les corrections typiques so
   plutôt que d'en allouer un à chaque appel ;
 - éviter `any` et `fmt` sur les chemins très chauds (utiliser `strconv`) ;
 - préallouer (leçon 6), réutiliser (leçon 8).
+
+La forme `Append…` a une interface officielle depuis Go 1.24, `encoding.TextAppender`. Un type qui l'offre laisse l'appelant choisir : une chaîne neuve quand c'est commode, un tampon réutilisé quand c'est chaud.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"encoding"
+	"fmt"
+	"strconv"
+	"testing"
+)
+
+type Isbn struct {
+	Prefix int
+	Body   int
+}
+
+// AppendText ajoute la forme texte à b, sans rien allouer si b a la place.
+func (i Isbn) AppendText(b []byte) ([]byte, error) {
+	b = strconv.AppendInt(b, int64(i.Prefix), 10)
+	b = append(b, '-')
+	return strconv.AppendInt(b, int64(i.Body), 10), nil
+}
+
+// String est construite dessus : commode, une allocation (la chaîne).
+func (i Isbn) String() string {
+	b, _ := i.AppendText(make([]byte, 0, 24))
+	return string(b)
+}
+
+var _ encoding.TextAppender = Isbn{}
+
+func main() {
+	i := Isbn{978, 2070360024}
+	fmt.Println(i)
+
+	var s string
+	fmt.Println("String     :", testing.AllocsPerRun(1000, func() { s = i.String() }))
+	buf := make([]byte, 0, 64)
+	fmt.Println("AppendText :", testing.AllocsPerRun(1000, func() { buf, _ = i.AppendText(buf[:0]) }))
+	fmt.Println(s == string(buf))
+}
+```
+
+Sortie :
+
+```
+978-2070360024
+String     : 1
+AppendText : 0
+true
+```
 
 ## Exemple
 
@@ -267,6 +497,64 @@ BenchmarkEscape/9-gros-tableau        154723   ns/op   1048577 B/op   1 allocs/o
 5. **Optimiser l'échappement sans profil** : du code plus obscur pour un gain nul.
 6. **Se fier à une règle apprise** sur une version ancienne du compilateur au lieu de mesurer.
 
+L'erreur 3, à l'échelle d'une boucle : « éviter la copie » de 24 octets coûte une allocation par élément.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"testing"
+)
+
+type price struct {
+	Cents    int64
+	Currency string
+}
+
+//go:noinline
+func parsePtr(c int64) *price { return &price{c, "EUR"} } // « pour éviter une copie »
+
+//go:noinline
+func parseVal(c int64) price { return price{c, "EUR"} }
+
+//go:noinline
+func add(p *price, c int64) { p.Cents += c } // recevoir un pointeur, en revanche, ne coûte rien
+
+func main() {
+	var total int64
+	fmt.Println("1000 pointeurs rendus :", testing.AllocsPerRun(100, func() {
+		for i := range int64(1000) {
+			total += parsePtr(i).Cents
+		}
+	}))
+	fmt.Println("1000 valeurs rendues  :", testing.AllocsPerRun(100, func() {
+		for i := range int64(1000) {
+			total += parseVal(i).Cents
+		}
+	}))
+	fmt.Println("1000 pointeurs reçus  :", testing.AllocsPerRun(100, func() {
+		var p price
+		for i := range int64(1000) {
+			add(&p, i)
+		}
+		total += p.Cents
+	}))
+	fmt.Println(total)
+}
+```
+
+Sortie :
+
+```
+1000 pointeurs rendus : 1000
+1000 valeurs rendues  : 0
+1000 pointeurs reçus  : 0
+151348500
+```
+
 ## Bonnes pratiques Go
 
 - Code clair d'abord ; `-gcflags=-m` quand un profil désigne une fonction qui alloue.
@@ -274,6 +562,68 @@ BenchmarkEscape/9-gros-tableau        154723   ns/op   1048577 B/op   1 allocs/o
 - Petites structs rendues par valeur ; fonctions `Append…(dst, …)` pour les tampons.
 - `strconv` plutôt que `fmt` pour les conversions fréquentes.
 - Relire les décisions du compilateur après une mise à jour de Go : elles évoluent.
+
+Vérifier une hypothèse avant d'écrire du code compliqué : « convertir un `[]byte` en `string` alloue » est vrai… sauf dans les formes que le compilateur reconnaît.
+
+#### Programme complet
+
+```go
+package main
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
+
+var sink string
+
+func main() {
+	key := []byte(strings.Repeat("clé-", 20)) // 100 octets
+	m := map[string]int{string(key): 1}
+	n := 0
+	for _, c := range []struct {
+		name string
+		f    func()
+	}{
+		{"s = string(b)", func() { sink = string(key) }},
+		{"m[string(b)] en lecture", func() { n += m[string(key)] }},
+		{"m[string(b)] = v (clé présente)", func() { m[string(key)] = 1 }},
+		{`string(b) == "x"`, func() {
+			if string(key) == "x" {
+				n++
+			}
+		}},
+		{"switch string(b)", func() {
+			switch string(key) {
+			case "a", "b":
+				n++
+			}
+		}},
+		{"for range []byte(s)", func() {
+			for _, c := range []byte(sink) {
+				n += int(c)
+			}
+		}},
+		{"k := string(b) ; m[k]", func() { k := string(key); n += m[k] }},
+	} {
+		fmt.Printf("%-32s %v\n", c.name, testing.AllocsPerRun(1000, c.f))
+	}
+	_ = n
+}
+```
+
+Sortie :
+
+```
+s = string(b)                    1
+m[string(b)] en lecture          0
+m[string(b)] = v (clé présente)  1
+string(b) == "x"                 0
+switch string(b)                 0
+for range []byte(s)              0
+k := string(b) ; m[k]            0
+```
 
 ## Ce que je dois retenir
 
