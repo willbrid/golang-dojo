@@ -88,7 +88,8 @@ Règles métier :
 
 1. Avec `go.uber.org/mock` (`mockgen`), générer un mock de `mailer` et réécrire `TestRemind` avec
    des attentes (`EXPECT().Send(…).Times(1)`).
-2. Refactoriser `Remind` pour envoyer **un seul** courriel récapitulatif par destinataire au lieu
+2. Donner d'abord une **seconde** tâche en retard à `awa@x.fr` (avec une seule par personne, le nombre
+   d'envois ne changerait pas), et adapter les deux tests. Puis refactoriser `Remind` pour envoyer **un seul** courriel récapitulatif par destinataire au lieu
    d'un par tâche. Lancer les deux versions du test (fake et mock). Laquelle casse ? Laquelle
    **aurait dû** casser ?
 3. Trouver un cas où le mock détecte un vrai bug que le fake ne voit pas. *(Indice : un appel

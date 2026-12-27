@@ -43,6 +43,67 @@ ca-c-est-l-ete
 Sans commentaire `// Output:`, l'exemple est **compilé** mais pas exécuté : utile pour un
 exemple qui dépend du réseau ou de l'heure, et qui doit au moins rester valide.
 
+Trois exemples : un vérifié, un faux exprès, et un sans `// Output:`, compilé mais absent de la liste `RUN`.
+
+#### Programme complet
+
+```go
+// Fichier : wrap.go
+// Package wrap entoure du texte.
+package wrap
+
+// Quote entoure s de guillemets français.
+func Quote(s string) string { return "« " + s + " »" }
+```
+
+```go
+// Fichier : example_test.go
+package wrap_test
+
+import (
+	"fmt"
+	"time"
+
+	"exemple"
+)
+
+func ExampleQuote() {
+	fmt.Println(wrap.Quote("Go"))
+	// Output: « Go »
+}
+
+func ExampleQuote_wrong() {
+	fmt.Println(wrap.Quote("Go"))
+	fmt.Println(wrap.Quote(""))
+	// Output:
+	// « Go »
+	// «»
+}
+
+func ExampleQuote_now() { // dépend de l'heure : compilé, jamais exécuté
+	fmt.Println(wrap.Quote(time.Now().Format(time.Kitchen)))
+}
+```
+
+Sortie :
+
+```
+$ go test -v .
+=== RUN   ExampleQuote
+--- PASS: ExampleQuote (0.00s)
+=== RUN   ExampleQuote_wrong
+--- FAIL: ExampleQuote_wrong (0.00s)
+got:
+« Go »
+«  »
+want:
+« Go »
+«»
+FAIL
+FAIL	exemple	0.007s
+FAIL
+```
+
 ### Le nom décide où l'exemple apparaît
 
 | Nom de la fonction | Rattaché à |
@@ -57,6 +118,105 @@ Plusieurs exemples pour un même identifiant se distinguent par un suffixe en mi
 `go vet` signale un exemple qui se réfère à un identifiant inexistant
 (`ExampleSlugg refers to unknown identifier: Slugg`) — une faute de frappe ne passe pas.
 
+`go doc -ex` (vu plus bas) montre le rattachement ; `go vet` refuse un nom qui ne correspond à rien.
+
+#### Programme complet
+
+```go
+// Fichier : stack.go
+// Package stack fournit une pile de chaînes.
+package stack
+
+// Stack est une pile. Sa zéro-valeur est une pile vide utilisable.
+type Stack struct{ items []string }
+
+// Push empile s.
+func (s *Stack) Push(v string) { s.items = append(s.items, v) }
+
+// Len rend la hauteur de la pile.
+func (s *Stack) Len() int { return len(s.items) }
+
+// Of crée une pile à partir de vs.
+func Of(vs ...string) *Stack { return &Stack{items: vs} }
+```
+
+```go
+// Fichier : example_test.go
+package stack_test
+
+import (
+	"fmt"
+
+	"exemple"
+)
+
+func Example() { // le paquet
+	s := stack.Of("a")
+	s.Push("b")
+	fmt.Println(s.Len())
+	// Output: 2
+}
+
+func ExampleOf() { // la fonction Of
+	fmt.Println(stack.Of("a", "b", "c").Len())
+	// Output: 3
+}
+
+func ExampleOf_empty() { // Of, suffixe « empty »
+	fmt.Println(stack.Of().Len())
+	// Output: 0
+}
+
+func ExampleStack() { // le type Stack
+	var s stack.Stack // zéro-valeur utilisable
+	fmt.Println(s.Len())
+	// Output: 0
+}
+
+func ExampleStack_Push() { // la méthode Stack.Push
+	var s stack.Stack
+	s.Push("a")
+	fmt.Println(s.Len())
+	// Output: 1
+}
+```
+
+```
+# Fichier : typo.txt
+package stack_test
+
+func ExampleOff()        {} // faute de frappe
+func ExampleStack_Pop()  {} // méthode inexistante
+func ExampleOf_Empty()   {} // suffixe en majuscule
+```
+
+Sortie :
+
+```
+$ go test -v . | grep RUN
+=== RUN   Example
+=== RUN   ExampleOf
+=== RUN   ExampleOf_empty
+=== RUN   ExampleStack
+=== RUN   ExampleStack_Push
+$ go doc -ex . | grep Example
+    func ExampleOf()
+    func ExampleOf_empty()
+    func ExampleStack()
+    func Example()
+$ go doc -ex Stack.Push
+package stack // import "exemple"
+
+func (s *Stack) Push(v string)
+    Push empile s.
+
+    func ExampleStack_Push()
+$ cp typo.txt typo_test.go; go vet . 2>&1 | grep refers
+typo_test.go:3:1: ExampleOff refers to unknown identifier: Off
+typo_test.go:4:1: ExampleStack_Pop refers to unknown field or method: Stack.Pop
+typo_test.go:5:1: ExampleOf_Empty refers to unknown field or method: Of.Empty
+```
+
 ### Sortie non ordonnée
 
 Quand l'ordre de la sortie n'est pas déterministe (itération sur une map), on écrit :
@@ -69,6 +229,65 @@ Quand l'ordre de la sortie n'est pas déterministe (itération sur une map), on 
 
 `go test` compare alors les lignes **indépendamment de leur ordre**. Mais un exemple de
 documentation devrait plutôt montrer la bonne pratique : trier avant d'afficher.
+
+#### Programme complet
+
+```go
+// Fichier : colors.go
+// Package colors associe des couleurs à leur code.
+package colors
+
+// Codes rend les couleurs connues.
+func Codes() map[string]string {
+	return map[string]string{"rouge": "#f00", "vert": "#0f0", "bleu": "#00f"}
+}
+```
+
+```go
+// Fichier : example_test.go
+package colors_test
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+
+	"exemple"
+)
+
+func ExampleCodes_unordered() { // correct, mais le lecteur recopiera un ordre instable
+	for name, code := range colors.Codes() {
+		fmt.Println(name, code)
+	}
+	// Unordered output:
+	// bleu #00f
+	// rouge #f00
+	// vert #0f0
+}
+
+func ExampleCodes() { // préférable : l'ordre est imposé
+	codes := colors.Codes()
+	for _, name := range slices.Sorted(maps.Keys(codes)) {
+		fmt.Println(name, codes[name])
+	}
+	// Output:
+	// bleu #00f
+	// rouge #f00
+	// vert #0f0
+}
+```
+
+Sortie :
+
+```
+$ go test -v .
+=== RUN   ExampleCodes_unordered
+--- PASS: ExampleCodes_unordered (0.00s)
+=== RUN   ExampleCodes
+--- PASS: ExampleCodes (0.00s)
+PASS
+ok  	exemple	(cached)
+```
 
 ### Un exemple est écrit pour un **lecteur**
 
@@ -84,6 +303,120 @@ paquet. Il doit donc :
 Un **exemple complet** (*whole file example*) : un fichier `example_xxx_test.go` qui contient un
 seul `Example`, plus des types ou fonctions auxiliaires. pkg.go.dev l'affiche alors comme un
 programme entier, avec ses déclarations.
+
+Un exemple complet : un seul `Example` dans le fichier, un type auxiliaire, aucun test. `go doc -ex` le
+présente alors avec ses déclarations.
+
+#### Programme complet
+
+```go
+// Fichier : load.go
+// Package load lit des réglages ligne par ligne.
+package load
+
+import (
+	"bufio"
+	"fmt"
+	"io"
+	"strings"
+)
+
+// Each appelle f pour chaque ligne « clé=valeur » de r, et s'arrête à la première erreur.
+func Each(r io.Reader, f func(key, value string) error) error {
+	sc := bufio.NewScanner(r)
+	for n := 1; sc.Scan(); n++ {
+		k, v, ok := strings.Cut(sc.Text(), "=")
+		if !ok {
+			return fmt.Errorf("ligne %d : « = » attendu", n)
+		}
+		if err := f(k, v); err != nil {
+			return fmt.Errorf("ligne %d : %w", n, err)
+		}
+	}
+	return sc.Err()
+}
+```
+
+```go
+// Fichier : example_test.go
+package load_test
+
+import (
+	"fmt"
+	"log"
+	"strings"
+
+	"exemple"
+)
+
+// settings collecte les valeurs lues.
+type settings struct{ host, port string }
+
+func (s *settings) set(key, value string) error {
+	switch key {
+	case "host":
+		s.host = value
+	case "port":
+		s.port = value
+	default:
+		return fmt.Errorf("clé inconnue : %s", key)
+	}
+	return nil
+}
+
+// Remplir une struct à partir d'un texte.
+func Example() {
+	var s settings
+	if err := load.Each(strings.NewReader("host=api\nport=8080"), s.set); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(s.host, s.port)
+	// Output: api 8080
+}
+```
+
+Sortie :
+
+```
+$ go test .
+ok  	exemple	(cached)
+$ go doc -ex . Example
+package main
+
+import (
+	"fmt"
+	"log"
+	"strings"
+
+	"exemple"
+)
+
+// settings collecte les valeurs lues.
+type settings struct{ host, port string }
+
+func (s *settings) set(key, value string) error {
+	switch key {
+	case "host":
+		s.host = value
+	case "port":
+		s.port = value
+	default:
+		return fmt.Errorf("clé inconnue : %s", key)
+	}
+	return nil
+}
+
+// Remplir une struct à partir d'un texte.
+func main() {
+	var s settings
+	if err := load.Each(strings.NewReader("host=api\nport=8080"), s.set); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(s.host, s.port)
+}
+
+Output: api 8080
+```
 
 ### Lire les exemples : `go doc -ex` (Go 1.27)
 
@@ -102,6 +435,56 @@ package main
 Le drapeau `-ex` liste les exemples d'un identifiant, et affiche le programme d'un exemple
 nommé. La documentation devient disponible hors ligne, avec du code qui compile.
 
+#### Programme complet
+
+```go
+// Le programme affiché par go doc -ex se recopie et s'exécute tel quel ;
+// en voici un second, adapté à d'autres valeurs.
+package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+func main() {
+	show := func(s, prefix string) {
+		after, found := strings.CutPrefix(s, prefix)
+		fmt.Printf("CutPrefix(%q, %q) = %q, %v\n", s, prefix, after, found)
+	}
+	show("--verbose", "--")
+	show("fichier.txt", "--")
+}
+```
+
+Sortie :
+
+```
+$ go doc -ex strings.ExampleCutPrefix
+package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+func main() {
+	show := func(s, prefix string) {
+		after, found := strings.CutPrefix(s, prefix)
+		fmt.Printf("CutPrefix(%q, %q) = %q, %v\n", s, prefix, after, found)
+	}
+	show("Gopher", "Go")
+	show("Gopher", "ph")
+}
+
+Output: 
+CutPrefix("Gopher", "Go") = "pher", true
+CutPrefix("Gopher", "ph") = "Gopher", false
+$ go run .
+CutPrefix("--verbose", "--") = "verbose", true
+CutPrefix("fichier.txt", "--") = "fichier.txt", false
+```
+
 ### Exemple ou test ?
 
 | Un exemple… | Un test… |
@@ -113,6 +496,85 @@ nommé. La documentation devient disponible hors ligne, avec du code qui compile
 
 Un exemple **complète** les tests ; il ne les remplace pas. Mais un paquet public sans aucun
 exemple se prive de la meilleure documentation possible : celle qui est garantie à jour.
+
+La même fonction : l'exemple montre l'usage courant, le test parcourt les limites.
+
+#### Programme complet
+
+```go
+// Fichier : clamp.go
+// Package clamp borne des valeurs.
+package clamp
+
+// Clamp ramène n dans [lo, hi]. Elle panique si lo > hi.
+func Clamp(n, lo, hi int) int {
+	if lo > hi {
+		panic("clamp: bornes inversées")
+	}
+	return max(lo, min(n, hi))
+}
+```
+
+```go
+// Fichier : example_test.go
+package clamp_test
+
+import (
+	"fmt"
+
+	"exemple"
+)
+
+func ExampleClamp() {
+	fmt.Println(clamp.Clamp(120, 0, 100))
+	// Output: 100
+}
+```
+
+```go
+// Fichier : clamp_test.go
+package clamp_test
+
+import (
+	"testing"
+
+	"exemple"
+)
+
+func TestClamp(t *testing.T) {
+	for _, tt := range []struct{ n, lo, hi, want int }{
+		{5, 0, 10, 5}, {-1, 0, 10, 0}, {11, 0, 10, 10},
+		{0, 0, 10, 0}, {10, 0, 10, 10}, {7, 3, 3, 3},
+	} {
+		if got := clamp.Clamp(tt.n, tt.lo, tt.hi); got != tt.want {
+			t.Errorf("Clamp(%d, %d, %d) = %d, attendu %d", tt.n, tt.lo, tt.hi, got, tt.want)
+		}
+	}
+}
+
+func TestClampPanics(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Error("bornes inversées : panique attendue")
+		}
+	}()
+	clamp.Clamp(1, 10, 0)
+}
+```
+
+Sortie :
+
+```
+$ go test -v .
+=== RUN   TestClamp
+--- PASS: TestClamp (0.00s)
+=== RUN   TestClampPanics
+--- PASS: TestClampPanics (0.00s)
+=== RUN   ExampleClamp
+--- PASS: ExampleClamp (0.00s)
+PASS
+ok  	exemple	(cached)
+```
 
 ## Exemple
 
@@ -262,6 +724,56 @@ ok  	exemple/queue	0.003s
 6. **Des exemples qui ignorent les erreurs** avec `_` : le lecteur copiera ce style.
 7. **Des exemples qui servent de tests de cas limites** : illisibles en documentation.
 
+Les deux exemples affichent un résultat faux. Le premier n'est jamais exécuté, et rien ne le signale. Le second
+ne le serait pas non plus, mais l'analyseur `tests` de `go vet`, que `go test` lance aussi, refuse le commentaire
+mal placé ; `-vet=off` montre ce qui arriverait sans lui.
+
+#### Programme complet
+
+```go
+// Fichier : sum.go
+package sum
+
+func Sum(a, b int) int { return a - b } // faux exprès
+```
+
+```go
+// Fichier : example_test.go
+package sum_test
+
+import (
+	"fmt"
+
+	"exemple"
+)
+
+func ExampleSum() { // 1. pas de commentaire Output
+	fmt.Println(sum.Sum(2, 3)) // devrait afficher 5
+}
+
+func ExampleSum_comment() { // 2. Output n'est pas le dernier commentaire
+	fmt.Println(sum.Sum(2, 3))
+	// Output: 5
+
+	// Merci d'avoir lu.
+}
+```
+
+Sortie :
+
+```
+$ go test -v .
+# exemple_test
+# [exemple_test]
+./example_test.go:15:2: output comment block must be the last comment block
+FAIL	exemple [build failed]
+FAIL
+$ go test -vet=off -v .
+testing: warning: no tests to run
+PASS
+ok  	exemple	(cached) [no tests to run]
+```
+
 ## Bonnes pratiques Go
 
 - Un `Example()` pour chaque paquet public, et un exemple pour chaque identifiant central.
@@ -269,6 +781,73 @@ ok  	exemple/queue	0.003s
 - Toujours `// Output:` quand la sortie est déterministe.
 - Un usage typique et complet par exemple, lisible en un écran.
 - Consulter les exemples de la stdlib avec `go doc -ex` avant de chercher ailleurs.
+
+#### Programme complet
+
+```go
+// Fichier : slugify.go
+// Package slugify transforme des titres en identifiants.
+package slugify
+
+import (
+	"errors"
+	"strings"
+)
+
+// ErrEmpty est rendue quand il ne reste rien du titre.
+var ErrEmpty = errors.New("titre vide")
+
+// Make met title en minuscules, mots séparés par des tirets.
+func Make(title string) (string, error) {
+	s := strings.Join(strings.Fields(strings.ToLower(title)), "-")
+	if s == "" {
+		return "", ErrEmpty
+	}
+	return s, nil
+}
+```
+
+```go
+// Fichier : example_test.go
+package slugify_test
+
+import (
+	"errors"
+	"fmt"
+
+	"exemple"
+)
+
+// L'usage courant, erreur traitée.
+func Example() {
+	s, err := slugify.Make("Bonjour le Monde")
+	if err != nil {
+		fmt.Println("titre refusé :", err)
+		return
+	}
+	fmt.Println("/articles/" + s)
+	// Output: /articles/bonjour-le-monde
+}
+
+// Reconnaître un titre vide.
+func ExampleMake_empty() {
+	_, err := slugify.Make("   ")
+	fmt.Println(errors.Is(err, slugify.ErrEmpty))
+	// Output: true
+}
+```
+
+Sortie :
+
+```
+$ go test -v .
+=== RUN   Example
+--- PASS: Example (0.00s)
+=== RUN   ExampleMake_empty
+--- PASS: ExampleMake_empty (0.00s)
+PASS
+ok  	exemple	(cached)
+```
 
 ## Ce que je dois retenir
 
