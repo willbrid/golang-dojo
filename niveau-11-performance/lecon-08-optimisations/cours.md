@@ -100,7 +100,7 @@ partagent le même bus mémoire. L'exemple le mesure.
 - **`unsafe` pour éviter une copie** `string` ↔ `[]byte`. Une `string` construite ainsi peut changer si les
   octets changent, ce qui casse une garantie du langage, et le gain est rarement mesurable. Le compilateur
   évite déjà la copie dans les cas courants : `m[string(b)]`, une comparaison `string(b) == "x"`, une boucle
-  `for … range string(b)`.
+  `for … range []byte(s)`.
 - **Mettre en pool de petits objets** « par principe ».
 - **Des caches sans borne ni expiration** : c'est la fuite mémoire de la leçon 5 (E5).
 - **Une goroutine par petit morceau de travail.**

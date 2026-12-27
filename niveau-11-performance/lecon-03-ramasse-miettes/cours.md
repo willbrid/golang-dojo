@@ -53,7 +53,10 @@ cycles, **2,2 ms** de pauses au total… et **43 %** du temps processeur consacr
 Le GC démarre un cycle quand le tas atteint un **objectif** calculé à partir du tas vivant au cycle
 précédent :
 
-> objectif = tas vivant × (1 + `GOGC`/100)
+> objectif = tas vivant + (tas vivant + racines) × `GOGC`/100
+
+Les racines (piles des goroutines, variables globales) comptent depuis Go 1.18 ; dans la plupart des
+programmes, elles sont petites devant le tas vivant, et l'on retient « tas vivant × (1 + `GOGC`/100) ».
 
 Avec `GOGC=100` (la valeur par défaut), on laisse le tas **doubler** avant le cycle suivant. Plus `GOGC` est
 grand, moins il y a de cycles, plus le programme consomme de mémoire. Mesuré :
@@ -118,12 +121,12 @@ pause) et `runtime/metrics` (le paquet moderne, sans pause : `/cpu/classes/gc/to
 
 ### Go 1.27 : ce qui est activé par défaut
 
-Deux évolutions du *runtime*, apparues comme expériences dans les versions précédentes, sont **activées par
-défaut** dans Go 1.27 (on le vérifie dans les sources de la distribution, `internal/buildcfg`) :
+Deux évolutions récentes du *runtime* sont **activées par défaut** dans Go 1.27 (on le vérifie dans les
+sources de la distribution, `internal/buildcfg`) :
 
-- **le GC « Green Tea »**, qui marque les petits objets **par page mémoire** plutôt qu'objet par objet,
+- **le GC « Green Tea »** (expérience en Go 1.25, activé par défaut depuis Go 1.26), qui marque les petits objets **par page mémoire** plutôt qu'objet par objet,
   pour mieux profiter des caches du processeur ;
-- **l'allocateur spécialisé par taille** (`sizespecializedmalloc`), avec des chemins d'allocation
+- **l'allocateur spécialisé par taille** (`sizespecializedmalloc`, activé par défaut depuis Go 1.27), avec des chemins d'allocation
   compilés pour chaque classe de taille.
 
 On peut les désactiver à la compilation pour comparer :
@@ -268,7 +271,8 @@ durée=1.85s   cycles=33   pause-totale=2.16ms    pause-max=138µs     tas-pic�
 - Le coût réel est le processeur, proportionnel aux allocations et au tas vivant.
 - `GOGC` : le tas peut croître de `GOGC` % avant le cycle suivant ; mémoire contre processeur.
 - `GOMEMLIMIT` : une limite souple ; jamais au ras du tas vivant.
-- Go 1.27 active Green Tea et l'allocateur spécialisé par taille ; leur effet se mesure, charge par charge.
+- Green Tea (défaut depuis Go 1.26) et l'allocateur spécialisé par taille (Go 1.27) : leur effet se mesure,
+  charge par charge.
 
 ---
 
